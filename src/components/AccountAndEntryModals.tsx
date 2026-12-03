@@ -1,0 +1,844 @@
+import React, { useEffect, useState } from 'react';
+import { ArrowLeftRight, Minus, Plus, Trash2, X } from 'lucide-react';
+import {
+  AccountCategory,
+  FinanceAccount,
+  LedgerEntry,
+  VALIDATION_LIMITS,
+  WorkspaceScope,
+} from '../types/finance';
+import { formatEUR, getTodayDateString, roundEUR } from '../utils/formatters';
+
+interface AccountModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onSave: (data: {
+    id?: string;
+    name: string;
+    category: AccountCategory;
+    scope: WorkspaceScope;
+    initialBalance: number;
+  }) => Promise<void>;
+  editingAccount?: FinanceAccount | null;
+  defaultScope: WorkspaceScope;
+  hasFamily: boolean;
+  familyName?: string;
+}
+
+export const AccountModal: React.FC<AccountModalProps> = ({
+  isOpen,
+  onClose,
+  onSave,
+  editingAccount,
+  defaultScope,
+  hasFamily,
+  familyName,
+}) => {
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState<AccountCategory>('bank');
+  const [scope, setScope] = useState<WorkspaceScope>(defaultScope);
+  const [balanceInput, setBalanceInput] = useState('0');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    if (editingAccount) {
+      setName(editingAccount.name);
+      setCategory(editingAccount.category);
+      setScope(editingAccount.scope);
+      setBalanceInput(String(editingAccount.balance));
+    } else {
+      setName('');
+      setCategory('bank');
+      setScope(defaultScope === 'family' && !hasFamily ? 'personal' : defaultScope);
+      setBalanceInput('0');
+    }
+  }, [isOpen, editingAccount, defaultScope, hasFamily]);
+
+  if (!isOpen) return null;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    const trimmedName = name.trim();
+    if (!trimmedName || trimmedName.length > VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH) {
+      setError(`Account name is required (max ${VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH} chars).`);
+      return;
+    }
+    if (scope === 'family' && !hasFamily) {
+      setError('You must create or join a Family workspace before creating a Family account.');
+      return;
+    }
+    const parsedBalance = roundEUR(parseFloat(balanceInput || '0'));
+    if (
+      !Number.isFinite(parsedBalance) ||
+      Math.abs(parsedBalance) > VALIDATION_LIMITS.MAX_EUR_AMOUNT
+    ) {
+      setError('Please enter a valid EUR balance.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await onSave({
+        id: editingAccount?.id,
+        name: trimmedName,
+        category,
+        scope,
+        initialBalance: parsedBalance,
+      });
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save account.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+      <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
+        <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
+          <h3 className="font-display text-lg font-semibold text-[#18181B]">
+            {editingAccount ? 'Edit EUR Account' : 'Create EUR Account'}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3 text-xs mb-4">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {!editingAccount && (
+            <div>
+              <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+                Workspace Scope
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setScope('personal')}
+                  className={`py-2 px-3 text-xs font-medium border transition-colors cursor-pointer ${
+                    scope === 'personal'
+                      ? 'bg-[#0F5338] text-white border-[#0F5338]'
+                      : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                  }`}
+                >
+                  Personal Space (Private)
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasFamily}
+                  onClick={() => setScope('family')}
+                  className={`py-2 px-3 text-xs font-medium border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    scope === 'family'
+                      ? 'bg-[#0F5338] text-white border-[#0F5338]'
+                      : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                  }`}
+                >
+                  {hasFamily ? `Family (${familyName || 'Shared'})` : 'Family (Join First)'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              Account Title
+            </label>
+            <input
+              type="text"
+              required
+              maxLength={VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="e.g. BNP Paribas Current, Household Cash Safe"
+              className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              Account Type
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  { id: 'bank', label: 'Bank Account' },
+                  { id: 'cash', label: 'Cash Savings' },
+                  { id: 'savings', label: 'Savings Vault' },
+                ] as { id: AccountCategory; label: string }[]
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setCategory(item.id)}
+                  className={`py-2 px-2 text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                    category === item.id
+                      ? 'bg-[#18181B] text-white border-[#18181B]'
+                      : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {!editingAccount && (
+            <div>
+              <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+                Opening Balance (EUR €)
+              </label>
+              <div className="relative">
+                <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
+                  €
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={balanceInput}
+                  onChange={(e) => setBalanceInput(e.target.value)}
+                  className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                />
+              </div>
+              <p className="text-xs text-[#57534E] mt-1">
+                If greater than €0.00, an opening deposit entry will be recorded automatically.
+              </p>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {submitting
+                ? 'Saving...'
+                : editingAccount
+                ? 'Save Changes'
+                : 'Create Account'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+interface EntryModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  accounts: FinanceAccount[];
+  defaultAccountId?: string;
+  defaultDirection?: 'deposit' | 'withdrawal';
+  editingEntry?: LedgerEntry | null;
+  onSave: (data: {
+    entryId?: string;
+    accountId: string;
+    type: 'deposit' | 'withdrawal';
+    amount: number;
+    date: string;
+    note: string;
+  }) => Promise<void>;
+}
+
+export const EntryModal: React.FC<EntryModalProps> = ({
+  isOpen,
+  onClose,
+  accounts,
+  defaultAccountId,
+  defaultDirection = 'deposit',
+  editingEntry,
+  onSave,
+}) => {
+  const [accountId, setAccountId] = useState('');
+  const [direction, setDirection] = useState<'deposit' | 'withdrawal'>(defaultDirection);
+  const [amountInput, setAmountInput] = useState('');
+  const [date, setDate] = useState(getTodayDateString());
+  const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    if (editingEntry) {
+      setAccountId(editingEntry.accountId);
+      setDirection(
+        editingEntry.type === 'withdrawal' || editingEntry.type === 'transfer_out'
+          ? 'withdrawal'
+          : 'deposit'
+      );
+      setAmountInput(String(editingEntry.amount));
+      setDate(editingEntry.date);
+      setNote(editingEntry.note);
+    } else {
+      const fallbackAcc =
+        accounts.find((a) => a.id === defaultAccountId)?.id || accounts[0]?.id || '';
+      setAccountId(fallbackAcc);
+      setDirection(defaultDirection);
+      setAmountInput('');
+      setDate(getTodayDateString());
+      setNote('');
+    }
+  }, [isOpen, editingEntry, defaultAccountId, defaultDirection, accounts]);
+
+  if (!isOpen) return null;
+
+  const selectedAccount = accounts.find((a) => a.id === accountId);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (!accountId) {
+      setError('Please select a target EUR account.');
+      return;
+    }
+    const parsedAmount = roundEUR(parseFloat(amountInput));
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
+      setError('Please enter a positive EUR amount greater than €0.00.');
+      return;
+    }
+    if (!VALIDATION_LIMITS.DATE_PATTERN.test(date)) {
+      setError('Please select a valid date (YYYY-MM-DD).');
+      return;
+    }
+    const trimmedNote = note.trim();
+    if (trimmedNote.length > VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH) {
+      setError(`Note cannot exceed ${VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH} characters.`);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await onSave({
+        entryId: editingEntry?.id,
+        accountId,
+        type: direction,
+        amount: parsedAmount,
+        date,
+        note: trimmedNote,
+      });
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save entry.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+      <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
+        <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
+          <h3 className="font-display text-lg font-semibold text-[#18181B]">
+            {editingEntry ? 'Edit Ledger Entry (EUR)' : 'Log Ledger Entry (EUR)'}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3 text-xs mb-4">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          {/* Deposit (+) vs Withdrawal (-) */}
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              Entry Direction
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={Boolean(editingEntry?.isTransfer)}
+                onClick={() => setDirection('deposit')}
+                className={`py-2.5 px-3 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  direction === 'deposit'
+                    ? 'bg-[#15803D] text-white border-[#15803D]'
+                    : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                }`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add / Deposit (+)</span>
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(editingEntry?.isTransfer)}
+                onClick={() => setDirection('withdrawal')}
+                className={`py-2.5 px-3 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
+                  direction === 'withdrawal'
+                    ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
+                    : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                }`}
+              >
+                <Minus className="w-3.5 h-3.5" />
+                <span>Subtract / Withdraw (-)</span>
+              </button>
+            </div>
+            {editingEntry?.isTransfer && (
+              <p className="text-xs text-[#57534E] mt-1">
+                Transfer entry: editing amount, date, or note will automatically synchronize both
+                linked transfer accounts.
+              </p>
+            )}
+          </div>
+
+          {/* Account Picker */}
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              Account
+            </label>
+            <select
+              value={accountId}
+              disabled={Boolean(editingEntry)}
+              onChange={(e) => setAccountId(e.target.value)}
+              className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338] disabled:opacity-60"
+            >
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} ({formatEUR(acc.balance)})
+                </option>
+              ))}
+            </select>
+            {selectedAccount && !editingEntry && (
+              <div className="text-xs text-[#57534E] mt-1 font-mono tabular-nums">
+                Current balance: {formatEUR(selectedAccount.balance)}
+              </div>
+            )}
+          </div>
+
+          {/* Amount & Date */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+                Amount (EUR €)
+              </label>
+              <div className="relative">
+                <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
+                  €
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+                Date
+              </label>
+              <input
+                type="date"
+                required
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+              />
+            </div>
+          </div>
+
+          {/* Optional Note */}
+          <div>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-medium text-[#18181B]">
+                Note (Optional)
+              </label>
+              <span className="text-xs text-[#57534E] font-mono">
+                {note.length}/{VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH}
+              </span>
+            </div>
+            <input
+              type="text"
+              maxLength={VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="e.g. Monthly salary, Weekly groceries, Cash withdrawal"
+              className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className={`px-4 py-2 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                direction === 'deposit'
+                  ? 'bg-[#0F5338] hover:bg-[#0A3D28]'
+                  : 'bg-[#B91C1C] hover:bg-[#991B1B]'
+              }`}
+            >
+              {submitting
+                ? 'Recording...'
+                : editingEntry
+                ? 'Update Entry'
+                : direction === 'deposit'
+                ? 'Record Deposit (+)'
+                : 'Record Withdrawal (-)'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+interface TransferModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  accounts: FinanceAccount[];
+  defaultFromAccountId?: string;
+  onTransfer: (data: {
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    date: string;
+    note: string;
+  }) => Promise<void>;
+}
+
+export const TransferModal: React.FC<TransferModalProps> = ({
+  isOpen,
+  onClose,
+  accounts,
+  defaultFromAccountId,
+  onTransfer,
+}) => {
+  const [fromAccountId, setFromAccountId] = useState('');
+  const [toAccountId, setToAccountId] = useState('');
+  const [amountInput, setAmountInput] = useState('');
+  const [date, setDate] = useState(getTodayDateString());
+  const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setError(null);
+    const first =
+      accounts.find((a) => a.id === defaultFromAccountId)?.id || accounts[0]?.id || '';
+    const second = accounts.find((a) => a.id !== first)?.id || '';
+    setFromAccountId(first);
+    setToAccountId(second);
+    setAmountInput('');
+    setDate(getTodayDateString());
+    setNote('');
+  }, [isOpen, accounts, defaultFromAccountId]);
+
+  if (!isOpen) return null;
+
+  const fromAcc = accounts.find((a) => a.id === fromAccountId);
+  const toAcc = accounts.find((a) => a.id === toAccountId);
+  const parsedAmount = roundEUR(parseFloat(amountInput || '0'));
+  const isCrossWorkspace = fromAcc && toAcc && fromAcc.scope !== toAcc.scope;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (!fromAccountId || !toAccountId) {
+      setError('Both source and destination accounts are required.');
+      return;
+    }
+    if (fromAccountId === toAccountId) {
+      setError('Source and destination accounts must be different.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
+      setError('Please enter a positive EUR transfer amount.');
+      return;
+    }
+    if (!VALIDATION_LIMITS.DATE_PATTERN.test(date)) {
+      setError('Please enter a valid date.');
+      return;
+    }
+    const trimmedNote = note.trim();
+    if (trimmedNote.length > VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH) {
+      setError(`Note cannot exceed ${VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH} characters.`);
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await onTransfer({
+        fromAccountId,
+        toAccountId,
+        amount: parsedAmount,
+        date,
+        note: trimmedNote,
+      });
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Transfer failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+      <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
+        <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
+          <div className="flex items-center gap-2">
+            <ArrowLeftRight className="w-4 h-4 text-[#0F5338]" />
+            <h3 className="font-display text-lg font-semibold text-[#18181B]">
+              Transfer EUR Between Accounts
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3 text-xs mb-4">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              From Account (Source)
+            </label>
+            <select
+              value={fromAccountId}
+              onChange={(e) => setFromAccountId(e.target.value)}
+              className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+            >
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} ({formatEUR(acc.balance)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              To Account (Destination)
+            </label>
+            <select
+              value={toAccountId}
+              onChange={(e) => setToAccountId(e.target.value)}
+              className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+            >
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} ({formatEUR(acc.balance)})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {isCrossWorkspace && (
+            <div className="bg-[#FAF8F5] border border-[#E5E0D8] p-3 text-xs text-[#57534E]">
+              Cross-Workspace Transfer: Moving funds from{' '}
+              <span className="font-semibold text-[#18181B] capitalize">{fromAcc?.scope}</span> to{' '}
+              <span className="font-semibold text-[#18181B] capitalize">{toAcc?.scope}</span>.
+              Automatically excluded from Monthly Growth &amp; Losses charts.
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+                Transfer Amount (EUR €)
+              </label>
+              <div className="relative">
+                <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
+                  €
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+                Date
+              </label>
+              <input
+                type="date"
+                required
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+              />
+            </div>
+          </div>
+
+          {fromAcc && toAcc && parsedAmount > 0 && fromAcc.id !== toAcc.id && (
+            <div className="bg-[#FAF8F5] border border-[#E5E0D8] p-3 text-xs space-y-1.5 font-mono tabular-nums">
+              <div className="flex justify-between">
+                <span className="text-[#57534E] truncate max-w-[180px]">{fromAcc.name}:</span>
+                <span>
+                  {formatEUR(fromAcc.balance)} →{' '}
+                  <strong className="text-[#B91C1C]">
+                    {formatEUR(roundEUR(fromAcc.balance - parsedAmount))}
+                  </strong>
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#57534E] truncate max-w-[180px]">{toAcc.name}:</span>
+                <span>
+                  {formatEUR(toAcc.balance)} →{' '}
+                  <strong className="text-[#15803D]">
+                    {formatEUR(roundEUR(toAcc.balance + parsedAmount))}
+                  </strong>
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="block text-xs font-medium text-[#18181B] mb-1.5">
+              Note (Optional)
+            </label>
+            <input
+              type="text"
+              maxLength={VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH}
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              placeholder="e.g. Monthly contribution to family household account"
+              className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting || accounts.length < 2}
+              className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {submitting ? 'Transferring...' : 'Execute EUR Transfer'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+interface ConfirmDeleteModalProps {
+  isOpen: boolean;
+  title: string;
+  description: string;
+  confirmLabel?: string;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}
+
+export const ConfirmDeleteModal: React.FC<ConfirmDeleteModalProps> = ({
+  isOpen,
+  title,
+  description,
+  confirmLabel = 'Delete Permanently',
+  onClose,
+  onConfirm,
+}) => {
+  const [deleting, setDeleting] = useState(false);
+
+  if (!isOpen) return null;
+
+  const handleConfirm = async () => {
+    setDeleting(true);
+    try {
+      await onConfirm();
+      onClose();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+      <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
+        <div className="flex items-center gap-2 text-[#B91C1C] mb-3">
+          <Trash2 className="w-5 h-5" />
+          <h3 className="font-display text-lg font-semibold text-[#18181B]">{title}</h3>
+        </div>
+        <p className="text-sm text-[#57534E] leading-relaxed mb-6">{description}</p>
+        <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={deleting}
+            onClick={handleConfirm}
+            className="px-4 py-2 bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {deleting ? 'Deleting...' : confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

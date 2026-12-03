@@ -1,0 +1,369 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Represents an authenticated user with Admin approval gate status and optional Family workspace membership.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name of the user.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "description": "Access control role.",
+          "enum": ["admin", "user"],
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "description": "Admin approval gate status.",
+          "enum": ["pending", "approved", "rejected"],
+          "maxLength": 16
+        },
+        "familyId": {
+          "type": "string",
+          "description": "Active Family workspace ID (or empty string if not in a family).",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO creation timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO last update timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "displayName",
+        "role",
+        "status",
+        "familyId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FamilyWorkspace": {
+      "title": "FamilyWorkspace",
+      "description": "Shared Family workspace allowing equal collaboration on family accounts and entries.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique Family ID and 8-character invite code.",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Family display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "inviteCode": {
+          "type": "string",
+          "description": "Shareable invite code matching document ID.",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "UID of the user who created the family.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Bounded list of member UIDs (max 20)."
+        },
+        "memberNames": {
+          "type": "array",
+          "description": "Bounded list of member display labels (max 20)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO creation timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO last update timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "inviteCode",
+        "createdBy",
+        "memberIds",
+        "memberNames",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FinanceAccount": {
+      "title": "FinanceAccount",
+      "description": "EUR financial account (Bank, Cash, Savings) belonging to either a Personal or Family workspace.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique account identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Account title.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "category": {
+          "type": "string",
+          "description": "Account classification.",
+          "enum": ["bank", "cash", "savings"],
+          "maxLength": 16
+        },
+        "scope": {
+          "type": "string",
+          "description": "Workspace scope (personal or family).",
+          "enum": ["personal", "family"],
+          "maxLength": 16
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the creator/owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "familyId": {
+          "type": "string",
+          "description": "Family ID when scope is family, empty string when personal.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "balance": {
+          "type": "number",
+          "description": "Current account balance in EUR (€)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO creation timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO last update timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "category",
+        "scope",
+        "ownerId",
+        "familyId",
+        "balance",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "EUR deposit (+), withdrawal (-), or transfer entry logged against a FinanceAccount.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique entry identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountId": {
+          "type": "string",
+          "description": "Target FinanceAccount ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "accountName": {
+          "type": "string",
+          "description": "Target FinanceAccount display name.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "scope": {
+          "type": "string",
+          "description": "Workspace scope (personal or family).",
+          "enum": ["personal", "family"],
+          "maxLength": 16
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "UID of the entry owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "familyId": {
+          "type": "string",
+          "description": "Family ID when scope is family, empty string when personal.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "type": {
+          "type": "string",
+          "description": "Entry direction and transfer classification.",
+          "enum": ["deposit", "withdrawal", "transfer_in", "transfer_out"],
+          "maxLength": 20
+        },
+        "amount": {
+          "type": "number",
+          "description": "Positive EUR amount."
+        },
+        "date": {
+          "type": "string",
+          "description": "ISO date YYYY-MM-DD.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional note describing the entry.",
+          "minLength": 0,
+          "maxLength": 280
+        },
+        "isTransfer": {
+          "type": "boolean",
+          "description": "True if this entry is part of an internal/cross-workspace transfer."
+        },
+        "transferGroupId": {
+          "type": "string",
+          "description": "Shared identifier linking both sides of a transfer, or empty string.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "counterpartyAccountId": {
+          "type": "string",
+          "description": "Counterparty account ID for transfers, or empty string.",
+          "minLength": 0,
+          "maxLength": 128
+        },
+        "counterpartyAccountName": {
+          "type": "string",
+          "description": "Counterparty account name for transfers, or empty string.",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of the user who logged the entry.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdByName": {
+          "type": "string",
+          "description": "Display name of the user who logged the entry.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO creation timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "ISO last update timestamp.",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "id",
+        "accountId",
+        "accountName",
+        "scope",
+        "ownerId",
+        "familyId",
+        "type",
+        "amount",
+        "date",
+        "note",
+        "isTransfer",
+        "transferGroupId",
+        "counterpartyAccountId",
+        "counterpartyAccountName",
+        "createdByUid",
+        "createdByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles containing approval status, role, and active familyId."
+    },
+    "/families/{familyId}": {
+      "schema": { "$ref": "#/entities/FamilyWorkspace" },
+      "description": "Shared family workspaces keyed by their invite code / familyId."
+    },
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/FinanceAccount" },
+      "description": "Personal and Family EUR accounts."
+    },
+    "/entries/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "EUR ledger entries including deposits, withdrawals, and transfers."
+    }
+  }
+}

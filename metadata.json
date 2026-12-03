@@ -1,0 +1,6 @@
+{
+  "name": "Patrimoine EUR — Personal & Family Finance Tracker",
+  "description": "European personal and family wealth ledger with EUR accounts, cross-workspace transfers, Firebase Auth, Admin approval gate, and Recharts balance analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

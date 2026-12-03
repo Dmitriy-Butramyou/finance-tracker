@@ -1,0 +1,2049 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  onSnapshot,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  ArrowLeftRight,
+  Building2,
+  Edit3,
+  Landmark,
+  LogOut,
+  Minus,
+  Pencil,
+  Plus,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Users,
+  Wallet,
+} from 'lucide-react';
+import {
+  AccountModal,
+  ConfirmDeleteModal,
+  EntryModal,
+  TransferModal,
+} from './components/AccountAndEntryModals';
+import { AnalyticsCharts } from './components/AnalyticsCharts';
+import { ApprovalGateScreen, AuthScreen } from './components/AuthAndApprovalGate';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  AdminApprovalSection,
+  FamilyWorkspaceSection,
+} from './components/FamilyAndAdminViews';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+import {
+  AccountCategory,
+  ApprovalStatus,
+  FamilyWorkspace,
+  FinanceAccount,
+  LedgerEntry,
+  UserProfile,
+  UserRole,
+  WorkspaceScope,
+  WorkspaceView,
+} from './types/finance';
+import {
+  formatDateDisplay,
+  formatEUR,
+  generateInviteCode,
+  generateSafeId,
+  getEntrySignedDelta,
+  getTodayDateString,
+  roundEUR,
+} from './utils/formatters';
+
+type ActiveSection = 'overview' | 'ledger' | 'family' | 'admin';
+
+function MainFinanceTracker() {
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileLoading, setProfileLoading] = useState(false);
+
+  // Navigation & Workspace view state
+  const [activeSection, setActiveSection] = useState<ActiveSection>('overview');
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('combined');
+
+  // Firestore synced collections
+  const [personalAccounts, setPersonalAccounts] = useState<FinanceAccount[]>([]);
+  const [familyAccounts, setFamilyAccounts] = useState<FinanceAccount[]>([]);
+  const [personalEntries, setPersonalEntries] = useState<LedgerEntry[]>([]);
+  const [familyEntries, setFamilyEntries] = useState<LedgerEntry[]>([]);
+  const [familyWorkspace, setFamilyWorkspace] = useState<FamilyWorkspace | null>(null);
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+
+  // Ledger filters
+  const [searchQuery, setSearchQuery] = useState('');
+  const [filterAccountId, setFilterAccountId] = useState<string>('ALL');
+  const [filterEntryKind, setFilterEntryKind] = useState<'ALL' | 'deposit' | 'withdrawal' | 'transfer'>('ALL');
+
+  // Modals state
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalDefaultScope, setAccountModalDefaultScope] = useState<WorkspaceScope>('personal');
+  const [editingAccount, setEditingAccount] = useState<FinanceAccount | null>(null);
+
+  const [entryModalOpen, setEntryModalOpen] = useState(false);
+  const [entryModalDefaultAccount, setEntryModalDefaultAccount] = useState<string | undefined>(undefined);
+  const [entryModalDirection, setEntryModalDirection] = useState<'deposit' | 'withdrawal'>('deposit');
+  const [editingEntry, setEditingEntry] = useState<LedgerEntry | null>(null);
+
+  const [transferModalOpen, setTransferModalOpen] = useState(false);
+  const [transferDefaultFromId, setTransferDefaultFromId] = useState<string | undefined>(undefined);
+
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'account'; account: FinanceAccount }
+    | { kind: 'entry'; entry: LedgerEntry }
+    | null
+  >(null);
+
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3500);
+  }, []);
+
+  // Capture ?invite=CODE from URL query string
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('invite')?.trim().toUpperCase() || null;
+    if (code) {
+      sessionStorage.setItem('patrimoine_invite_code', code);
+      return code;
+    }
+    return sessionStorage.getItem('patrimoine_invite_code');
+  });
+
+  // 1. Auth state listener & automatic UserProfile bootstrap
+  const ensureOrFetchUserProfile = useCallback(async (user: User) => {
+    const userDocRef = doc(db, 'users', user.uid);
+    try {
+      const snap = await getDoc(userDocRef);
+      if (snap.exists()) {
+        const data = snap.data() as UserProfile;
+        setUserProfile(data);
+        return;
+      }
+
+      const isOwnerAdmin =
+        user.emailVerified &&
+        (user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase());
+
+      const nowIso = new Date().toISOString();
+      const newProfile: UserProfile = {
+        uid: user.uid,
+        email: (user.email || 'user@domain.eu').slice(0, 254),
+        displayName: (
+          user.displayName ||
+          user.email?.split('@')[0] ||
+          'Account Holder'
+        ).slice(0, 100),
+        role: isOwnerAdmin ? 'admin' : 'user',
+        status: isOwnerAdmin ? 'approved' : 'pending',
+        familyId: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      await setDoc(userDocRef, newProfile);
+      setUserProfile(newProfile);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthUser(user);
+      if (!user) {
+        setUserProfile(null);
+        setPersonalAccounts([]);
+        setFamilyAccounts([]);
+        setPersonalEntries([]);
+        setFamilyEntries([]);
+        setFamilyWorkspace(null);
+        setAllUsers([]);
+        setAuthReady(true);
+        return;
+      }
+
+      setProfileLoading(true);
+      try {
+        await ensureOrFetchUserProfile(user);
+      } finally {
+        setProfileLoading(false);
+        setAuthReady(true);
+      }
+    });
+    return () => unsub();
+  }, [ensureOrFetchUserProfile]);
+
+  // Real-time subscription to own /users/{uid} document
+  useEffect(() => {
+    if (!authReady || !authUser) return;
+    const userDocRef = doc(db, 'users', authUser.uid);
+    const unsub = onSnapshot(
+      userDocRef,
+      (snap) => {
+        if (snap.exists()) {
+          setUserProfile(snap.data() as UserProfile);
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, `users/${authUser.uid}`);
+      }
+    );
+    return () => unsub();
+  }, [authReady, authUser]);
+
+  // If user has a pendingInviteCode and is approved without a family, guide them to the Family section
+  useEffect(() => {
+    if (
+      userProfile?.status === 'approved' &&
+      pendingInviteCode &&
+      !userProfile.familyId
+    ) {
+      setActiveSection('family');
+    }
+  }, [userProfile?.status, userProfile?.familyId, pendingInviteCode]);
+
+  // 2. Real-time subscriptions to Personal Accounts & Personal Entries (only when approved)
+  useEffect(() => {
+    if (!authReady || !authUser || !userProfile || userProfile.status !== 'approved') {
+      setPersonalAccounts([]);
+      setPersonalEntries([]);
+      return;
+    }
+
+    const personalAccQuery = query(
+      collection(db, 'accounts'),
+      where('scope', '==', 'personal'),
+      where('ownerId', '==', authUser.uid)
+    );
+
+    const unsubAcc = onSnapshot(
+      personalAccQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as FinanceAccount)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        setPersonalAccounts(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'accounts');
+      }
+    );
+
+    const personalEntQuery = query(
+      collection(db, 'entries'),
+      where('scope', '==', 'personal'),
+      where('ownerId', '==', authUser.uid)
+    );
+
+    const unsubEnt = onSnapshot(
+      personalEntQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as LedgerEntry)
+          .sort(
+            (a, b) =>
+              b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+          );
+        setPersonalEntries(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'entries');
+      }
+    );
+
+    return () => {
+      unsubAcc();
+      unsubEnt();
+    };
+  }, [authReady, authUser, userProfile?.status]);
+
+  // 3. Real-time subscriptions to Family Workspace, Family Accounts & Family Entries
+  useEffect(() => {
+    if (
+      !authReady ||
+      !authUser ||
+      !userProfile ||
+      userProfile.status !== 'approved' ||
+      !userProfile.familyId
+    ) {
+      setFamilyWorkspace(null);
+      setFamilyAccounts([]);
+      setFamilyEntries([]);
+      return;
+    }
+
+    const activeFamilyId = userProfile.familyId;
+    const familyRef = doc(db, 'families', activeFamilyId);
+
+    const unsubFam = onSnapshot(
+      familyRef,
+      (snap) => {
+        if (snap.exists()) {
+          setFamilyWorkspace(snap.data() as FamilyWorkspace);
+        } else {
+          setFamilyWorkspace(null);
+        }
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.GET, `families/${activeFamilyId}`);
+      }
+    );
+
+    const famAccQuery = query(
+      collection(db, 'accounts'),
+      where('scope', '==', 'family'),
+      where('familyId', '==', activeFamilyId)
+    );
+
+    const unsubFamAcc = onSnapshot(
+      famAccQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as FinanceAccount)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        setFamilyAccounts(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'accounts');
+      }
+    );
+
+    const famEntQuery = query(
+      collection(db, 'entries'),
+      where('scope', '==', 'family'),
+      where('familyId', '==', activeFamilyId)
+    );
+
+    const unsubFamEnt = onSnapshot(
+      famEntQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as LedgerEntry)
+          .sort(
+            (a, b) =>
+              b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+          );
+        setFamilyEntries(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'entries');
+      }
+    );
+
+    return () => {
+      unsubFam();
+      unsubFamAcc();
+      unsubFamEnt();
+    };
+  }, [authReady, authUser, userProfile?.status, userProfile?.familyId]);
+
+  // 4. Real-time subscription to /users for Admins
+  useEffect(() => {
+    if (
+      !authReady ||
+      !authUser ||
+      !userProfile ||
+      userProfile.status !== 'approved' ||
+      userProfile.role !== 'admin'
+    ) {
+      setAllUsers([]);
+      return;
+    }
+
+    const unsubUsers = onSnapshot(
+      collection(db, 'users'),
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as UserProfile)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        setAllUsers(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'users');
+      }
+    );
+
+    return () => unsubUsers();
+  }, [authReady, authUser, userProfile?.status, userProfile?.role]);
+
+  // Derived combined and view-filtered accounts & entries
+  const allAccessibleAccounts = useMemo(
+    () => [...personalAccounts, ...familyAccounts],
+    [personalAccounts, familyAccounts]
+  );
+
+  const allAccessibleEntries = useMemo(
+    () =>
+      [...personalEntries, ...familyEntries].sort(
+        (a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+      ),
+    [personalEntries, familyEntries]
+  );
+
+  const visibleAccounts = useMemo(() => {
+    if (workspaceView === 'personal') return personalAccounts;
+    if (workspaceView === 'family') return familyAccounts;
+    return allAccessibleAccounts;
+  }, [workspaceView, personalAccounts, familyAccounts, allAccessibleAccounts]);
+
+  const visibleEntries = useMemo(() => {
+    if (workspaceView === 'personal') return personalEntries;
+    if (workspaceView === 'family') return familyEntries;
+    return allAccessibleEntries;
+  }, [workspaceView, personalEntries, familyEntries, allAccessibleEntries]);
+
+  // Filtered ledger table rows
+  const filteredLedgerEntries = useMemo(() => {
+    return visibleEntries.filter((entry) => {
+      if (filterAccountId !== 'ALL' && entry.accountId !== filterAccountId) {
+        return false;
+      }
+      if (filterEntryKind === 'deposit' && entry.type !== 'deposit') return false;
+      if (filterEntryKind === 'withdrawal' && entry.type !== 'withdrawal') return false;
+      if (filterEntryKind === 'transfer' && !entry.isTransfer) return false;
+
+      if (searchQuery.trim()) {
+        const q = searchQuery.trim().toLowerCase();
+        const hay = `${entry.accountName} ${entry.note} ${entry.counterpartyAccountName} ${entry.createdByName} ${entry.date}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [visibleEntries, filterAccountId, filterEntryKind, searchQuery]);
+
+  // Totals & Category Breakdown for Active View
+  const metrics = useMemo(() => {
+    const totalBalance = roundEUR(
+      visibleAccounts.reduce((sum, acc) => sum + acc.balance, 0)
+    );
+    const bankTotal = roundEUR(
+      visibleAccounts
+        .filter((a) => a.category === 'bank')
+        .reduce((sum, acc) => sum + acc.balance, 0)
+    );
+    const cashTotal = roundEUR(
+      visibleAccounts
+        .filter((a) => a.category === 'cash')
+        .reduce((sum, acc) => sum + acc.balance, 0)
+    );
+    const savingsTotal = roundEUR(
+      visibleAccounts
+        .filter((a) => a.category === 'savings')
+        .reduce((sum, acc) => sum + acc.balance, 0)
+    );
+    const personalTotal = roundEUR(
+      personalAccounts.reduce((sum, acc) => sum + acc.balance, 0)
+    );
+    const familyTotal = roundEUR(
+      familyAccounts.reduce((sum, acc) => sum + acc.balance, 0)
+    );
+    return {
+      totalBalance,
+      bankTotal,
+      cashTotal,
+      savingsTotal,
+      personalTotal,
+      familyTotal,
+    };
+  }, [visibleAccounts, personalAccounts, familyAccounts]);
+
+  // =========================================================================
+  // MUTATION HANDLERS (ACCOUNTS, ENTRIES, TRANSFERS, FAMILY, ADMIN)
+  // =========================================================================
+
+  const handleSaveAccount = async (data: {
+    id?: string;
+    name: string;
+    category: AccountCategory;
+    scope: WorkspaceScope;
+    initialBalance: number;
+  }) => {
+    if (!authUser || !userProfile) return;
+    const nowIso = new Date().toISOString();
+
+    if (data.id) {
+      // Edit existing account metadata
+      const accRef = doc(db, 'accounts', data.id);
+      try {
+        await updateDoc(accRef, {
+          name: data.name,
+          category: data.category,
+          updatedAt: nowIso,
+        });
+        showToast(`Updated account "${data.name}".`);
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `accounts/${data.id}`);
+      }
+      return;
+    }
+
+    // Create new account (+ optional opening balance entry)
+    const accountId = generateSafeId('acc');
+    const familyId = data.scope === 'family' ? userProfile.familyId : '';
+    const newAccount: FinanceAccount = {
+      id: accountId,
+      name: data.name,
+      category: data.category,
+      scope: data.scope,
+      ownerId: authUser.uid,
+      familyId,
+      balance: roundEUR(data.initialBalance),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'accounts', accountId), newAccount);
+
+    if (data.initialBalance !== 0) {
+      const entryId = generateSafeId('ent');
+      const isPositive = data.initialBalance > 0;
+      const openingEntry: LedgerEntry = {
+        id: entryId,
+        accountId,
+        accountName: data.name,
+        scope: data.scope,
+        ownerId: authUser.uid,
+        familyId,
+        type: isPositive ? 'deposit' : 'withdrawal',
+        amount: roundEUR(Math.abs(data.initialBalance)),
+        date: getTodayDateString(),
+        note: 'Opening account balance',
+        isTransfer: false,
+        transferGroupId: '',
+        counterpartyAccountId: '',
+        counterpartyAccountName: '',
+        createdByUid: authUser.uid,
+        createdByName: userProfile.displayName,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      batch.set(doc(db, 'entries', entryId), openingEntry);
+    }
+
+    try {
+      await batch.commit();
+      showToast(`Created EUR account "${data.name}".`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `accounts/${accountId}`);
+    }
+  };
+
+  const handleDeleteAccount = async (account: FinanceAccount) => {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'accounts', account.id));
+
+    // Delete entries belonging to this account
+    const relatedEntries = allAccessibleEntries.filter((e) => e.accountId === account.id);
+    for (const ent of relatedEntries) {
+      batch.delete(doc(db, 'entries', ent.id));
+    }
+
+    try {
+      await batch.commit();
+      showToast(`Deleted account "${account.name}" and its ledger entries.`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `accounts/${account.id}`);
+    }
+  };
+
+  const handleSaveEntry = async (data: {
+    entryId?: string;
+    accountId: string;
+    type: 'deposit' | 'withdrawal';
+    amount: number;
+    date: string;
+    note: string;
+  }) => {
+    if (!authUser || !userProfile) return;
+    const nowIso = new Date().toISOString();
+    const targetAccount = allAccessibleAccounts.find((a) => a.id === data.accountId);
+    if (!targetAccount) {
+      throw new Error('Target account not found.');
+    }
+
+    const batch = writeBatch(db);
+
+    if (data.entryId) {
+      const existingEntry = allAccessibleEntries.find((e) => e.id === data.entryId);
+      if (!existingEntry) throw new Error('Original entry not found.');
+
+      // If editing a transfer entry, update both sides of the transfer atomically
+      if (existingEntry.isTransfer && existingEntry.transferGroupId) {
+        const siblingEntry = allAccessibleEntries.find(
+          (e) =>
+            e.transferGroupId === existingEntry.transferGroupId &&
+            e.id !== existingEntry.id
+        );
+        const oldSigned = getEntrySignedDelta(existingEntry);
+        const newType = existingEntry.type; // keep transfer_in or transfer_out
+        const newSigned = getEntrySignedDelta({ type: newType, amount: data.amount });
+        const diff = roundEUR(newSigned - oldSigned);
+
+        batch.update(doc(db, 'entries', existingEntry.id), {
+          amount: roundEUR(data.amount),
+          date: data.date,
+          note: data.note,
+          updatedAt: nowIso,
+        });
+        batch.update(doc(db, 'accounts', targetAccount.id), {
+          balance: roundEUR(targetAccount.balance + diff),
+          updatedAt: nowIso,
+        });
+
+        if (siblingEntry) {
+          const siblingAcc = allAccessibleAccounts.find(
+            (a) => a.id === siblingEntry.accountId
+          );
+          if (siblingAcc) {
+            const sibOldSigned = getEntrySignedDelta(siblingEntry);
+            const sibNewSigned = getEntrySignedDelta({
+              type: siblingEntry.type,
+              amount: data.amount,
+            });
+            const sibDiff = roundEUR(sibNewSigned - sibOldSigned);
+            batch.update(doc(db, 'entries', siblingEntry.id), {
+              amount: roundEUR(data.amount),
+              date: data.date,
+              note: data.note,
+              updatedAt: nowIso,
+            });
+            batch.update(doc(db, 'accounts', siblingAcc.id), {
+              balance: roundEUR(siblingAcc.balance + sibDiff),
+              updatedAt: nowIso,
+            });
+          }
+        }
+      } else {
+        // Standard deposit / withdrawal edit
+        const oldSigned = getEntrySignedDelta(existingEntry);
+        const newSigned = getEntrySignedDelta({ type: data.type, amount: data.amount });
+        const balanceDelta = roundEUR(newSigned - oldSigned);
+
+        batch.update(doc(db, 'entries', existingEntry.id), {
+          type: data.type,
+          amount: roundEUR(data.amount),
+          date: data.date,
+          note: data.note,
+          updatedAt: nowIso,
+        });
+        batch.update(doc(db, 'accounts', targetAccount.id), {
+          balance: roundEUR(targetAccount.balance + balanceDelta),
+          updatedAt: nowIso,
+        });
+      }
+
+      try {
+        await batch.commit();
+        showToast('Updated ledger entry and reconciled account balance.');
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, `entries/${data.entryId}`);
+      }
+      return;
+    }
+
+    // Create a new deposit (+) or withdrawal (-) entry
+    const entryId = generateSafeId('ent');
+    const newEntry: LedgerEntry = {
+      id: entryId,
+      accountId: targetAccount.id,
+      accountName: targetAccount.name,
+      scope: targetAccount.scope,
+      ownerId: authUser.uid,
+      familyId: targetAccount.scope === 'family' ? targetAccount.familyId : '',
+      type: data.type,
+      amount: roundEUR(data.amount),
+      date: data.date,
+      note: data.note,
+      isTransfer: false,
+      transferGroupId: '',
+      counterpartyAccountId: '',
+      counterpartyAccountName: '',
+      createdByUid: authUser.uid,
+      createdByName: userProfile.displayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const delta = getEntrySignedDelta(newEntry);
+    batch.set(doc(db, 'entries', entryId), newEntry);
+    batch.update(doc(db, 'accounts', targetAccount.id), {
+      balance: roundEUR(targetAccount.balance + delta),
+      updatedAt: nowIso,
+    });
+
+    try {
+      await batch.commit();
+      showToast(
+        `Recorded ${data.type === 'deposit' ? '+' : '-'}${formatEUR(data.amount)} on ${targetAccount.name}.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `entries/${entryId}`);
+    }
+  };
+
+  const handleDeleteEntry = async (entry: LedgerEntry) => {
+    const nowIso = new Date().toISOString();
+    const batch = writeBatch(db);
+
+    const parentAcc = allAccessibleAccounts.find((a) => a.id === entry.accountId);
+    const reverseDelta = roundEUR(-getEntrySignedDelta(entry));
+
+    batch.delete(doc(db, 'entries', entry.id));
+    if (parentAcc) {
+      batch.update(doc(db, 'accounts', parentAcc.id), {
+        balance: roundEUR(parentAcc.balance + reverseDelta),
+        updatedAt: nowIso,
+      });
+    }
+
+    // If part of a transfer pair, also delete and reconcile the counterparty entry
+    if (entry.isTransfer && entry.transferGroupId) {
+      const sibling = allAccessibleEntries.find(
+        (e) => e.transferGroupId === entry.transferGroupId && e.id !== entry.id
+      );
+      if (sibling) {
+        batch.delete(doc(db, 'entries', sibling.id));
+        const siblingAcc = allAccessibleAccounts.find((a) => a.id === sibling.accountId);
+        if (siblingAcc) {
+          const sibReverse = roundEUR(-getEntrySignedDelta(sibling));
+          batch.update(doc(db, 'accounts', siblingAcc.id), {
+            balance: roundEUR(siblingAcc.balance + sibReverse),
+            updatedAt: nowIso,
+          });
+        }
+      }
+    }
+
+    try {
+      await batch.commit();
+      showToast('Deleted entry and restored account balance.');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `entries/${entry.id}`);
+    }
+  };
+
+  const handleTransfer = async (data: {
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    date: string;
+    note: string;
+  }) => {
+    if (!authUser || !userProfile) return;
+    const fromAcc = allAccessibleAccounts.find((a) => a.id === data.fromAccountId);
+    const toAcc = allAccessibleAccounts.find((a) => a.id === data.toAccountId);
+    if (!fromAcc || !toAcc) throw new Error('Source or destination account not found.');
+
+    const nowIso = new Date().toISOString();
+    const transferGroupId = generateSafeId('trf');
+    const outEntryId = generateSafeId('ent');
+    const inEntryId = generateSafeId('ent');
+    const cleanAmount = roundEUR(data.amount);
+
+    const outEntry: LedgerEntry = {
+      id: outEntryId,
+      accountId: fromAcc.id,
+      accountName: fromAcc.name,
+      scope: fromAcc.scope,
+      ownerId: authUser.uid,
+      familyId: fromAcc.scope === 'family' ? fromAcc.familyId : '',
+      type: 'transfer_out',
+      amount: cleanAmount,
+      date: data.date,
+      note: data.note || `Transfer to ${toAcc.name}`,
+      isTransfer: true,
+      transferGroupId,
+      counterpartyAccountId: toAcc.id,
+      counterpartyAccountName: toAcc.name,
+      createdByUid: authUser.uid,
+      createdByName: userProfile.displayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const inEntry: LedgerEntry = {
+      id: inEntryId,
+      accountId: toAcc.id,
+      accountName: toAcc.name,
+      scope: toAcc.scope,
+      ownerId: authUser.uid,
+      familyId: toAcc.scope === 'family' ? toAcc.familyId : '',
+      type: 'transfer_in',
+      amount: cleanAmount,
+      date: data.date,
+      note: data.note || `Transfer from ${fromAcc.name}`,
+      isTransfer: true,
+      transferGroupId,
+      counterpartyAccountId: fromAcc.id,
+      counterpartyAccountName: fromAcc.name,
+      createdByUid: authUser.uid,
+      createdByName: userProfile.displayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'entries', outEntryId), outEntry);
+    batch.set(doc(db, 'entries', inEntryId), inEntry);
+    batch.update(doc(db, 'accounts', fromAcc.id), {
+      balance: roundEUR(fromAcc.balance - cleanAmount),
+      updatedAt: nowIso,
+    });
+    batch.update(doc(db, 'accounts', toAcc.id), {
+      balance: roundEUR(toAcc.balance + cleanAmount),
+      updatedAt: nowIso,
+    });
+
+    try {
+      await batch.commit();
+      showToast(`Transferred ${formatEUR(cleanAmount)} from ${fromAcc.name} to ${toAcc.name}.`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `entries/${transferGroupId}`);
+    }
+  };
+
+  // Family creation, joining, and leaving
+  const handleCreateFamily = async (familyName: string) => {
+    if (!authUser || !userProfile) return;
+    const inviteCode = generateInviteCode();
+    const nowIso = new Date().toISOString();
+    const memberLabel = `${userProfile.displayName} (${userProfile.email})`.slice(0, 160);
+
+    const newFamily: FamilyWorkspace = {
+      id: inviteCode,
+      name: familyName,
+      inviteCode,
+      createdBy: authUser.uid,
+      memberIds: [authUser.uid],
+      memberNames: [memberLabel],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'families', inviteCode), newFamily);
+    batch.update(doc(db, 'users', authUser.uid), {
+      familyId: inviteCode,
+      updatedAt: nowIso,
+    });
+
+    try {
+      await batch.commit();
+      sessionStorage.removeItem('patrimoine_invite_code');
+      setPendingInviteCode(null);
+      showToast(`Created Family workspace "${familyName}" (Invite Code: ${inviteCode}).`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `families/${inviteCode}`);
+    }
+  };
+
+  const handleJoinFamily = async (inviteCode: string) => {
+    if (!authUser || !userProfile) return;
+    const familyRef = doc(db, 'families', inviteCode);
+
+    let snap;
+    try {
+      snap = await getDoc(familyRef);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `families/${inviteCode}`);
+    }
+
+    if (!snap || !snap.exists()) {
+      throw new Error(`No Family workspace found with invite code "${inviteCode}".`);
+    }
+
+    const famData = snap.data() as FamilyWorkspace;
+    if (famData.memberIds.length >= 20 && !famData.memberIds.includes(authUser.uid)) {
+      throw new Error('This Family workspace has reached the maximum of 20 members.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const memberLabel = `${userProfile.displayName} (${userProfile.email})`.slice(0, 160);
+    const alreadyMember = famData.memberIds.includes(authUser.uid);
+
+    const updatedMemberIds = alreadyMember
+      ? famData.memberIds
+      : [...famData.memberIds, authUser.uid];
+    const updatedMemberNames = alreadyMember
+      ? famData.memberNames
+      : [...famData.memberNames, memberLabel];
+
+    const batch = writeBatch(db);
+    if (!alreadyMember) {
+      batch.update(familyRef, {
+        memberIds: updatedMemberIds,
+        memberNames: updatedMemberNames,
+        updatedAt: nowIso,
+      });
+    }
+    batch.update(doc(db, 'users', authUser.uid), {
+      familyId: inviteCode,
+      updatedAt: nowIso,
+    });
+
+    try {
+      await batch.commit();
+      sessionStorage.removeItem('patrimoine_invite_code');
+      setPendingInviteCode(null);
+      if (window.location.search.includes('invite=')) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+      showToast(`Joined Family workspace "${famData.name}".`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `families/${inviteCode}`);
+    }
+  };
+
+  const handleLeaveFamily = async () => {
+    if (!authUser || !userProfile || !familyWorkspace) return;
+    const nowIso = new Date().toISOString();
+
+    try {
+      await updateDoc(doc(db, 'users', authUser.uid), {
+        familyId: '',
+        updatedAt: nowIso,
+      });
+      if (workspaceView === 'family') {
+        setWorkspaceView('personal');
+      }
+      showToast(`Left Family workspace "${familyWorkspace.name}".`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${authUser.uid}`);
+    }
+  };
+
+  const handleAdminUpdateUser = async (
+    targetUid: string,
+    status: ApprovalStatus,
+    role: UserRole
+  ) => {
+    const nowIso = new Date().toISOString();
+    try {
+      await updateDoc(doc(db, 'users', targetUid), {
+        status,
+        role,
+        updatedAt: nowIso,
+      });
+      showToast(`Updated user access (${status.toUpperCase()} · ${role.toUpperCase()}).`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `users/${targetUid}`);
+    }
+  };
+
+  // =========================================================================
+  // RENDER GATES (LOADING, UNAUTHENTICATED, PENDING APPROVAL)
+  // =========================================================================
+
+  if (!authReady || profileLoading) {
+    return (
+      <div className="min-h-screen bg-[#FAF8F5] text-[#18181B] flex items-center justify-center p-6">
+        <div className="bg-white border border-[#E5E0D8] px-8 py-6 text-center">
+          <div className="font-display text-lg font-semibold mb-1">Patrimoine EUR</div>
+          <div className="text-xs text-[#57534E] font-mono">
+            Verifying security credentials &amp; ledger state...
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser || !userProfile) {
+    return <AuthScreen pendingInviteCode={pendingInviteCode} />;
+  }
+
+  if (userProfile.status !== 'approved') {
+    return (
+      <ApprovalGateScreen
+        profile={userProfile}
+        onRefreshProfile={async () => {
+          await ensureOrFetchUserProfile(authUser);
+        }}
+      />
+    );
+  }
+
+  const pendingApprovalsCount = allUsers.filter((u) => u.status === 'pending').length;
+
+  return (
+    <div className="min-h-screen bg-[#FAF8F5] text-[#18181B] flex flex-col">
+      {/* COMPLIANT 3-ZONE TOP BAR CONTRACT */}
+      <header className="w-full bg-white border-b border-[#E5E0D8] px-6 py-4 flex items-center justify-between gap-8 sticky top-0 z-30">
+        {/* Zone 1: Brand Title (Single text element) */}
+        <a
+          href="#overview"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveSection('overview');
+          }}
+          className="font-display text-lg font-semibold tracking-tight text-[#18181B] whitespace-nowrap shrink-0"
+        >
+          Patrimoine EUR
+        </a>
+
+        {/* Zone 2: 4 Concise Single-Line Nav Links */}
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[#57534E]">
+          <button
+            type="button"
+            onClick={() => setActiveSection('overview')}
+            className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
+              activeSection === 'overview'
+                ? 'text-[#18181B] border-b-2 border-[#0F5338]'
+                : ''
+            }`}
+          >
+            Dashboard
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('ledger')}
+            className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
+              activeSection === 'ledger'
+                ? 'text-[#18181B] border-b-2 border-[#0F5338]'
+                : ''
+            }`}
+          >
+            Accounts &amp; Ledger
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('family')}
+            className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
+              activeSection === 'family'
+                ? 'text-[#18181B] border-b-2 border-[#0F5338]'
+                : ''
+            }`}
+          >
+            Family Space
+          </button>
+          {userProfile.role === 'admin' && (
+            <button
+              type="button"
+              onClick={() => setActiveSection('admin')}
+              className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
+                activeSection === 'admin'
+                  ? 'text-[#18181B] border-b-2 border-[#0F5338]'
+                  : ''
+              }`}
+            >
+              {pendingApprovalsCount > 0
+                ? `Admin Gate (${pendingApprovalsCount})`
+                : 'Admin Gate'}
+            </button>
+          )}
+        </nav>
+
+        {/* Zone 3: 1 Primary Action Button */}
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              if (allAccessibleAccounts.length === 0) {
+                setEditingAccount(null);
+                setAccountModalDefaultScope(
+                  workspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
+                );
+                setAccountModalOpen(true);
+              } else {
+                setEditingEntry(null);
+                setEntryModalDefaultAccount(visibleAccounts[0]?.id || allAccessibleAccounts[0]?.id);
+                setEntryModalDirection('deposit');
+                setEntryModalOpen(true);
+              }
+            }}
+            className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            + Log EUR Entry
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile Section Navigation Bar */}
+      <div className="md:hidden bg-white border-b border-[#E5E0D8] px-4 py-2 flex items-center gap-4 overflow-x-auto text-xs font-medium text-[#57534E]">
+        <button
+          type="button"
+          onClick={() => setActiveSection('overview')}
+          className={`py-1 whitespace-nowrap shrink-0 ${
+            activeSection === 'overview' ? 'text-[#0F5338] font-semibold' : ''
+          }`}
+        >
+          Dashboard
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('ledger')}
+          className={`py-1 whitespace-nowrap shrink-0 ${
+            activeSection === 'ledger' ? 'text-[#0F5338] font-semibold' : ''
+          }`}
+        >
+          Accounts &amp; Ledger
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('family')}
+          className={`py-1 whitespace-nowrap shrink-0 ${
+            activeSection === 'family' ? 'text-[#0F5338] font-semibold' : ''
+          }`}
+        >
+          Family Space
+        </button>
+        {userProfile.role === 'admin' && (
+          <button
+            type="button"
+            onClick={() => setActiveSection('admin')}
+            className={`py-1 whitespace-nowrap shrink-0 ${
+              activeSection === 'admin' ? 'text-[#0F5338] font-semibold' : ''
+            }`}
+          >
+            Admin Gate ({pendingApprovalsCount})
+          </button>
+        )}
+      </div>
+
+      {/* Toast Feedback Banner */}
+      {toastMessage && (
+        <div className="bg-[#18181B] text-white px-6 py-2.5 text-xs flex items-center justify-between">
+          <span>{toastMessage}</span>
+          <button
+            type="button"
+            onClick={() => setToastMessage(null)}
+            className="text-[#E5E0D8] hover:text-white ml-4 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* MAIN WORKSPACE CANVAS */}
+      <main className="flex-1 max-w-[1360px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
+        {/* Workspace Toolbar: View Switcher (Personal | Family | Combined) & Secondary Actions */}
+        <section className="bg-white border border-[#E5E0D8] p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+            <div>
+              <div className="text-xs text-[#57534E] mb-1">Active View Scope</div>
+              {/* View Switcher: Personal | Family | Combined */}
+              <div className="inline-flex items-center gap-1 p-1 bg-[#FAF8F5] border border-[#E5E0D8]">
+                {(
+                  [
+                    { id: 'personal', label: 'Personal' },
+                    { id: 'family', label: 'Family' },
+                    { id: 'combined', label: 'Combined' },
+                  ] as { id: WorkspaceView; label: string }[]
+                ).map((view) => (
+                  <button
+                    key={view.id}
+                    type="button"
+                    onClick={() => setWorkspaceView(view.id)}
+                    className={`px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      workspaceView === view.id
+                        ? 'bg-[#18181B] text-white'
+                        : 'text-[#57534E] hover:text-[#18181B]'
+                    }`}
+                  >
+                    {view.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="hidden sm:block h-8 w-px bg-[#E5E0D8] mx-1" />
+
+            <div className="text-xs text-[#57534E] space-y-0.5">
+              <div>
+                Signed in as{' '}
+                <span className="font-medium text-[#18181B]">{userProfile.displayName}</span>
+                <span> · </span>
+                <span className="font-mono">{userProfile.email}</span>
+              </div>
+              <div>
+                <span>Personal: {formatEUR(metrics.personalTotal)}</span>
+                <span> · </span>
+                <span>
+                  Family ({familyWorkspace ? familyWorkspace.name : 'Not Joined'}):{' '}
+                  {formatEUR(metrics.familyTotal)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingAccount(null);
+                setAccountModalDefaultScope(
+                  workspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
+                );
+                setAccountModalOpen(true);
+              }}
+              className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#0F5338]" />
+              <span>New Account</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={allAccessibleAccounts.length < 2}
+              onClick={() => {
+                setTransferDefaultFromId(visibleAccounts[0]?.id || allAccessibleAccounts[0]?.id);
+                setTransferModalOpen(true);
+              }}
+              className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5 text-[#0F5338]" />
+              <span>Transfer EUR</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => signOut(auth)}
+              className="px-3 py-2 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#57534E] hover:text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Pending Invite Banner if user opened an invite link */}
+        {pendingInviteCode && !userProfile.familyId && (
+          <section className="bg-[#F3F0EA] border border-[#0F5338] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="text-xs text-[#18181B]">
+              You opened a Family invitation link for code{' '}
+              <span className="font-mono font-semibold text-[#0F5338]">{pendingInviteCode}</span>.
+              Join now to access shared family accounts.
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleJoinFamily(pendingInviteCode)}
+                className="px-3 py-1.5 bg-[#0F5338] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+              >
+                Join Family {pendingInviteCode}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  sessionStorage.removeItem('patrimoine_invite_code');
+                  setPendingInviteCode(null);
+                }}
+                className="px-2.5 py-1.5 text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* SECTION 1: DASHBOARD OVERVIEW */}
+        {activeSection === 'overview' && (
+          <div className="space-y-8">
+            {/* Total EUR Balance & Asset Breakdown Strip */}
+            <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white border border-[#E5E0D8] p-6">
+                <div className="text-xs text-[#57534E] mb-2">
+                  {workspaceView === 'personal'
+                    ? 'Personal Net Balance (EUR)'
+                    : workspaceView === 'family'
+                    ? 'Family Shared Balance (EUR)'
+                    : 'Combined Total Balance (EUR)'}
+                </div>
+                <div className="font-mono text-3xl font-semibold tabular-nums text-[#18181B] mb-2">
+                  {formatEUR(metrics.totalBalance)}
+                </div>
+                <div className="text-xs text-[#57534E]">
+                  {visibleAccounts.length} Active Account{visibleAccounts.length === 1 ? '' : 's'} ·{' '}
+                  {visibleEntries.length} Ledger Entr{visibleEntries.length === 1 ? 'y' : 'ies'}
+                </div>
+              </div>
+
+              <div className="bg-white border border-[#E5E0D8] p-6">
+                <div className="flex items-center justify-between text-xs text-[#57534E] mb-2">
+                  <span>Bank Accounts (EUR)</span>
+                  <Landmark className="w-4 h-4 text-[#0F5338]" />
+                </div>
+                <div className="font-mono text-2xl font-semibold tabular-nums text-[#18181B] mb-2">
+                  {formatEUR(metrics.bankTotal)}
+                </div>
+                <div className="text-xs text-[#57534E]">
+                  {visibleAccounts.filter((a) => a.category === 'bank').length} Checking / Bank
+                  Account(s)
+                </div>
+              </div>
+
+              <div className="bg-white border border-[#E5E0D8] p-6">
+                <div className="flex items-center justify-between text-xs text-[#57534E] mb-2">
+                  <span>Cash Savings (EUR)</span>
+                  <Wallet className="w-4 h-4 text-[#0F5338]" />
+                </div>
+                <div className="font-mono text-2xl font-semibold tabular-nums text-[#18181B] mb-2">
+                  {formatEUR(metrics.cashTotal)}
+                </div>
+                <div className="text-xs text-[#57534E]">
+                  {visibleAccounts.filter((a) => a.category === 'cash').length} Physical Cash
+                  Account(s)
+                </div>
+              </div>
+
+              <div className="bg-white border border-[#E5E0D8] p-6">
+                <div className="flex items-center justify-between text-xs text-[#57534E] mb-2">
+                  <span>Savings Vaults (EUR)</span>
+                  <Building2 className="w-4 h-4 text-[#0F5338]" />
+                </div>
+                <div className="font-mono text-2xl font-semibold tabular-nums text-[#18181B] mb-2">
+                  {formatEUR(metrics.savingsTotal)}
+                </div>
+                <div className="text-xs text-[#57534E]">
+                  {visibleAccounts.filter((a) => a.category === 'savings').length} Reserve / Savings
+                  Account(s)
+                </div>
+              </div>
+            </section>
+
+            {/* Recharts Analytics Graphs */}
+            <AnalyticsCharts
+              accounts={visibleAccounts}
+              entries={visibleEntries}
+              activeView={workspaceView}
+            />
+
+            {/* Account Breakdown & Recent Entries Grid */}
+            <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Account Breakdown Card */}
+              <div className="lg:col-span-5 bg-white border border-[#E5E0D8] p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-4">
+                    <div>
+                      <div className="text-xs text-[#57534E]">
+                        Account Breakdown · EUR (€)
+                      </div>
+                      <h2 className="font-display text-lg font-semibold text-[#18181B]">
+                        Accounts in View ({visibleAccounts.length})
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAccount(null);
+                        setAccountModalDefaultScope(
+                          workspaceView === 'family' && userProfile.familyId
+                            ? 'family'
+                            : 'personal'
+                        );
+                        setAccountModalOpen(true);
+                      }}
+                      className="px-3 py-1.5 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-xs font-medium text-[#18181B] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-[#0F5338]" />
+                      <span>Add Account</span>
+                    </button>
+                  </div>
+
+                  {visibleAccounts.length === 0 ? (
+                    <div className="py-10 text-center">
+                      <p className="text-sm text-[#57534E] mb-4">
+                        {workspaceView === 'family' && !userProfile.familyId
+                          ? 'You have not joined a Family workspace yet.'
+                          : 'No EUR accounts exist in this view yet.'}
+                      </p>
+                      {workspaceView === 'family' && !userProfile.familyId ? (
+                        <button
+                          type="button"
+                          onClick={() => setActiveSection('family')}
+                          className="px-4 py-2 bg-[#0F5338] text-white text-xs font-medium cursor-pointer"
+                        >
+                          Create or Join a Family Workspace
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingAccount(null);
+                            setAccountModalDefaultScope(
+                              workspaceView === 'family' && userProfile.familyId
+                                ? 'family'
+                                : 'personal'
+                            );
+                            setAccountModalOpen(true);
+                          }}
+                          className="px-4 py-2 bg-[#0F5338] text-white text-xs font-medium cursor-pointer"
+                        >
+                          Create First EUR Account
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#E5E0D8]">
+                      {visibleAccounts.map((acc) => {
+                        const sharePct =
+                          metrics.totalBalance > 0 && acc.balance > 0
+                            ? Math.min(
+                                100,
+                                Math.round((acc.balance / metrics.totalBalance) * 100)
+                              )
+                            : 0;
+                        return (
+                          <div key={acc.id} className="py-3.5 first:pt-0 last:pb-0">
+                            <div className="flex items-start justify-between gap-3">
+                              <div>
+                                <div className="text-sm font-semibold text-[#18181B]">
+                                  {acc.name}
+                                </div>
+                                <div className="text-xs text-[#57534E] mt-0.5">
+                                  <span className="capitalize">
+                                    {acc.category === 'bank'
+                                      ? 'Bank Account'
+                                      : acc.category === 'cash'
+                                      ? 'Cash Savings'
+                                      : 'Savings Vault'}
+                                  </span>
+                                  <span> · </span>
+                                  <span className="capitalize">{acc.scope} Space</span>
+                                  {metrics.totalBalance > 0 && acc.balance > 0 && (
+                                    <>
+                                      <span> · </span>
+                                      <span className="font-mono">{sharePct}%</span>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="text-right">
+                                <div
+                                  className={`font-mono text-sm font-semibold tabular-nums ${
+                                    acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
+                                  }`}
+                                >
+                                  {formatEUR(acc.balance)}
+                                </div>
+                                <div className="inline-flex items-center gap-2 mt-1">
+                                  <button
+                                    type="button"
+                                    title="Add Deposit (+)"
+                                    onClick={() => {
+                                      setEditingEntry(null);
+                                      setEntryModalDefaultAccount(acc.id);
+                                      setEntryModalDirection('deposit');
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="text-xs font-mono text-[#15803D] hover:underline cursor-pointer"
+                                  >
+                                    +Add
+                                  </button>
+                                  <span className="text-[#E5E0D8]">/</span>
+                                  <button
+                                    type="button"
+                                    title="Subtract Withdrawal (-)"
+                                    onClick={() => {
+                                      setEditingEntry(null);
+                                      setEntryModalDefaultAccount(acc.id);
+                                      setEntryModalDirection('withdrawal');
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="text-xs font-mono text-[#B91C1C] hover:underline cursor-pointer"
+                                  >
+                                    -Sub
+                                  </button>
+                                  <span className="text-[#E5E0D8]">/</span>
+                                  <button
+                                    type="button"
+                                    title="Edit Account"
+                                    onClick={() => {
+                                      setEditingAccount(acc);
+                                      setAccountModalOpen(true);
+                                    }}
+                                    className="text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                                  >
+                                    Edit
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {visibleAccounts.length > 0 && (
+                  <div className="pt-4 mt-4 border-t border-[#E5E0D8] flex items-center justify-between text-xs">
+                    <span className="text-[#57534E]">Total Across Listed Accounts</span>
+                    <span className="font-mono font-semibold tabular-nums text-[#18181B]">
+                      {formatEUR(metrics.totalBalance)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Recent Ledger Activity Card */}
+              <div className="lg:col-span-7 bg-white border border-[#E5E0D8] p-6 flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-4">
+                    <div>
+                      <div className="text-xs text-[#57534E]">
+                        Chronological EUR Movements
+                      </div>
+                      <h2 className="font-display text-lg font-semibold text-[#18181B]">
+                        Recent Ledger Entries
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('ledger')}
+                      className="text-xs font-medium text-[#0F5338] hover:underline cursor-pointer"
+                    >
+                      View Full Ledger ({visibleEntries.length}) →
+                    </button>
+                  </div>
+
+                  {visibleEntries.length === 0 ? (
+                    <div className="py-10 text-center">
+                      <p className="text-sm text-[#57534E] mb-4">
+                        No deposits, withdrawals, or transfers logged in this view yet.
+                      </p>
+                      {visibleAccounts.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingEntry(null);
+                            setEntryModalDefaultAccount(visibleAccounts[0].id);
+                            setEntryModalDirection('deposit');
+                            setEntryModalOpen(true);
+                          }}
+                          className="px-4 py-2 bg-[#0F5338] text-white text-xs font-medium cursor-pointer"
+                        >
+                          Log First EUR Entry
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-[#E5E0D8]">
+                      {visibleEntries.slice(0, 8).map((entry) => {
+                        const signed = getEntrySignedDelta(entry);
+                        const isPositive = signed > 0;
+                        return (
+                          <div
+                            key={entry.id}
+                            className="py-3 first:pt-0 last:pb-0 flex items-center justify-between gap-4"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-sm font-medium text-[#18181B] truncate">
+                                {entry.note ||
+                                  (entry.isTransfer
+                                    ? entry.type === 'transfer_out'
+                                      ? `Transfer to ${entry.counterpartyAccountName}`
+                                      : `Transfer from ${entry.counterpartyAccountName}`
+                                    : entry.type === 'deposit'
+                                    ? 'EUR Deposit'
+                                    : 'EUR Withdrawal')}
+                              </div>
+                              <div className="text-xs text-[#57534E] mt-0.5">
+                                <span>{entry.accountName}</span>
+                                <span> · </span>
+                                <span className="capitalize">{entry.scope}</span>
+                                <span> · </span>
+                                <span className="font-mono">{formatDateDisplay(entry.date)}</span>
+                                {entry.isTransfer && (
+                                  <>
+                                    <span> · </span>
+                                    <span>Internal Transfer</span>
+                                  </>
+                                )}
+                                {entry.scope === 'family' && (
+                                  <>
+                                    <span> · </span>
+                                    <span>by {entry.createdByName}</span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-3 shrink-0">
+                              <span
+                                className={`font-mono text-sm font-semibold tabular-nums ${
+                                  isPositive ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                                }`}
+                              >
+                                {formatEUR(signed, true)}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  title="Edit Entry"
+                                  onClick={() => {
+                                    setEditingEntry(entry);
+                                    setEntryModalOpen(true);
+                                  }}
+                                  className="p-1 text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="Delete Entry"
+                                  onClick={() => setDeleteTarget({ kind: 'entry', entry })}
+                                  className="p-1 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* SECTION 2: ACCOUNTS & FULL LEDGER */}
+        {activeSection === 'ledger' && (
+          <div className="space-y-8">
+            {/* Accounts Management Table */}
+            <section className="bg-white border border-[#E5E0D8] p-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-[#E5E0D8] mb-5">
+                <div>
+                  <div className="text-xs text-[#57534E] mb-1">
+                    Personal &amp; Shared Family Accounts · EUR (€)
+                  </div>
+                  <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                    Managed EUR Accounts ({visibleAccounts.length})
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={allAccessibleAccounts.length < 2}
+                    onClick={() => {
+                      setTransferDefaultFromId(
+                        visibleAccounts[0]?.id || allAccessibleAccounts[0]?.id
+                      );
+                      setTransferModalOpen(true);
+                    }}
+                    className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5 text-[#0F5338]" />
+                    <span>Transfer Between Accounts</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingAccount(null);
+                      setAccountModalDefaultScope(
+                        workspaceView === 'family' && userProfile.familyId
+                          ? 'family'
+                          : 'personal'
+                      );
+                      setAccountModalOpen(true);
+                    }}
+                    className="px-3.5 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Create Account</span>
+                  </button>
+                </div>
+              </div>
+
+              {visibleAccounts.length === 0 ? (
+                <div className="py-8 text-center text-sm text-[#57534E]">
+                  No accounts found in the selected view. Click &ldquo;Create Account&rdquo; to add
+                  a Bank Account or Cash Savings reserve.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-[#E5E0D8] text-xs text-[#57534E]">
+                        <th className="py-3 pr-4 font-medium">Account Name</th>
+                        <th className="py-3 px-4 font-medium">Category &amp; Workspace</th>
+                        <th className="py-3 px-4 font-medium text-right">Current Balance (EUR)</th>
+                        <th className="py-3 pl-4 font-medium text-right">Quick Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5E0D8] text-sm">
+                      {visibleAccounts.map((acc) => (
+                        <tr key={acc.id} className="hover:bg-[#FAF8F5] transition-colors">
+                          <td className="py-3.5 pr-4 font-semibold text-[#18181B]">{acc.name}</td>
+                          <td className="py-3.5 px-4 text-xs text-[#57534E]">
+                            <span className="capitalize">
+                              {acc.category === 'bank'
+                                ? 'Bank Account'
+                                : acc.category === 'cash'
+                                ? 'Cash Savings'
+                                : 'Savings Vault'}
+                            </span>
+                            <span> · </span>
+                            <span className="capitalize">{acc.scope} Space</span>
+                          </td>
+                          <td
+                            className={`py-3.5 px-4 text-right font-mono font-semibold tabular-nums ${
+                              acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
+                            }`}
+                          >
+                            {formatEUR(acc.balance)}
+                          </td>
+                          <td className="py-3.5 pl-4 text-right">
+                            <div className="inline-flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingEntry(null);
+                                  setEntryModalDefaultAccount(acc.id);
+                                  setEntryModalDirection('deposit');
+                                  setEntryModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 bg-[#DCFCE7] text-[#15803D] text-xs font-mono font-medium hover:bg-[#15803D] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                + Deposit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingEntry(null);
+                                  setEntryModalDefaultAccount(acc.id);
+                                  setEntryModalDirection('withdrawal');
+                                  setEntryModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 bg-[#FEE2E2] text-[#B91C1C] text-xs font-mono font-medium hover:bg-[#B91C1C] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                              >
+                                - Withdraw
+                              </button>
+                              <button
+                                type="button"
+                                title="Edit Account"
+                                onClick={() => {
+                                  setEditingAccount(acc);
+                                  setAccountModalOpen(true);
+                                }}
+                                className="p-1.5 text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                title="Delete Account"
+                                onClick={() => setDeleteTarget({ kind: 'account', account: acc })}
+                                className="p-1.5 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {/* Full Filterable Ledger Table */}
+            <section className="bg-white border border-[#E5E0D8] p-6">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-[#E5E0D8] mb-5">
+                <div>
+                  <div className="text-xs text-[#57534E] mb-1">
+                    Complete Transaction History · Add, Subtract, Edit &amp; Delete
+                  </div>
+                  <h2 className="font-display text-xl font-semibold text-[#18181B]">
+                    EUR Ledger Entries ({filteredLedgerEntries.length})
+                  </h2>
+                </div>
+
+                {/* Search & Filters */}
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search note, account, date..."
+                      className="pl-8 pr-3 py-1.5 bg-[#FAF8F5] border border-[#E5E0D8] text-xs text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                    />
+                  </div>
+
+                  <select
+                    value={filterAccountId}
+                    onChange={(e) => setFilterAccountId(e.target.value)}
+                    className="px-3 py-1.5 bg-[#FAF8F5] border border-[#E5E0D8] text-xs text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                  >
+                    <option value="ALL">All Accounts in View</option>
+                    {visibleAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.name} ({acc.scope})
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="flex items-center gap-1 p-1 bg-[#FAF8F5] border border-[#E5E0D8]">
+                    {(
+                      [
+                        { id: 'ALL', label: 'All' },
+                        { id: 'deposit', label: 'Deposits (+)' },
+                        { id: 'withdrawal', label: 'Withdrawals (-)' },
+                        { id: 'transfer', label: 'Transfers' },
+                      ] as const
+                    ).map((kind) => (
+                      <button
+                        key={kind.id}
+                        type="button"
+                        onClick={() => setFilterEntryKind(kind.id)}
+                        className={`px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          filterEntryKind === kind.id
+                            ? 'bg-[#18181B] text-white'
+                            : 'text-[#57534E] hover:text-[#18181B]'
+                        }`}
+                      >
+                        {kind.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {filteredLedgerEntries.length === 0 ? (
+                <div className="py-10 text-center text-sm text-[#57534E]">
+                  No ledger entries match the active filters.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-[#E5E0D8] text-xs text-[#57534E]">
+                        <th className="py-3 pr-4 font-medium">Date</th>
+                        <th className="py-3 px-4 font-medium">Account &amp; Scope</th>
+                        <th className="py-3 px-4 font-medium">Note &amp; Classification</th>
+                        <th className="py-3 px-4 font-medium">Recorded By</th>
+                        <th className="py-3 px-4 font-medium text-right">Amount (EUR)</th>
+                        <th className="py-3 pl-4 font-medium text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#E5E0D8] text-sm">
+                      {filteredLedgerEntries.map((entry) => {
+                        const signed = getEntrySignedDelta(entry);
+                        const isPos = signed > 0;
+                        return (
+                          <tr key={entry.id} className="hover:bg-[#FAF8F5] transition-colors">
+                            <td className="py-3 pr-4 font-mono text-xs text-[#18181B] tabular-nums whitespace-nowrap">
+                              {formatDateDisplay(entry.date)}
+                            </td>
+                            <td className="py-3 px-4 text-xs">
+                              <span className="font-semibold text-[#18181B]">
+                                {entry.accountName}
+                              </span>
+                              <span className="text-[#57534E]"> · </span>
+                              <span className="text-[#57534E] capitalize">{entry.scope}</span>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-[#18181B]">
+                              <div>
+                                {entry.note ||
+                                  (entry.isTransfer
+                                    ? entry.type === 'transfer_out'
+                                      ? `Transfer to ${entry.counterpartyAccountName}`
+                                      : `Transfer from ${entry.counterpartyAccountName}`
+                                    : entry.type === 'deposit'
+                                    ? 'Deposit'
+                                    : 'Withdrawal')}
+                              </div>
+                              <div className="text-[#57534E] mt-0.5">
+                                {entry.isTransfer
+                                  ? `Internal Transfer · Counterparty: ${entry.counterpartyAccountName}`
+                                  : entry.type === 'deposit'
+                                  ? 'Deposit (+)'
+                                  : 'Withdrawal (-)'}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-xs text-[#57534E]">
+                              {entry.createdByName}
+                            </td>
+                            <td
+                              className={`py-3 px-4 text-right font-mono font-semibold tabular-nums whitespace-nowrap ${
+                                isPos ? 'text-[#15803D]' : 'text-[#B91C1C]'
+                              }`}
+                            >
+                              {formatEUR(signed, true)}
+                            </td>
+                            <td className="py-3 pl-4 text-right whitespace-nowrap">
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingEntry(entry);
+                                    setEntryModalOpen(true);
+                                  }}
+                                  className="px-2 py-1 text-xs text-[#57534E] hover:text-[#18181B] border border-[#E5E0D8] bg-white cursor-pointer"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteTarget({ kind: 'entry', entry })}
+                                  className="px-2 py-1 text-xs text-[#B91C1C] hover:bg-[#FEE2E2] border border-[#E5E0D8] bg-white cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* SECTION 3: FAMILY WORKSPACE */}
+        {activeSection === 'family' && (
+          <FamilyWorkspaceSection
+            profile={userProfile}
+            family={familyWorkspace}
+            familyAccounts={familyAccounts}
+            pendingInviteCode={pendingInviteCode}
+            onCreateFamily={handleCreateFamily}
+            onJoinFamily={handleJoinFamily}
+            onLeaveFamily={handleLeaveFamily}
+            onOpenNewFamilyAccount={() => {
+              setEditingAccount(null);
+              setAccountModalDefaultScope('family');
+              setAccountModalOpen(true);
+            }}
+          />
+        )}
+
+        {/* SECTION 4: ADMIN APPROVAL PANEL */}
+        {activeSection === 'admin' && userProfile.role === 'admin' && (
+          <AdminApprovalSection
+            currentAdmin={userProfile}
+            users={allUsers}
+            onUpdateUserStatus={handleAdminUpdateUser}
+          />
+        )}
+      </main>
+
+      {/* Footer */}
+      <footer className="w-full border-t border-[#E5E0D8] bg-white px-6 py-4 mt-12">
+        <div className="max-w-[1360px] mx-auto flex flex-col sm:flex-row items-center justify-between text-xs text-[#57534E] gap-2">
+          <span>Patrimoine EUR · Personal &amp; Family Wealth Ledger (EUR €)</span>
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#0F5338]" />
+            <span>
+              Role: <strong className="capitalize text-[#18181B]">{userProfile.role}</strong> ·
+              Status: <strong className="capitalize text-[#15803D]">{userProfile.status}</strong>
+            </span>
+          </span>
+        </div>
+      </footer>
+
+      {/* MODALS */}
+      <AccountModal
+        isOpen={accountModalOpen}
+        onClose={() => {
+          setAccountModalOpen(false);
+          setEditingAccount(null);
+        }}
+        onSave={handleSaveAccount}
+        editingAccount={editingAccount}
+        defaultScope={accountModalDefaultScope}
+        hasFamily={Boolean(userProfile.familyId)}
+        familyName={familyWorkspace?.name}
+      />
+
+      <EntryModal
+        isOpen={entryModalOpen}
+        onClose={() => {
+          setEntryModalOpen(false);
+          setEditingEntry(null);
+        }}
+        accounts={allAccessibleAccounts}
+        defaultAccountId={entryModalDefaultAccount}
+        defaultDirection={entryModalDirection}
+        editingEntry={editingEntry}
+        onSave={handleSaveEntry}
+      />
+
+      <TransferModal
+        isOpen={transferModalOpen}
+        onClose={() => setTransferModalOpen(false)}
+        accounts={allAccessibleAccounts}
+        defaultFromAccountId={transferDefaultFromId}
+        onTransfer={handleTransfer}
+      />
+
+      <ConfirmDeleteModal
+        isOpen={Boolean(deleteTarget)}
+        title={
+          deleteTarget?.kind === 'account'
+            ? `Delete Account "${deleteTarget.account.name}"?`
+            : 'Delete Ledger Entry?'
+        }
+        description={
+          deleteTarget?.kind === 'account'
+            ? `This will permanently delete "${deleteTarget.account.name}" (${formatEUR(
+                deleteTarget.account.balance
+              )}) and all ledger entries recorded under this account.`
+            : deleteTarget?.kind === 'entry'
+            ? deleteTarget.entry.isTransfer
+              ? `This is a linked transfer entry of ${formatEUR(
+                  deleteTarget.entry.amount
+                )}. Deleting it will remove both transfer entries and restore the balances on both accounts.`
+              : `Deleting this ${deleteTarget.entry.type} entry of ${formatEUR(
+                  deleteTarget.entry.amount
+                )} will automatically reverse its effect on "${deleteTarget.entry.accountName}".`
+            : ''
+        }
+        onClose={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          if (deleteTarget.kind === 'account') {
+            await handleDeleteAccount(deleteTarget.account);
+          } else {
+            await handleDeleteEntry(deleteTarget.entry);
+          }
+        }}
+      />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <MainFinanceTracker />
+    </ErrorBoundary>
+  );
+}
