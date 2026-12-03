@@ -182,6 +182,22 @@
           "type": "number",
           "description": "Current account balance in EUR (€)."
         },
+        "visibleToFamily": {
+          "type": "boolean",
+          "description": "When true on a personal account, exposes the account and its entries view-only to the owner's active Family workspace."
+        },
+        "sharedFamilyId": {
+          "type": "string",
+          "description": "Active Family ID with read-only visibility when visibleToFamily is true, otherwise empty string.",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "ownerName": {
+          "type": "string",
+          "description": "Display name of the account owner for view-only attribution in Family view.",
+          "minLength": 1,
+          "maxLength": 100
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -310,6 +326,16 @@
           "description": "Display name of the user who logged the entry.",
           "minLength": 1,
           "maxLength": 100
+        },
+        "visibleToFamily": {
+          "type": "boolean",
+          "description": "Synchronized with parent personal account family visibility toggle."
+        },
+        "sharedFamilyId": {
+          "type": "string",
+          "description": "Family ID with read-only access when visibleToFamily is true, otherwise empty string.",
+          "minLength": 0,
+          "maxLength": 64
         },
         "createdAt": {
           "type": "string",

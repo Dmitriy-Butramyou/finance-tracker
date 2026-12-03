@@ -359,7 +359,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
           <div className="lg:col-span-6">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-[#18181B]">
-                Shared Family Accounts ({familyAccounts.length})
+                Accounts Visible in Family ({familyAccounts.length})
               </h3>
               <span className="font-mono text-sm font-semibold tabular-nums text-[#0F5338]">
                 Total: {formatEUR(totalFamilyEUR)}
@@ -368,7 +368,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
             {familyAccounts.length === 0 ? (
               <div className="border border-[#E5E0D8] bg-[#FAF8F5] p-6 text-center">
                 <p className="text-xs text-[#57534E] mb-3">
-                  No shared family accounts have been created yet.
+                  No shared family accounts or family-visible personal accounts yet.
                 </p>
                 <button
                   type="button"
@@ -380,20 +380,29 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-[#E5E0D8] border border-[#E5E0D8]">
-                {familyAccounts.map((acc) => (
-                  <div
-                    key={acc.id}
-                    className="px-4 py-3 flex items-center justify-between text-xs bg-white"
-                  >
-                    <div>
-                      <span className="font-medium text-[#18181B]">{acc.name}</span>
-                      <span className="text-[#57534E] ml-2 capitalize">· {acc.category}</span>
+                {familyAccounts.map((acc) => {
+                  const isSharedPersonal = acc.scope === 'personal';
+                  const isOwn = acc.ownerId === profile.uid;
+                  return (
+                    <div
+                      key={acc.id}
+                      className="px-4 py-3 flex items-center justify-between gap-3 text-xs bg-white"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-medium text-[#18181B]">{acc.name}</span>
+                        <span className="text-[#57534E] ml-2 capitalize">· {acc.category}</span>
+                        {isSharedPersonal && (
+                          <span className="text-[#57534E] ml-2">
+                            · {isOwn ? 'Your Personal (Visible)' : `Shared by ${acc.ownerName || 'Member'} · View-Only`}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono font-semibold tabular-nums text-[#18181B] shrink-0">
+                        {formatEUR(acc.balance)}
+                      </span>
                     </div>
-                    <span className="font-mono font-semibold tabular-nums text-[#18181B]">
-                      {formatEUR(acc.balance)}
-                    </span>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

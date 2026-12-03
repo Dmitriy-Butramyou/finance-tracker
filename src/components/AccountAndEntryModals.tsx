@@ -18,6 +18,7 @@ interface AccountModalProps {
     category: AccountCategory;
     scope: WorkspaceScope;
     initialBalance: number;
+    visibleToFamily: boolean;
   }) => Promise<void>;
   editingAccount?: FinanceAccount | null;
   defaultScope: WorkspaceScope;
@@ -38,6 +39,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [category, setCategory] = useState<AccountCategory>('bank');
   const [scope, setScope] = useState<WorkspaceScope>(defaultScope);
   const [balanceInput, setBalanceInput] = useState('0');
+  const [visibleToFamily, setVisibleToFamily] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,11 +51,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setCategory(editingAccount.category);
       setScope(editingAccount.scope);
       setBalanceInput(String(editingAccount.balance));
+      setVisibleToFamily(Boolean(editingAccount.visibleToFamily) && hasFamily);
     } else {
       setName('');
       setCategory('bank');
       setScope(defaultScope === 'family' && !hasFamily ? 'personal' : defaultScope);
       setBalanceInput('0');
+      setVisibleToFamily(false);
     }
   }, [isOpen, editingAccount, defaultScope, hasFamily]);
 
@@ -88,6 +92,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
         category,
         scope,
         initialBalance: parsedBalance,
+        visibleToFamily: scope === 'personal' && hasFamily ? visibleToFamily : false,
       });
       onClose();
     } catch (err: unknown) {
@@ -195,6 +200,38 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               ))}
             </div>
           </div>
+
+          {scope === 'personal' && (
+            <div className="bg-[#FAF8F5] border border-[#E5E0D8] p-3.5 flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-[#18181B]">
+                  Visible to Family {familyName ? `(${familyName})` : ''}
+                </div>
+                <div className="text-xs text-[#57534E] mt-0.5">
+                  {hasFamily
+                    ? 'Family members can view this account, its balance, and its ledger entries (read-only), and it counts toward Family totals and charts.'
+                    : 'Join or create a Family workspace first to share a personal account.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={hasFamily && visibleToFamily}
+                disabled={!hasFamily}
+                onClick={() => setVisibleToFamily((prev) => !prev)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  hasFamily && visibleToFamily ? 'bg-[#0F5338]' : 'bg-[#D6D3CD]'
+                }`}
+              >
+                <span className="sr-only">Toggle family visibility</span>
+                <span
+                  className={`inline-block h-4 w-4 bg-white transition-transform duration-150 ${
+                    hasFamily && visibleToFamily ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+          )}
 
           {!editingAccount && (
             <div>

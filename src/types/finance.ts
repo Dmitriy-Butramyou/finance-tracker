@@ -51,8 +51,11 @@ export interface FinanceAccount {
   category: AccountCategory;
   scope: WorkspaceScope;
   ownerId: string;
+  ownerName?: string;
   familyId: string;
   balance: number;
+  visibleToFamily?: boolean;
+  sharedFamilyId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,6 +77,8 @@ export interface LedgerEntry {
   counterpartyAccountName: string;
   createdByUid: string;
   createdByName: string;
+  visibleToFamily?: boolean;
+  sharedFamilyId?: string;
   createdAt: string;
   updatedAt: string;
 }

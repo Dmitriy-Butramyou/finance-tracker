@@ -87,10 +87,13 @@ function MainFinanceTracker() {
   // Firestore synced collections
   const [personalAccounts, setPersonalAccounts] = useState<FinanceAccount[]>([]);
   const [familyAccounts, setFamilyAccounts] = useState<FinanceAccount[]>([]);
+  const [sharedPersonalAccounts, setSharedPersonalAccounts] = useState<FinanceAccount[]>([]);
   const [personalEntries, setPersonalEntries] = useState<LedgerEntry[]>([]);
   const [familyEntries, setFamilyEntries] = useState<LedgerEntry[]>([]);
+  const [sharedPersonalEntries, setSharedPersonalEntries] = useState<LedgerEntry[]>([]);
   const [familyWorkspace, setFamilyWorkspace] = useState<FamilyWorkspace | null>(null);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [togglingAccountId, setTogglingAccountId] = useState<string | null>(null);
 
   // Ledger filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -181,8 +184,10 @@ function MainFinanceTracker() {
         setUserProfile(null);
         setPersonalAccounts([]);
         setFamilyAccounts([]);
+        setSharedPersonalAccounts([]);
         setPersonalEntries([]);
         setFamilyEntries([]);
+        setSharedPersonalEntries([]);
         setFamilyWorkspace(null);
         setAllUsers([]);
         setAuthReady(true);
@@ -284,7 +289,7 @@ function MainFinanceTracker() {
     };
   }, [authReady, authUser, userProfile?.status]);
 
-  // 3. Real-time subscriptions to Family Workspace, Family Accounts & Family Entries
+  // 3. Real-time subscriptions to Family Workspace, Family Accounts, Family Entries & Family-Visible Personal Accounts/Entries
   useEffect(() => {
     if (
       !authReady ||
@@ -295,7 +300,9 @@ function MainFinanceTracker() {
     ) {
       setFamilyWorkspace(null);
       setFamilyAccounts([]);
+      setSharedPersonalAccounts([]);
       setFamilyEntries([]);
+      setSharedPersonalEntries([]);
       return;
     }
 
@@ -335,6 +342,26 @@ function MainFinanceTracker() {
       }
     );
 
+    const sharedPersonalAccQuery = query(
+      collection(db, 'accounts'),
+      where('scope', '==', 'personal'),
+      where('visibleToFamily', '==', true),
+      where('sharedFamilyId', '==', activeFamilyId)
+    );
+
+    const unsubSharedPersonalAcc = onSnapshot(
+      sharedPersonalAccQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as FinanceAccount)
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+        setSharedPersonalAccounts(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'accounts');
+      }
+    );
+
     const famEntQuery = query(
       collection(db, 'entries'),
       where('scope', '==', 'family'),
@@ -357,10 +384,35 @@ function MainFinanceTracker() {
       }
     );
 
+    const sharedPersonalEntQuery = query(
+      collection(db, 'entries'),
+      where('scope', '==', 'personal'),
+      where('visibleToFamily', '==', true),
+      where('sharedFamilyId', '==', activeFamilyId)
+    );
+
+    const unsubSharedPersonalEnt = onSnapshot(
+      sharedPersonalEntQuery,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => d.data() as LedgerEntry)
+          .sort(
+            (a, b) =>
+              b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+          );
+        setSharedPersonalEntries(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'entries');
+      }
+    );
+
     return () => {
       unsubFam();
       unsubFamAcc();
+      unsubSharedPersonalAcc();
       unsubFamEnt();
+      unsubSharedPersonalEnt();
     };
   }, [authReady, authUser, userProfile?.status, userProfile?.familyId]);
 
@@ -393,31 +445,77 @@ function MainFinanceTracker() {
     return () => unsubUsers();
   }, [authReady, authUser, userProfile?.status, userProfile?.role]);
 
-  // Derived combined and view-filtered accounts & entries
-  const allAccessibleAccounts = useMemo(
+  // Derived combined, mutable, and view-filtered accounts & entries (deduplicated by ID)
+  const mutableAccounts = useMemo(
     () => [...personalAccounts, ...familyAccounts],
     [personalAccounts, familyAccounts]
   );
 
-  const allAccessibleEntries = useMemo(
-    () =>
-      [...personalEntries, ...familyEntries].sort(
-        (a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
-      ),
-    [personalEntries, familyEntries]
-  );
+  const familyVisibleAccounts = useMemo(() => {
+    const map = new Map<string, FinanceAccount>();
+    for (const acc of familyAccounts) map.set(acc.id, acc);
+    for (const acc of sharedPersonalAccounts) map.set(acc.id, acc);
+    return Array.from(map.values()).sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt)
+    );
+  }, [familyAccounts, sharedPersonalAccounts]);
+
+  const familyVisibleEntries = useMemo(() => {
+    const map = new Map<string, LedgerEntry>();
+    for (const ent of familyEntries) map.set(ent.id, ent);
+    for (const ent of sharedPersonalEntries) map.set(ent.id, ent);
+    return Array.from(map.values()).sort(
+      (a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+    );
+  }, [familyEntries, sharedPersonalEntries]);
+
+  const allAccessibleAccounts = useMemo(() => {
+    const map = new Map<string, FinanceAccount>();
+    for (const acc of personalAccounts) map.set(acc.id, acc);
+    for (const acc of familyAccounts) map.set(acc.id, acc);
+    for (const acc of sharedPersonalAccounts) {
+      if (!map.has(acc.id)) map.set(acc.id, acc);
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.createdAt.localeCompare(b.createdAt)
+    );
+  }, [personalAccounts, familyAccounts, sharedPersonalAccounts]);
+
+  const allAccessibleEntries = useMemo(() => {
+    const map = new Map<string, LedgerEntry>();
+    for (const ent of personalEntries) map.set(ent.id, ent);
+    for (const ent of familyEntries) map.set(ent.id, ent);
+    for (const ent of sharedPersonalEntries) {
+      if (!map.has(ent.id)) map.set(ent.id, ent);
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+    );
+  }, [personalEntries, familyEntries, sharedPersonalEntries]);
 
   const visibleAccounts = useMemo(() => {
     if (workspaceView === 'personal') return personalAccounts;
-    if (workspaceView === 'family') return familyAccounts;
+    if (workspaceView === 'family') return familyVisibleAccounts;
     return allAccessibleAccounts;
-  }, [workspaceView, personalAccounts, familyAccounts, allAccessibleAccounts]);
+  }, [workspaceView, personalAccounts, familyVisibleAccounts, allAccessibleAccounts]);
 
   const visibleEntries = useMemo(() => {
     if (workspaceView === 'personal') return personalEntries;
-    if (workspaceView === 'family') return familyEntries;
+    if (workspaceView === 'family') return familyVisibleEntries;
     return allAccessibleEntries;
-  }, [workspaceView, personalEntries, familyEntries, allAccessibleEntries]);
+  }, [workspaceView, personalEntries, familyVisibleEntries, allAccessibleEntries]);
+
+  const canMutateAccount = useCallback(
+    (acc: FinanceAccount) =>
+      acc.scope === 'family' || acc.ownerId === authUser?.uid,
+    [authUser?.uid]
+  );
+
+  const canMutateEntry = useCallback(
+    (entry: LedgerEntry) =>
+      entry.scope === 'family' || entry.ownerId === authUser?.uid,
+    [authUser?.uid]
+  );
 
   // Filtered ledger table rows
   const filteredLedgerEntries = useMemo(() => {
@@ -462,7 +560,7 @@ function MainFinanceTracker() {
       personalAccounts.reduce((sum, acc) => sum + acc.balance, 0)
     );
     const familyTotal = roundEUR(
-      familyAccounts.reduce((sum, acc) => sum + acc.balance, 0)
+      familyVisibleAccounts.reduce((sum, acc) => sum + acc.balance, 0)
     );
     return {
       totalBalance,
@@ -472,11 +570,71 @@ function MainFinanceTracker() {
       personalTotal,
       familyTotal,
     };
-  }, [visibleAccounts, personalAccounts, familyAccounts]);
+  }, [visibleAccounts, personalAccounts, familyVisibleAccounts]);
 
   // =========================================================================
   // MUTATION HANDLERS (ACCOUNTS, ENTRIES, TRANSFERS, FAMILY, ADMIN)
   // =========================================================================
+
+  const syncAccountEntriesVisibility = async (
+    accountId: string,
+    visibleToFamily: boolean,
+    sharedFamilyId: string,
+    nowIso: string
+  ) => {
+    const relatedEntries = personalEntries.filter((e) => e.accountId === accountId);
+    const chunkSize = 450;
+    for (let i = 0; i < relatedEntries.length; i += chunkSize) {
+      const chunk = relatedEntries.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const ent of chunk) {
+        batch.update(doc(db, 'entries', ent.id), {
+          visibleToFamily,
+          sharedFamilyId,
+          updatedAt: nowIso,
+        });
+      }
+      await batch.commit();
+    }
+  };
+
+  const handleToggleAccountFamilyVisibility = async (account: FinanceAccount) => {
+    if (!authUser || !userProfile) return;
+    if (account.scope !== 'personal' || account.ownerId !== authUser.uid) return;
+    if (!userProfile.familyId) {
+      showToast('Join or create a Family workspace first to share a personal account.');
+      return;
+    }
+
+    const nextVisible = !Boolean(account.visibleToFamily);
+    const nextSharedFamilyId = nextVisible ? userProfile.familyId : '';
+    const nowIso = new Date().toISOString();
+
+    setTogglingAccountId(account.id);
+    try {
+      await updateDoc(doc(db, 'accounts', account.id), {
+        visibleToFamily: nextVisible,
+        sharedFamilyId: nextSharedFamilyId,
+        ownerName: userProfile.displayName,
+        updatedAt: nowIso,
+      });
+      await syncAccountEntriesVisibility(
+        account.id,
+        nextVisible,
+        nextSharedFamilyId,
+        nowIso
+      );
+      showToast(
+        nextVisible
+          ? `"${account.name}" is now visible to your Family (view-only).`
+          : `"${account.name}" is now private to your Personal space.`
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `accounts/${account.id}`);
+    } finally {
+      setTogglingAccountId(null);
+    }
+  };
 
   const handleSaveAccount = async (data: {
     id?: string;
@@ -484,19 +642,42 @@ function MainFinanceTracker() {
     category: AccountCategory;
     scope: WorkspaceScope;
     initialBalance: number;
+    visibleToFamily: boolean;
   }) => {
     if (!authUser || !userProfile) return;
     const nowIso = new Date().toISOString();
+    const effectiveVisible =
+      data.scope === 'personal' && Boolean(userProfile.familyId) && data.visibleToFamily;
+    const effectiveSharedFamilyId = effectiveVisible ? userProfile.familyId : '';
 
     if (data.id) {
       // Edit existing account metadata
+      const existingAcc = mutableAccounts.find((a) => a.id === data.id);
       const accRef = doc(db, 'accounts', data.id);
+      const updatePayload: Record<string, unknown> = {
+        name: data.name,
+        category: data.category,
+        updatedAt: nowIso,
+      };
+      if (existingAcc?.scope === 'personal') {
+        updatePayload.visibleToFamily = effectiveVisible;
+        updatePayload.sharedFamilyId = effectiveSharedFamilyId;
+        updatePayload.ownerName = userProfile.displayName;
+      }
+
       try {
-        await updateDoc(accRef, {
-          name: data.name,
-          category: data.category,
-          updatedAt: nowIso,
-        });
+        await updateDoc(accRef, updatePayload);
+        if (
+          existingAcc?.scope === 'personal' &&
+          Boolean(existingAcc.visibleToFamily) !== effectiveVisible
+        ) {
+          await syncAccountEntriesVisibility(
+            data.id,
+            effectiveVisible,
+            effectiveSharedFamilyId,
+            nowIso
+          );
+        }
         showToast(`Updated account "${data.name}".`);
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `accounts/${data.id}`);
@@ -513,8 +694,11 @@ function MainFinanceTracker() {
       category: data.category,
       scope: data.scope,
       ownerId: authUser.uid,
+      ownerName: userProfile.displayName,
       familyId,
       balance: roundEUR(data.initialBalance),
+      visibleToFamily: effectiveVisible,
+      sharedFamilyId: effectiveSharedFamilyId,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -542,6 +726,8 @@ function MainFinanceTracker() {
         counterpartyAccountName: '',
         createdByUid: authUser.uid,
         createdByName: userProfile.displayName,
+        visibleToFamily: effectiveVisible,
+        sharedFamilyId: effectiveSharedFamilyId,
         createdAt: nowIso,
         updatedAt: nowIso,
       };
@@ -584,9 +770,9 @@ function MainFinanceTracker() {
   }) => {
     if (!authUser || !userProfile) return;
     const nowIso = new Date().toISOString();
-    const targetAccount = allAccessibleAccounts.find((a) => a.id === data.accountId);
+    const targetAccount = mutableAccounts.find((a) => a.id === data.accountId);
     if (!targetAccount) {
-      throw new Error('Target account not found.');
+      throw new Error('Target account not found or is view-only.');
     }
 
     const batch = writeBatch(db);
@@ -671,6 +857,13 @@ function MainFinanceTracker() {
 
     // Create a new deposit (+) or withdrawal (-) entry
     const entryId = generateSafeId('ent');
+    const inheritVisible =
+      targetAccount.scope === 'personal' &&
+      Boolean(targetAccount.visibleToFamily) &&
+      Boolean(userProfile.familyId);
+    const inheritSharedFamilyId = inheritVisible
+      ? targetAccount.sharedFamilyId || userProfile.familyId
+      : '';
     const newEntry: LedgerEntry = {
       id: entryId,
       accountId: targetAccount.id,
@@ -688,6 +881,8 @@ function MainFinanceTracker() {
       counterpartyAccountName: '',
       createdByUid: authUser.uid,
       createdByName: userProfile.displayName,
+      visibleToFamily: inheritVisible,
+      sharedFamilyId: inheritSharedFamilyId,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -758,8 +953,8 @@ function MainFinanceTracker() {
     note: string;
   }) => {
     if (!authUser || !userProfile) return;
-    const fromAcc = allAccessibleAccounts.find((a) => a.id === data.fromAccountId);
-    const toAcc = allAccessibleAccounts.find((a) => a.id === data.toAccountId);
+    const fromAcc = mutableAccounts.find((a) => a.id === data.fromAccountId);
+    const toAcc = mutableAccounts.find((a) => a.id === data.toAccountId);
     if (!fromAcc || !toAcc) throw new Error('Source or destination account not found.');
 
     const nowIso = new Date().toISOString();
@@ -767,6 +962,22 @@ function MainFinanceTracker() {
     const outEntryId = generateSafeId('ent');
     const inEntryId = generateSafeId('ent');
     const cleanAmount = roundEUR(data.amount);
+
+    const fromVisible =
+      fromAcc.scope === 'personal' &&
+      Boolean(fromAcc.visibleToFamily) &&
+      Boolean(userProfile.familyId);
+    const fromSharedFamilyId = fromVisible
+      ? fromAcc.sharedFamilyId || userProfile.familyId
+      : '';
+
+    const toVisible =
+      toAcc.scope === 'personal' &&
+      Boolean(toAcc.visibleToFamily) &&
+      Boolean(userProfile.familyId);
+    const toSharedFamilyId = toVisible
+      ? toAcc.sharedFamilyId || userProfile.familyId
+      : '';
 
     const outEntry: LedgerEntry = {
       id: outEntryId,
@@ -785,6 +996,8 @@ function MainFinanceTracker() {
       counterpartyAccountName: toAcc.name,
       createdByUid: authUser.uid,
       createdByName: userProfile.displayName,
+      visibleToFamily: fromVisible,
+      sharedFamilyId: fromSharedFamilyId,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -806,6 +1019,8 @@ function MainFinanceTracker() {
       counterpartyAccountName: fromAcc.name,
       createdByUid: authUser.uid,
       createdByName: userProfile.displayName,
+      visibleToFamily: toVisible,
+      sharedFamilyId: toSharedFamilyId,
       createdAt: nowIso,
       updatedAt: nowIso,
     };
@@ -927,6 +1142,17 @@ function MainFinanceTracker() {
     const nowIso = new Date().toISOString();
 
     try {
+      // Automatically revoke family visibility on any shared personal accounts & entries
+      const sharedOwnAccounts = personalAccounts.filter((a) => a.visibleToFamily);
+      for (const acc of sharedOwnAccounts) {
+        await updateDoc(doc(db, 'accounts', acc.id), {
+          visibleToFamily: false,
+          sharedFamilyId: '',
+          updatedAt: nowIso,
+        });
+        await syncAccountEntriesVisibility(acc.id, false, '', nowIso);
+      }
+
       await updateDoc(doc(db, 'users', authUser.uid), {
         familyId: '',
         updatedAt: nowIso,
@@ -1065,15 +1291,17 @@ function MainFinanceTracker() {
           <button
             type="button"
             onClick={() => {
-              if (allAccessibleAccounts.length === 0) {
+              if (mutableAccounts.length === 0) {
                 setEditingAccount(null);
                 setAccountModalDefaultScope(
                   workspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
                 );
                 setAccountModalOpen(true);
               } else {
+                const defaultMutable =
+                  visibleAccounts.find((a) => canMutateAccount(a)) || mutableAccounts[0];
                 setEditingEntry(null);
-                setEntryModalDefaultAccount(visibleAccounts[0]?.id || allAccessibleAccounts[0]?.id);
+                setEntryModalDefaultAccount(defaultMutable?.id);
                 setEntryModalDirection('deposit');
                 setEntryModalOpen(true);
               }
@@ -1211,9 +1439,11 @@ function MainFinanceTracker() {
 
             <button
               type="button"
-              disabled={allAccessibleAccounts.length < 2}
+              disabled={mutableAccounts.length < 2}
               onClick={() => {
-                setTransferDefaultFromId(visibleAccounts[0]?.id || allAccessibleAccounts[0]?.id);
+                const defaultMutable =
+                  visibleAccounts.find((a) => canMutateAccount(a)) || mutableAccounts[0];
+                setTransferDefaultFromId(defaultMutable?.id);
                 setTransferModalOpen(true);
               }}
               className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
@@ -1403,6 +1633,9 @@ function MainFinanceTracker() {
                   ) : (
                     <div className="divide-y divide-[#E5E0D8]">
                       {visibleAccounts.map((acc) => {
+                        const isMutable = canMutateAccount(acc);
+                        const isOwnPersonal = acc.scope === 'personal' && acc.ownerId === authUser.uid;
+                        const isSharedPersonal = acc.scope === 'personal' && Boolean(acc.visibleToFamily);
                         const sharePct =
                           metrics.totalBalance > 0 && acc.balance > 0
                             ? Math.min(
@@ -1413,7 +1646,7 @@ function MainFinanceTracker() {
                         return (
                           <div key={acc.id} className="py-3.5 first:pt-0 last:pb-0">
                             <div className="flex items-start justify-between gap-3">
-                              <div>
+                              <div className="min-w-0">
                                 <div className="text-sm font-semibold text-[#18181B]">
                                   {acc.name}
                                 </div>
@@ -1426,7 +1659,17 @@ function MainFinanceTracker() {
                                       : 'Savings Vault'}
                                   </span>
                                   <span> · </span>
-                                  <span className="capitalize">{acc.scope} Space</span>
+                                  {!isMutable ? (
+                                    <span>
+                                      Shared by {acc.ownerName || 'Family Member'} · View-Only
+                                    </span>
+                                  ) : (
+                                    <span className="capitalize">
+                                      {acc.scope === 'personal' && isSharedPersonal
+                                        ? 'Personal (Visible to Family)'
+                                        : `${acc.scope} Space`}
+                                    </span>
+                                  )}
                                   {metrics.totalBalance > 0 && acc.balance > 0 && (
                                     <>
                                       <span> · </span>
@@ -1434,9 +1677,45 @@ function MainFinanceTracker() {
                                     </>
                                   )}
                                 </div>
+
+                                {isOwnPersonal && (
+                                  <div className="mt-2 flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      role="switch"
+                                      aria-checked={isSharedPersonal}
+                                      disabled={!userProfile.familyId || togglingAccountId === acc.id}
+                                      onClick={() => handleToggleAccountFamilyVisibility(acc)}
+                                      title={
+                                        userProfile.familyId
+                                          ? 'Toggle view-only visibility in your Family workspace'
+                                          : 'Join or create a Family workspace first'
+                                      }
+                                      className={`relative inline-flex h-4 w-8 shrink-0 items-center transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                        isSharedPersonal ? 'bg-[#0F5338]' : 'bg-[#D6D3CD]'
+                                      }`}
+                                    >
+                                      <span className="sr-only">Visible to Family</span>
+                                      <span
+                                        className={`inline-block h-3 w-3 bg-white transition-transform duration-150 ${
+                                          isSharedPersonal ? 'translate-x-4' : 'translate-x-0.5'
+                                        }`}
+                                      />
+                                    </button>
+                                    <span className="text-xs text-[#57534E]">
+                                      {togglingAccountId === acc.id
+                                        ? 'Updating...'
+                                        : !userProfile.familyId
+                                        ? 'Private (Join Family to share)'
+                                        : isSharedPersonal
+                                        ? 'Visible to Family'
+                                        : 'Private'}
+                                    </span>
+                                  </div>
+                                )}
                               </div>
 
-                              <div className="text-right">
+                              <div className="text-right shrink-0">
                                 <div
                                   className={`font-mono text-sm font-semibold tabular-nums ${
                                     acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
@@ -1444,47 +1723,53 @@ function MainFinanceTracker() {
                                 >
                                   {formatEUR(acc.balance)}
                                 </div>
-                                <div className="inline-flex items-center gap-2 mt-1">
-                                  <button
-                                    type="button"
-                                    title="Add Deposit (+)"
-                                    onClick={() => {
-                                      setEditingEntry(null);
-                                      setEntryModalDefaultAccount(acc.id);
-                                      setEntryModalDirection('deposit');
-                                      setEntryModalOpen(true);
-                                    }}
-                                    className="text-xs font-mono text-[#15803D] hover:underline cursor-pointer"
-                                  >
-                                    +Add
-                                  </button>
-                                  <span className="text-[#E5E0D8]">/</span>
-                                  <button
-                                    type="button"
-                                    title="Subtract Withdrawal (-)"
-                                    onClick={() => {
-                                      setEditingEntry(null);
-                                      setEntryModalDefaultAccount(acc.id);
-                                      setEntryModalDirection('withdrawal');
-                                      setEntryModalOpen(true);
-                                    }}
-                                    className="text-xs font-mono text-[#B91C1C] hover:underline cursor-pointer"
-                                  >
-                                    -Sub
-                                  </button>
-                                  <span className="text-[#E5E0D8]">/</span>
-                                  <button
-                                    type="button"
-                                    title="Edit Account"
-                                    onClick={() => {
-                                      setEditingAccount(acc);
-                                      setAccountModalOpen(true);
-                                    }}
-                                    className="text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer"
-                                  >
-                                    Edit
-                                  </button>
-                                </div>
+                                {isMutable ? (
+                                  <div className="inline-flex items-center gap-2 mt-1">
+                                    <button
+                                      type="button"
+                                      title="Add Deposit (+)"
+                                      onClick={() => {
+                                        setEditingEntry(null);
+                                        setEntryModalDefaultAccount(acc.id);
+                                        setEntryModalDirection('deposit');
+                                        setEntryModalOpen(true);
+                                      }}
+                                      className="text-xs font-mono text-[#15803D] hover:underline cursor-pointer"
+                                    >
+                                      +Add
+                                    </button>
+                                    <span className="text-[#E5E0D8]">/</span>
+                                    <button
+                                      type="button"
+                                      title="Subtract Withdrawal (-)"
+                                      onClick={() => {
+                                        setEditingEntry(null);
+                                        setEntryModalDefaultAccount(acc.id);
+                                        setEntryModalDirection('withdrawal');
+                                        setEntryModalOpen(true);
+                                      }}
+                                      className="text-xs font-mono text-[#B91C1C] hover:underline cursor-pointer"
+                                    >
+                                      -Sub
+                                    </button>
+                                    <span className="text-[#E5E0D8]">/</span>
+                                    <button
+                                      type="button"
+                                      title="Edit Account"
+                                      onClick={() => {
+                                        setEditingAccount(acc);
+                                        setAccountModalOpen(true);
+                                      }}
+                                      className="text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                                    >
+                                      Edit
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="text-xs text-[#57534E] mt-1 font-mono">
+                                    View-Only
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -1530,12 +1815,15 @@ function MainFinanceTracker() {
                       <p className="text-sm text-[#57534E] mb-4">
                         No deposits, withdrawals, or transfers logged in this view yet.
                       </p>
-                      {visibleAccounts.length > 0 && (
+                      {mutableAccounts.length > 0 && (
                         <button
                           type="button"
                           onClick={() => {
+                            const defaultMutable =
+                              visibleAccounts.find((a) => canMutateAccount(a)) ||
+                              mutableAccounts[0];
                             setEditingEntry(null);
-                            setEntryModalDefaultAccount(visibleAccounts[0].id);
+                            setEntryModalDefaultAccount(defaultMutable?.id);
                             setEntryModalDirection('deposit');
                             setEntryModalOpen(true);
                           }}
@@ -1550,6 +1838,7 @@ function MainFinanceTracker() {
                       {visibleEntries.slice(0, 8).map((entry) => {
                         const signed = getEntrySignedDelta(entry);
                         const isPositive = signed > 0;
+                        const isEditable = canMutateEntry(entry);
                         return (
                           <div
                             key={entry.id}
@@ -1569,7 +1858,9 @@ function MainFinanceTracker() {
                               <div className="text-xs text-[#57534E] mt-0.5">
                                 <span>{entry.accountName}</span>
                                 <span> · </span>
-                                <span className="capitalize">{entry.scope}</span>
+                                <span className="capitalize">
+                                  {!isEditable ? `Shared by ${entry.createdByName} · View-Only` : entry.scope}
+                                </span>
                                 <span> · </span>
                                 <span className="font-mono">{formatDateDisplay(entry.date)}</span>
                                 {entry.isTransfer && (
@@ -1595,27 +1886,31 @@ function MainFinanceTracker() {
                               >
                                 {formatEUR(signed, true)}
                               </span>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  title="Edit Entry"
-                                  onClick={() => {
-                                    setEditingEntry(entry);
-                                    setEntryModalOpen(true);
-                                  }}
-                                  className="p-1 text-[#57534E] hover:text-[#18181B] cursor-pointer"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  title="Delete Entry"
-                                  onClick={() => setDeleteTarget({ kind: 'entry', entry })}
-                                  className="p-1 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
+                              {isEditable ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    title="Edit Entry"
+                                    onClick={() => {
+                                      setEditingEntry(entry);
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="p-1 text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Delete Entry"
+                                    onClick={() => setDeleteTarget({ kind: 'entry', entry })}
+                                    className="p-1 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-xs font-mono text-[#57534E]">View-Only</span>
+                              )}
                             </div>
                           </div>
                         );
@@ -1645,11 +1940,11 @@ function MainFinanceTracker() {
                 <div className="flex items-center gap-2.5">
                   <button
                     type="button"
-                    disabled={allAccessibleAccounts.length < 2}
+                    disabled={mutableAccounts.length < 2}
                     onClick={() => {
-                      setTransferDefaultFromId(
-                        visibleAccounts[0]?.id || allAccessibleAccounts[0]?.id
-                      );
+                      const defaultMutable =
+                        visibleAccounts.find((a) => canMutateAccount(a)) || mutableAccounts[0];
+                      setTransferDefaultFromId(defaultMutable?.id);
                       setTransferModalOpen(true);
                     }}
                     className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
@@ -1688,81 +1983,144 @@ function MainFinanceTracker() {
                       <tr className="border-b border-[#E5E0D8] text-xs text-[#57534E]">
                         <th className="py-3 pr-4 font-medium">Account Name</th>
                         <th className="py-3 px-4 font-medium">Category &amp; Workspace</th>
+                        <th className="py-3 px-4 font-medium">Family Visibility</th>
                         <th className="py-3 px-4 font-medium text-right">Current Balance (EUR)</th>
                         <th className="py-3 pl-4 font-medium text-right">Quick Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E5E0D8] text-sm">
-                      {visibleAccounts.map((acc) => (
-                        <tr key={acc.id} className="hover:bg-[#FAF8F5] transition-colors">
-                          <td className="py-3.5 pr-4 font-semibold text-[#18181B]">{acc.name}</td>
-                          <td className="py-3.5 px-4 text-xs text-[#57534E]">
-                            <span className="capitalize">
-                              {acc.category === 'bank'
-                                ? 'Bank Account'
-                                : acc.category === 'cash'
-                                ? 'Cash Savings'
-                                : 'Savings Vault'}
-                            </span>
-                            <span> · </span>
-                            <span className="capitalize">{acc.scope} Space</span>
-                          </td>
-                          <td
-                            className={`py-3.5 px-4 text-right font-mono font-semibold tabular-nums ${
-                              acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
-                            }`}
-                          >
-                            {formatEUR(acc.balance)}
-                          </td>
-                          <td className="py-3.5 pl-4 text-right">
-                            <div className="inline-flex items-center justify-end gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingEntry(null);
-                                  setEntryModalDefaultAccount(acc.id);
-                                  setEntryModalDirection('deposit');
-                                  setEntryModalOpen(true);
-                                }}
-                                className="px-2.5 py-1 bg-[#DCFCE7] text-[#15803D] text-xs font-mono font-medium hover:bg-[#15803D] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                              >
-                                + Deposit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingEntry(null);
-                                  setEntryModalDefaultAccount(acc.id);
-                                  setEntryModalDirection('withdrawal');
-                                  setEntryModalOpen(true);
-                                }}
-                                className="px-2.5 py-1 bg-[#FEE2E2] text-[#B91C1C] text-xs font-mono font-medium hover:bg-[#B91C1C] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
-                              >
-                                - Withdraw
-                              </button>
-                              <button
-                                type="button"
-                                title="Edit Account"
-                                onClick={() => {
-                                  setEditingAccount(acc);
-                                  setAccountModalOpen(true);
-                                }}
-                                className="p-1.5 text-[#57534E] hover:text-[#18181B] cursor-pointer"
-                              >
-                                <Edit3 className="w-4 h-4" />
-                              </button>
-                              <button
-                                type="button"
-                                title="Delete Account"
-                                onClick={() => setDeleteTarget({ kind: 'account', account: acc })}
-                                className="p-1.5 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                      {visibleAccounts.map((acc) => {
+                        const isMutable = canMutateAccount(acc);
+                        const isOwnPersonal = acc.scope === 'personal' && acc.ownerId === authUser.uid;
+                        const isSharedPersonal = acc.scope === 'personal' && Boolean(acc.visibleToFamily);
+                        return (
+                          <tr key={acc.id} className="hover:bg-[#FAF8F5] transition-colors">
+                            <td className="py-3.5 pr-4 font-semibold text-[#18181B]">{acc.name}</td>
+                            <td className="py-3.5 px-4 text-xs text-[#57534E]">
+                              <span className="capitalize">
+                                {acc.category === 'bank'
+                                  ? 'Bank Account'
+                                  : acc.category === 'cash'
+                                  ? 'Cash Savings'
+                                  : 'Savings Vault'}
+                              </span>
+                              <span> · </span>
+                              <span className="capitalize">
+                                {!isMutable
+                                  ? `Shared by ${acc.ownerName || 'Family Member'}`
+                                  : `${acc.scope} Space`}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-4 text-xs">
+                              {isOwnPersonal ? (
+                                <div className="inline-flex items-center gap-2.5">
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={isSharedPersonal}
+                                    disabled={!userProfile.familyId || togglingAccountId === acc.id}
+                                    onClick={() => handleToggleAccountFamilyVisibility(acc)}
+                                    title={
+                                      userProfile.familyId
+                                        ? 'Toggle view-only visibility in your Family workspace'
+                                        : 'Join or create a Family workspace first'
+                                    }
+                                    className={`relative inline-flex h-5 w-9 shrink-0 items-center transition-colors duration-150 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                      isSharedPersonal ? 'bg-[#0F5338]' : 'bg-[#D6D3CD]'
+                                    }`}
+                                  >
+                                    <span className="sr-only">Visible to Family</span>
+                                    <span
+                                      className={`inline-block h-3.5 w-3.5 bg-white transition-transform duration-150 ${
+                                        isSharedPersonal ? 'translate-x-5' : 'translate-x-0.5'
+                                      }`}
+                                    />
+                                  </button>
+                                  <span
+                                    className={
+                                      isSharedPersonal
+                                        ? 'text-[#0F5338] font-medium'
+                                        : 'text-[#57534E]'
+                                    }
+                                  >
+                                    {togglingAccountId === acc.id
+                                      ? 'Updating...'
+                                      : !userProfile.familyId
+                                      ? 'Private (No Family)'
+                                      : isSharedPersonal
+                                      ? 'Visible to Family'
+                                      : 'Private'}
+                                  </span>
+                                </div>
+                              ) : acc.scope === 'family' ? (
+                                <span className="text-[#57534E]">Shared Collaborator</span>
+                              ) : (
+                                <span className="text-[#57534E] font-mono">View-Only</span>
+                              )}
+                            </td>
+                            <td
+                              className={`py-3.5 px-4 text-right font-mono font-semibold tabular-nums ${
+                                acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
+                              }`}
+                            >
+                              {formatEUR(acc.balance)}
+                            </td>
+                            <td className="py-3.5 pl-4 text-right">
+                              {isMutable ? (
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingEntry(null);
+                                      setEntryModalDefaultAccount(acc.id);
+                                      setEntryModalDirection('deposit');
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="px-2.5 py-1 bg-[#DCFCE7] text-[#15803D] text-xs font-mono font-medium hover:bg-[#15803D] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                                  >
+                                    + Deposit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingEntry(null);
+                                      setEntryModalDefaultAccount(acc.id);
+                                      setEntryModalDirection('withdrawal');
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="px-2.5 py-1 bg-[#FEE2E2] text-[#B91C1C] text-xs font-mono font-medium hover:bg-[#B91C1C] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
+                                  >
+                                    - Withdraw
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Edit Account"
+                                    onClick={() => {
+                                      setEditingAccount(acc);
+                                      setAccountModalOpen(true);
+                                    }}
+                                    className="p-1.5 text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                                  >
+                                    <Edit3 className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Delete Account"
+                                    onClick={() => setDeleteTarget({ kind: 'account', account: acc })}
+                                    className="p-1.5 text-[#57534E] hover:text-[#B91C1C] cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-xs font-mono text-[#57534E]">
+                                  View-Only
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -1854,6 +2212,7 @@ function MainFinanceTracker() {
                       {filteredLedgerEntries.map((entry) => {
                         const signed = getEntrySignedDelta(entry);
                         const isPos = signed > 0;
+                        const isEditable = canMutateEntry(entry);
                         return (
                           <tr key={entry.id} className="hover:bg-[#FAF8F5] transition-colors">
                             <td className="py-3 pr-4 font-mono text-xs text-[#18181B] tabular-nums whitespace-nowrap">
@@ -1864,7 +2223,9 @@ function MainFinanceTracker() {
                                 {entry.accountName}
                               </span>
                               <span className="text-[#57534E]"> · </span>
-                              <span className="text-[#57534E] capitalize">{entry.scope}</span>
+                              <span className="text-[#57534E] capitalize">
+                                {!isEditable ? 'Shared Personal (View-Only)' : entry.scope}
+                              </span>
                             </td>
                             <td className="py-3 px-4 text-xs text-[#18181B]">
                               <div>
@@ -1896,25 +2257,29 @@ function MainFinanceTracker() {
                               {formatEUR(signed, true)}
                             </td>
                             <td className="py-3 pl-4 text-right whitespace-nowrap">
-                              <div className="inline-flex items-center justify-end gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingEntry(entry);
-                                    setEntryModalOpen(true);
-                                  }}
-                                  className="px-2 py-1 text-xs text-[#57534E] hover:text-[#18181B] border border-[#E5E0D8] bg-white cursor-pointer"
-                                >
-                                  Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setDeleteTarget({ kind: 'entry', entry })}
-                                  className="px-2 py-1 text-xs text-[#B91C1C] hover:bg-[#FEE2E2] border border-[#E5E0D8] bg-white cursor-pointer"
-                                >
-                                  Delete
-                                </button>
-                              </div>
+                              {isEditable ? (
+                                <div className="inline-flex items-center justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingEntry(entry);
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="px-2 py-1 text-xs text-[#57534E] hover:text-[#18181B] border border-[#E5E0D8] bg-white cursor-pointer"
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeleteTarget({ kind: 'entry', entry })}
+                                    className="px-2 py-1 text-xs text-[#B91C1C] hover:bg-[#FEE2E2] border border-[#E5E0D8] bg-white cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                </div>
+                              ) : (
+                                <span className="text-xs font-mono text-[#57534E]">View-Only</span>
+                              )}
                             </td>
                           </tr>
                         );
@@ -1932,7 +2297,7 @@ function MainFinanceTracker() {
           <FamilyWorkspaceSection
             profile={userProfile}
             family={familyWorkspace}
-            familyAccounts={familyAccounts}
+            familyAccounts={familyVisibleAccounts}
             pendingInviteCode={pendingInviteCode}
             onCreateFamily={handleCreateFamily}
             onJoinFamily={handleJoinFamily}
@@ -1989,7 +2354,7 @@ function MainFinanceTracker() {
           setEntryModalOpen(false);
           setEditingEntry(null);
         }}
-        accounts={allAccessibleAccounts}
+        accounts={mutableAccounts}
         defaultAccountId={entryModalDefaultAccount}
         defaultDirection={entryModalDirection}
         editingEntry={editingEntry}
@@ -1999,7 +2364,7 @@ function MainFinanceTracker() {
       <TransferModal
         isOpen={transferModalOpen}
         onClose={() => setTransferModalOpen(false)}
-        accounts={allAccessibleAccounts}
+        accounts={mutableAccounts}
         defaultFromAccountId={transferDefaultFromId}
         onTransfer={handleTransfer}
       />

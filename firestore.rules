@@ -75,6 +75,20 @@ service cloud.firestore {
              (scope == 'family' && hasUserDoc() && userFamilyId() != '' && familyId == userFamilyId());
     }
 
+    function canReadSharedPersonal(data) {
+      return data.scope == 'personal' &&
+             data.visibleToFamily == true &&
+             hasUserDoc() &&
+             userFamilyId() != '' &&
+             data.sharedFamilyId == userFamilyId();
+    }
+
+    function isValidSharedPersonalTarget(data) {
+      return !('visibleToFamily' in data) ||
+             data.visibleToFamily == false ||
+             (data.scope == 'personal' && hasUserDoc() && userFamilyId() != '' && data.sharedFamilyId == userFamilyId());
+    }
+
     // =========================================================================
     // ENTITY VALIDATION BLUEPRINTS
     // =========================================================================
@@ -119,7 +133,8 @@ service cloud.firestore {
           'id', 'name', 'category', 'scope', 'ownerId', 'familyId', 'balance', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'name', 'category', 'scope', 'ownerId', 'familyId', 'balance', 'createdAt', 'updatedAt'
+          'id', 'name', 'category', 'scope', 'ownerId', 'familyId', 'balance',
+          'visibleToFamily', 'sharedFamilyId', 'ownerName', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
@@ -130,6 +145,11 @@ service cloud.firestore {
         ((data.scope == 'personal' && data.familyId == '') || (data.scope == 'family' && data.familyId != '')) &&
         (data.balance is int || data.balance is float) &&
         data.balance >= -1000000000 && data.balance <= 1000000000 &&
+        (!('visibleToFamily' in data) || data.visibleToFamily is bool) &&
+        (!('sharedFamilyId' in data) || (isValidOptionalId(data.sharedFamilyId) && data.sharedFamilyId.size() <= 64)) &&
+        (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() >= 1 && data.ownerName.size() <= 100)) &&
+        (!('visibleToFamily' in data) || data.visibleToFamily == false || (data.scope == 'personal' && 'sharedFamilyId' in data && data.sharedFamilyId != '')) &&
+        (!('visibleToFamily' in data) || data.visibleToFamily == true || !('sharedFamilyId' in data) || data.sharedFamilyId == '') &&
         isValidIsoTimestamp(data.createdAt) &&
         isValidIsoTimestamp(data.updatedAt);
     }
@@ -145,7 +165,8 @@ service cloud.firestore {
           'id', 'accountId', 'accountName', 'scope', 'ownerId', 'familyId',
           'type', 'amount', 'date', 'note', 'isTransfer', 'transferGroupId',
           'counterpartyAccountId', 'counterpartyAccountName',
-          'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+          'createdByUid', 'createdByName', 'visibleToFamily', 'sharedFamilyId',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         isValidId(data.accountId) &&
@@ -166,6 +187,10 @@ service cloud.firestore {
         data.counterpartyAccountName is string && data.counterpartyAccountName.size() <= 80 &&
         isValidId(data.createdByUid) &&
         data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
+        (!('visibleToFamily' in data) || data.visibleToFamily is bool) &&
+        (!('sharedFamilyId' in data) || (isValidOptionalId(data.sharedFamilyId) && data.sharedFamilyId.size() <= 64)) &&
+        (!('visibleToFamily' in data) || data.visibleToFamily == false || (data.scope == 'personal' && 'sharedFamilyId' in data && data.sharedFamilyId != '')) &&
+        (!('visibleToFamily' in data) || data.visibleToFamily == true || !('sharedFamilyId' in data) || data.sharedFamilyId == '') &&
         isValidIsoTimestamp(data.createdAt) &&
         isValidIsoTimestamp(data.updatedAt);
     }
@@ -246,17 +271,24 @@ service cloud.firestore {
     match /accounts/{accountId} {
       allow get: if isApprovedUser() &&
         isValidId(accountId) &&
-        canAccessScope(existing().scope, existing().ownerId, existing().familyId);
+        (
+          canAccessScope(existing().scope, existing().ownerId, existing().familyId) ||
+          canReadSharedPersonal(existing())
+        );
 
       allow list: if isApprovedUser() &&
-        canAccessScope(existing().scope, existing().ownerId, existing().familyId);
+        (
+          canAccessScope(existing().scope, existing().ownerId, existing().familyId) ||
+          canReadSharedPersonal(existing())
+        );
 
       allow create: if isApprovedUser() &&
         isValidId(accountId) &&
         isValidFinanceAccount(incoming()) &&
         incoming().id == accountId &&
         incoming().ownerId == request.auth.uid &&
-        canAccessScope(incoming().scope, incoming().ownerId, incoming().familyId);
+        canAccessScope(incoming().scope, incoming().ownerId, incoming().familyId) &&
+        isValidSharedPersonalTarget(incoming());
 
       allow update: if isApprovedUser() &&
         isValidId(accountId) &&
@@ -267,7 +299,10 @@ service cloud.firestore {
         incoming().familyId == existing().familyId &&
         incoming().createdAt == existing().createdAt &&
         canAccessScope(existing().scope, existing().ownerId, existing().familyId) &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'balance', 'updatedAt']);
+        isValidSharedPersonalTarget(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'name', 'category', 'balance', 'visibleToFamily', 'sharedFamilyId', 'ownerName', 'updatedAt'
+        ]);
 
       allow delete: if isApprovedUser() &&
         isValidId(accountId) &&
@@ -280,10 +315,16 @@ service cloud.firestore {
     match /entries/{entryId} {
       allow get: if isApprovedUser() &&
         isValidId(entryId) &&
-        canAccessScope(existing().scope, existing().ownerId, existing().familyId);
+        (
+          canAccessScope(existing().scope, existing().ownerId, existing().familyId) ||
+          canReadSharedPersonal(existing())
+        );
 
       allow list: if isApprovedUser() &&
-        canAccessScope(existing().scope, existing().ownerId, existing().familyId);
+        (
+          canAccessScope(existing().scope, existing().ownerId, existing().familyId) ||
+          canReadSharedPersonal(existing())
+        );
 
       allow create: if isApprovedUser() &&
         isValidId(entryId) &&
@@ -291,7 +332,8 @@ service cloud.firestore {
         incoming().id == entryId &&
         incoming().ownerId == request.auth.uid &&
         incoming().createdByUid == request.auth.uid &&
-        canAccessScope(incoming().scope, incoming().ownerId, incoming().familyId);
+        canAccessScope(incoming().scope, incoming().ownerId, incoming().familyId) &&
+        isValidSharedPersonalTarget(incoming());
 
       allow update: if isApprovedUser() &&
         isValidId(entryId) &&
@@ -304,9 +346,10 @@ service cloud.firestore {
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         canAccessScope(existing().scope, existing().ownerId, existing().familyId) &&
+        isValidSharedPersonalTarget(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'accountName', 'type', 'amount', 'date', 'note',
-          'counterpartyAccountName', 'updatedAt'
+          'counterpartyAccountName', 'visibleToFamily', 'sharedFamilyId', 'updatedAt'
         ]);
 
       allow delete: if isApprovedUser() &&
