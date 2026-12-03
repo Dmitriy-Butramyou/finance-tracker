@@ -71,8 +71,8 @@ service cloud.firestore {
     }
 
     function canAccessScope(scope, ownerId, familyId) {
-      return (scope == 'personal' && ownerId == request.auth.uid && familyId == '') ||
-             (scope == 'family' && familyId != '' && hasUserDoc() && familyId == userFamilyId());
+      return (scope == 'personal' && ownerId == request.auth.uid) ||
+             (scope == 'family' && hasUserDoc() && userFamilyId() != '' && familyId == userFamilyId());
     }
 
     // =========================================================================
