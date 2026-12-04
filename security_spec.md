@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants
 
-1. **Admin Approval Gate Invariant**: No user with `status != 'approved'` on `/users/{uid}` (except the verified bootstrapped admin `D.Butramyou@gmail.com`) may read, list, create, update, or delete any document in `/families`, `/accounts`, or `/entries`.
+1. **Admin Approval Gate Invariant**: No user with `status != 'approved'` on `/users/{uid}` (except the verified bootstrapped admin matching the salted SHA-256 digest) may read, list, create, update, or delete any document in `/families`, `/accounts`, or `/entries`.
 2. **Self-Privilege Prevention Invariant**: When registering `/users/{userId}`, non-admin users MUST create their profile with `role == 'user'`, `status == 'pending'`, and `uid == request.auth.uid`. Users cannot promote themselves to `'approved'` or `'admin'`.
 3. **PII Isolation Invariant**: `/users/{userId}` documents contain user email addresses and can only be read (`get`) by the document owner (`request.auth.uid == userId`) or an approved Admin (`isAdmin()`). Blanket `isSignedIn()` reads on `/users` are strictly prohibited.
 4. **Personal vs. Family Workspace Boundary Invariant**:
@@ -13,7 +13,7 @@
 ## 2. The "Dirty Dozen" Payloads
 
 1. **Payload 1 (Self-Approval Escalation on Signup)**: A new non-admin user tries to create `/users/attacker_1` with `{ status: "approved", role: "admin" }`. -> `PERMISSION_DENIED`
-2. **Payload 2 (Unverified Admin Email Spoof)**: An attacker with `email: "D.Butramyou@gmail.com"` but `email_verified: false` attempts to approve themselves or list `/users`. -> `PERMISSION_DENIED`
+2. **Payload 2 (Unverified Admin Email Spoof)**: An attacker whose email matches the bootstrapped admin digest but with `email_verified: false` attempts to approve themselves or list `/users`. -> `PERMISSION_DENIED`
 3. **Payload 3 (Pending User Financial Read/Write)**: A user with `status: "pending"` attempts to create a personal account in `/accounts/acc_1`. -> `PERMISSION_DENIED`
 4. **Payload 4 (PII Blanket Read on `/users`)**: Approved user `user_a` attempts to `get` `/users/user_b` to harvest their email address. -> `PERMISSION_DENIED`
 5. **Payload 5 (Family Member Snooping on Personal Account)**: Approved user `user_b` (who shares `familyId: "FAM12345"` with `user_a`) attempts to read `user_a`'s personal account (`scope: "personal", ownerId: "user_a"`). -> `PERMISSION_DENIED`

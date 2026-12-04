@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeftRight, Minus, Plus, Trash2, X } from 'lucide-react';
+import { ArrowLeftRight, Equal, Minus, Plus, Trash2, X } from 'lucide-react';
 import {
   AccountCategory,
   FinanceAccount,
@@ -23,7 +23,6 @@ interface AccountModalProps {
   editingAccount?: FinanceAccount | null;
   defaultScope: WorkspaceScope;
   hasFamily: boolean;
-  familyName?: string;
 }
 
 export const AccountModal: React.FC<AccountModalProps> = ({
@@ -33,7 +32,6 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   editingAccount,
   defaultScope,
   hasFamily,
-  familyName,
 }) => {
   const [name, setName] = useState('');
   const [category, setCategory] = useState<AccountCategory>('bank');
@@ -152,7 +150,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                       : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
                   }`}
                 >
-                  {hasFamily ? `Family (${familyName || 'Shared'})` : 'Family (Join First)'}
+                  {hasFamily ? 'Family' : 'Family (Join First)'}
                 </button>
               </div>
             </div>
@@ -205,7 +203,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
             <div className="bg-[#FAF8F5] border border-[#E5E0D8] p-3.5 flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <div className="text-xs font-semibold text-[#18181B]">
-                  Visible to Family {familyName ? `(${familyName})` : ''}
+                  Visible to Family
                 </div>
                 <div className="text-xs text-[#57534E] mt-0.5">
                   {hasFamily
@@ -283,12 +281,14 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   );
 };
 
+export type EntryModalMode = 'deposit' | 'withdrawal' | 'set_balance';
+
 interface EntryModalProps {
   isOpen: boolean;
   onClose: () => void;
   accounts: FinanceAccount[];
   defaultAccountId?: string;
-  defaultDirection?: 'deposit' | 'withdrawal';
+  defaultMode?: EntryModalMode;
   editingEntry?: LedgerEntry | null;
   onSave: (data: {
     entryId?: string;
@@ -297,6 +297,7 @@ interface EntryModalProps {
     amount: number;
     date: string;
     note: string;
+    targetBalance?: number;
   }) => Promise<void>;
 }
 
@@ -305,12 +306,12 @@ export const EntryModal: React.FC<EntryModalProps> = ({
   onClose,
   accounts,
   defaultAccountId,
-  defaultDirection = 'deposit',
+  defaultMode = 'deposit',
   editingEntry,
   onSave,
 }) => {
   const [accountId, setAccountId] = useState('');
-  const [direction, setDirection] = useState<'deposit' | 'withdrawal'>(defaultDirection);
+  const [mode, setMode] = useState<EntryModalMode>(defaultMode);
   const [amountInput, setAmountInput] = useState('');
   const [date, setDate] = useState(getTodayDateString());
   const [note, setNote] = useState('');
@@ -322,7 +323,7 @@ export const EntryModal: React.FC<EntryModalProps> = ({
     setError(null);
     if (editingEntry) {
       setAccountId(editingEntry.accountId);
-      setDirection(
+      setMode(
         editingEntry.type === 'withdrawal' || editingEntry.type === 'transfer_out'
           ? 'withdrawal'
           : 'deposit'
@@ -334,28 +335,39 @@ export const EntryModal: React.FC<EntryModalProps> = ({
       const fallbackAcc =
         accounts.find((a) => a.id === defaultAccountId)?.id || accounts[0]?.id || '';
       setAccountId(fallbackAcc);
-      setDirection(defaultDirection);
+      setMode(defaultMode);
       setAmountInput('');
       setDate(getTodayDateString());
       setNote('');
     }
-  }, [isOpen, editingEntry, defaultAccountId, defaultDirection, accounts]);
+  }, [isOpen, editingEntry, defaultAccountId, defaultMode, accounts]);
 
   if (!isOpen) return null;
 
   const selectedAccount = accounts.find((a) => a.id === accountId);
+  const isSetBalanceMode = !editingEntry && mode === 'set_balance';
+
+  const trimmedAmountStr = amountInput.trim();
+  const parsedRawNumber = trimmedAmountStr !== '' ? Number(trimmedAmountStr) : NaN;
+  const hasValidTarget = isSetBalanceMode && Number.isFinite(parsedRawNumber);
+  const parsedTargetBalance = hasValidTarget ? roundEUR(parsedRawNumber) : null;
+  const calculatedDelta =
+    isSetBalanceMode && selectedAccount && parsedTargetBalance !== null
+      ? roundEUR(parsedTargetBalance - selectedAccount.balance)
+      : null;
+  const isZeroChange = isSetBalanceMode && calculatedDelta === 0;
+
+  const handleModeChange = (nextMode: EntryModalMode) => {
+    setMode(nextMode);
+    setError(null);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    if (!accountId) {
+    if (!accountId || !selectedAccount) {
       setError('Please select a target EUR account.');
-      return;
-    }
-    const parsedAmount = roundEUR(parseFloat(amountInput));
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
-      setError('Please enter a positive EUR amount greater than €0.00.');
       return;
     }
     if (!VALIDATION_LIMITS.DATE_PATTERN.test(date)) {
@@ -368,15 +380,56 @@ export const EntryModal: React.FC<EntryModalProps> = ({
       return;
     }
 
+    let resolvedType: 'deposit' | 'withdrawal';
+    let resolvedAmount: number;
+    let finalNote = trimmedNote;
+    let targetBalance: number | undefined;
+
+    if (isSetBalanceMode) {
+      if (
+        parsedTargetBalance === null ||
+        Math.abs(parsedTargetBalance) > VALIDATION_LIMITS.MAX_EUR_AMOUNT
+      ) {
+        setError('Please enter a valid new total EUR balance.');
+        return;
+      }
+      if (calculatedDelta === null || calculatedDelta === 0) {
+        setError('No change — enter a different total balance to record an update.');
+        return;
+      }
+      const absDelta = roundEUR(Math.abs(calculatedDelta));
+      if (absDelta > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
+        setError('Calculated balance adjustment exceeds the maximum single-entry EUR limit.');
+        return;
+      }
+      resolvedType = calculatedDelta > 0 ? 'deposit' : 'withdrawal';
+      resolvedAmount = absDelta;
+      finalNote = trimmedNote || 'Balance update';
+      targetBalance = parsedTargetBalance;
+    } else {
+      const parsedAmount = roundEUR(parseFloat(amountInput));
+      if (
+        !Number.isFinite(parsedAmount) ||
+        parsedAmount <= 0 ||
+        parsedAmount > VALIDATION_LIMITS.MAX_EUR_AMOUNT
+      ) {
+        setError('Please enter a positive EUR amount greater than €0.00.');
+        return;
+      }
+      resolvedType = mode === 'withdrawal' ? 'withdrawal' : 'deposit';
+      resolvedAmount = parsedAmount;
+    }
+
     setSubmitting(true);
     try {
       await onSave({
         entryId: editingEntry?.id,
         accountId,
-        type: direction,
-        amount: parsedAmount,
+        type: resolvedType,
+        amount: resolvedAmount,
         date,
-        note: trimmedNote,
+        note: finalNote,
+        targetBalance,
       });
       onClose();
     } catch (err: unknown) {
@@ -386,12 +439,42 @@ export const EntryModal: React.FC<EntryModalProps> = ({
     }
   };
 
+  const submitButtonClass = isSetBalanceMode
+    ? calculatedDelta !== null && calculatedDelta > 0
+      ? 'bg-[#0F5338] hover:bg-[#0A3D28]'
+      : calculatedDelta !== null && calculatedDelta < 0
+      ? 'bg-[#B91C1C] hover:bg-[#991B1B]'
+      : 'bg-[#18181B] hover:bg-[#27272A]'
+    : mode === 'withdrawal'
+    ? 'bg-[#B91C1C] hover:bg-[#991B1B]'
+    : 'bg-[#0F5338] hover:bg-[#0A3D28]';
+
+  const submitButtonLabel = submitting
+    ? 'Recording...'
+    : editingEntry
+    ? 'Update Entry'
+    : isSetBalanceMode
+    ? isZeroChange
+      ? 'No Change'
+      : calculatedDelta !== null && calculatedDelta > 0
+      ? `Record Gain (${formatEUR(calculatedDelta, true)})`
+      : calculatedDelta !== null && calculatedDelta < 0
+      ? `Record Loss (${formatEUR(calculatedDelta, true)})`
+      : 'Set New Balance'
+    : mode === 'withdrawal'
+    ? 'Record Withdrawal (-)'
+    : 'Record Deposit (+)';
+
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
         <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
           <h3 className="font-display text-lg font-semibold text-[#18181B]">
-            {editingEntry ? 'Edit Ledger Entry (EUR)' : 'Log Ledger Entry (EUR)'}
+            {editingEntry
+              ? 'Edit Ledger Entry (EUR)'
+              : isSetBalanceMode
+              ? 'Set New Account Balance (EUR)'
+              : 'Log Ledger Entry (EUR)'}
           </h3>
           <button
             type="button"
@@ -409,38 +492,52 @@ export const EntryModal: React.FC<EntryModalProps> = ({
         )}
 
         <form onSubmit={handleSubmit} className="space-y-4">
-          {/* Deposit (+) vs Withdrawal (-) */}
+          {/* Entry Mode: Deposit (+), Withdrawal (-), or Set Balance (=) */}
           <div>
             <label className="block text-xs font-medium text-[#18181B] mb-1.5">
-              Entry Direction
+              {editingEntry ? 'Entry Direction' : 'Entry Mode'}
             </label>
-            <div className="grid grid-cols-2 gap-2">
+            <div className={`grid gap-2 ${editingEntry ? 'grid-cols-2' : 'grid-cols-3'}`}>
               <button
                 type="button"
                 disabled={Boolean(editingEntry?.isTransfer)}
-                onClick={() => setDirection('deposit')}
-                className={`py-2.5 px-3 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
-                  direction === 'deposit'
+                onClick={() => handleModeChange('deposit')}
+                className={`py-2.5 px-2.5 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                  mode === 'deposit'
                     ? 'bg-[#15803D] text-white border-[#15803D]'
-                    : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                    : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8] hover:bg-[#F3F0EA]'
                 }`}
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add / Deposit (+)</span>
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span>{editingEntry ? 'Add / Deposit (+)' : 'Add (+)'}</span>
               </button>
               <button
                 type="button"
                 disabled={Boolean(editingEntry?.isTransfer)}
-                onClick={() => setDirection('withdrawal')}
-                className={`py-2.5 px-3 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 ${
-                  direction === 'withdrawal'
+                onClick={() => handleModeChange('withdrawal')}
+                className={`py-2.5 px-2.5 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap ${
+                  mode === 'withdrawal'
                     ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
-                    : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8]'
+                    : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8] hover:bg-[#F3F0EA]'
                 }`}
               >
-                <Minus className="w-3.5 h-3.5" />
-                <span>Subtract / Withdraw (-)</span>
+                <Minus className="w-3.5 h-3.5 shrink-0" />
+                <span>{editingEntry ? 'Subtract / Withdraw (-)' : 'Subtract (-)'}</span>
               </button>
+              {!editingEntry && (
+                <button
+                  type="button"
+                  onClick={() => handleModeChange('set_balance')}
+                  className={`py-2.5 px-2.5 text-xs font-medium border flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                    mode === 'set_balance'
+                      ? 'bg-[#18181B] text-white border-[#18181B]'
+                      : 'bg-[#FAF8F5] text-[#18181B] border-[#E5E0D8] hover:bg-[#F3F0EA]'
+                  }`}
+                >
+                  <Equal className="w-3.5 h-3.5 shrink-0" />
+                  <span>Set Balance</span>
+                </button>
+              )}
             </div>
             {editingEntry?.isTransfer && (
               <p className="text-xs text-[#57534E] mt-1">
@@ -458,7 +555,10 @@ export const EntryModal: React.FC<EntryModalProps> = ({
             <select
               value={accountId}
               disabled={Boolean(editingEntry)}
-              onChange={(e) => setAccountId(e.target.value)}
+              onChange={(e) => {
+                setAccountId(e.target.value);
+                setError(null);
+              }}
               className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338] disabled:opacity-60"
             >
               {accounts.map((acc) => (
@@ -467,18 +567,18 @@ export const EntryModal: React.FC<EntryModalProps> = ({
                 </option>
               ))}
             </select>
-            {selectedAccount && !editingEntry && (
+            {selectedAccount && !editingEntry && !isSetBalanceMode && (
               <div className="text-xs text-[#57534E] mt-1 font-mono tabular-nums">
                 Current balance: {formatEUR(selectedAccount.balance)}
               </div>
             )}
           </div>
 
-          {/* Amount & Date */}
+          {/* Amount / New Balance & Date */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[#18181B] mb-1.5">
-                Amount (EUR €)
+                {isSetBalanceMode ? 'New Total Balance (EUR €)' : 'Amount (EUR €)'}
               </label>
               <div className="relative">
                 <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
@@ -487,11 +587,18 @@ export const EntryModal: React.FC<EntryModalProps> = ({
                 <input
                   type="number"
                   step="0.01"
-                  min="0.01"
+                  min={isSetBalanceMode ? undefined : '0.01'}
                   required
                   value={amountInput}
-                  onChange={(e) => setAmountInput(e.target.value)}
-                  placeholder="0.00"
+                  onChange={(e) => {
+                    setAmountInput(e.target.value);
+                    setError(null);
+                  }}
+                  placeholder={
+                    isSetBalanceMode && selectedAccount
+                      ? selectedAccount.balance.toFixed(2)
+                      : '0.00'
+                  }
                   className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
                 />
               </div>
@@ -511,6 +618,38 @@ export const EntryModal: React.FC<EntryModalProps> = ({
             </div>
           </div>
 
+          {/* Live Reconciliation Preview (Set New Balance Mode) */}
+          {isSetBalanceMode && selectedAccount && (
+            <div className="bg-[#FAF8F5] border border-[#E5E0D8] p-3.5 text-xs space-y-2">
+              <div className="flex items-center justify-between font-mono tabular-nums">
+                <span className="text-[#57534E]">Previous → New Balance</span>
+                <span className="text-[#18181B] font-semibold">
+                  {formatEUR(selectedAccount.balance)}
+                  {' → '}
+                  {parsedTargetBalance !== null ? formatEUR(parsedTargetBalance) : '—'}
+                </span>
+              </div>
+              <div className="pt-2 border-t border-[#E5E0D8] flex items-center justify-between gap-2">
+                <span className="text-[#57534E]">Calculated Change</span>
+                {calculatedDelta === null ? (
+                  <span className="text-[#57534E]">Type current total above</span>
+                ) : calculatedDelta > 0 ? (
+                  <span className="font-mono tabular-nums font-semibold text-[#15803D]">
+                    {formatEUR(calculatedDelta, true)} · Gain (Deposit)
+                  </span>
+                ) : calculatedDelta < 0 ? (
+                  <span className="font-mono tabular-nums font-semibold text-[#B91C1C]">
+                    {formatEUR(calculatedDelta, true)} · Loss (Withdrawal)
+                  </span>
+                ) : (
+                  <span className="font-mono tabular-nums font-medium text-[#57534E]">
+                    €0.00 · No change
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Optional Note */}
           <div>
             <div className="flex items-center justify-between mb-1.5">
@@ -526,7 +665,11 @@ export const EntryModal: React.FC<EntryModalProps> = ({
               maxLength={VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="e.g. Monthly salary, Weekly groceries, Cash withdrawal"
+              placeholder={
+                isSetBalanceMode
+                  ? 'Defaults to "Balance update" if left blank'
+                  : 'e.g. Monthly salary, Weekly groceries, Cash withdrawal'
+              }
               className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
             />
           </div>
@@ -541,20 +684,13 @@ export const EntryModal: React.FC<EntryModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting}
-              className={`px-4 py-2 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                direction === 'deposit'
-                  ? 'bg-[#0F5338] hover:bg-[#0A3D28]'
-                  : 'bg-[#B91C1C] hover:bg-[#991B1B]'
-              }`}
+              disabled={
+                submitting ||
+                (isSetBalanceMode && (!hasValidTarget || calculatedDelta === null || isZeroChange))
+              }
+              className={`px-4 py-2 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap ${submitButtonClass}`}
             >
-              {submitting
-                ? 'Recording...'
-                : editingEntry
-                ? 'Update Entry'
-                : direction === 'deposit'
-                ? 'Record Deposit (+)'
-                : 'Record Withdrawal (-)'}
+              {submitButtonLabel}
             </button>
           </div>
         </form>

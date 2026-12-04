@@ -147,7 +147,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
                   maxLength={VALIDATION_LIMITS.FAMILY_NAME_MAX_LENGTH}
                   value={familyNameInput}
                   onChange={(e) => setFamilyNameInput(e.target.value)}
-                  placeholder="e.g. Butramyou Family Household"
+                  placeholder="e.g. Family Household"
                   className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
                 />
               </div>

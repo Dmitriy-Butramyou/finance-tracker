@@ -37,7 +37,8 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenTestCase[] = [
     name: 'Unverified Admin Email Spoof',
     collection: '/users',
     operation: 'list',
-    auth: { uid: 'spoof_admin', email: 'D.Butramyou@gmail.com', email_verified: false },
+    // Even if email matches the salted admin SHA-256 digest, email_verified: false must be denied.
+    auth: { uid: 'spoof_admin', email: 'admin@example.com', email_verified: false },
     expectedResult: 'PERMISSION_DENIED',
   },
   {

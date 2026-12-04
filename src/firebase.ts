@@ -9,7 +9,24 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const BOOTSTRAPPED_ADMIN_EMAIL = 'd.butramyou@gmail.com';
+const ADMIN_EMAIL_HASH_SALT = 'patrimoine-eur-admin-v1:';
+const BOOTSTRAPPED_ADMIN_EMAIL_HASH =
+  'cb1eff43b07f3bd1ecf5149c4a0dc6c621793cff0d6a943b7250013ecb58d7e9';
+
+export async function isBootstrappedAdminEmail(
+  email: string | null | undefined
+): Promise<boolean> {
+  if (!email) return false;
+  if (typeof crypto === 'undefined' || !crypto.subtle) return false;
+  const normalized = `${ADMIN_EMAIL_HASH_SALT}${email.trim().toLowerCase()}`;
+  const encoded = new TextEncoder().encode(normalized);
+  const digestBuffer = await crypto.subtle.digest('SHA-256', encoded);
+  const hex = Array.from(new Uint8Array(digestBuffer))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+  return hex === BOOTSTRAPPED_ADMIN_EMAIL_HASH;
+}
+
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 
 async function testConnection() {

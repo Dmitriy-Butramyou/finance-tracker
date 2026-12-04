@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, User } from 'firebase/auth';
 import {
   collection,
@@ -35,6 +35,7 @@ import {
   AccountModal,
   ConfirmDeleteModal,
   EntryModal,
+  EntryModalMode,
   TransferModal,
 } from './components/AccountAndEntryModals';
 import { AnalyticsCharts } from './components/AnalyticsCharts';
@@ -46,9 +47,9 @@ import {
 } from './components/FamilyAndAdminViews';
 import {
   auth,
-  BOOTSTRAPPED_ADMIN_EMAIL,
   db,
   handleFirestoreError,
+  isBootstrappedAdminEmail,
   OperationType,
 } from './firebase';
 import {
@@ -82,7 +83,8 @@ function MainFinanceTracker() {
 
   // Navigation & Workspace view state
   const [activeSection, setActiveSection] = useState<ActiveSection>('overview');
-  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('combined');
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('personal');
+  const prevFamilyIdRef = useRef<string>('');
 
   // Firestore synced collections
   const [personalAccounts, setPersonalAccounts] = useState<FinanceAccount[]>([]);
@@ -107,7 +109,7 @@ function MainFinanceTracker() {
 
   const [entryModalOpen, setEntryModalOpen] = useState(false);
   const [entryModalDefaultAccount, setEntryModalDefaultAccount] = useState<string | undefined>(undefined);
-  const [entryModalDirection, setEntryModalDirection] = useState<'deposit' | 'withdrawal'>('deposit');
+  const [entryModalMode, setEntryModalMode] = useState<EntryModalMode>('deposit');
   const [editingEntry, setEditingEntry] = useState<LedgerEntry | null>(null);
 
   const [transferModalOpen, setTransferModalOpen] = useState(false);
@@ -151,8 +153,7 @@ function MainFinanceTracker() {
       }
 
       const isOwnerAdmin =
-        user.emailVerified &&
-        (user.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase());
+        user.emailVerified && (await isBootstrappedAdminEmail(user.email));
 
       const nowIso = new Date().toISOString();
       const newProfile: UserProfile = {
@@ -222,6 +223,20 @@ function MainFinanceTracker() {
     );
     return () => unsub();
   }, [authReady, authUser]);
+
+  // Synchronize active workspace view with Family membership status
+  useEffect(() => {
+    const currentFamilyId = userProfile?.familyId || '';
+    const prevFamilyId = prevFamilyIdRef.current;
+
+    if (!currentFamilyId) {
+      setWorkspaceView('personal');
+    } else if (!prevFamilyId && currentFamilyId) {
+      setWorkspaceView('combined');
+    }
+
+    prevFamilyIdRef.current = currentFamilyId;
+  }, [userProfile?.familyId]);
 
   // If user has a pendingInviteCode and is approved without a family, guide them to the Family section
   useEffect(() => {
@@ -493,17 +508,20 @@ function MainFinanceTracker() {
     );
   }, [personalEntries, familyEntries, sharedPersonalEntries]);
 
+  const hasFamily = Boolean(userProfile?.familyId);
+  const effectiveWorkspaceView: WorkspaceView = hasFamily ? workspaceView : 'personal';
+
   const visibleAccounts = useMemo(() => {
-    if (workspaceView === 'personal') return personalAccounts;
-    if (workspaceView === 'family') return familyVisibleAccounts;
+    if (effectiveWorkspaceView === 'personal') return personalAccounts;
+    if (effectiveWorkspaceView === 'family') return familyVisibleAccounts;
     return allAccessibleAccounts;
-  }, [workspaceView, personalAccounts, familyVisibleAccounts, allAccessibleAccounts]);
+  }, [effectiveWorkspaceView, personalAccounts, familyVisibleAccounts, allAccessibleAccounts]);
 
   const visibleEntries = useMemo(() => {
-    if (workspaceView === 'personal') return personalEntries;
-    if (workspaceView === 'family') return familyVisibleEntries;
+    if (effectiveWorkspaceView === 'personal') return personalEntries;
+    if (effectiveWorkspaceView === 'family') return familyVisibleEntries;
     return allAccessibleEntries;
-  }, [workspaceView, personalEntries, familyVisibleEntries, allAccessibleEntries]);
+  }, [effectiveWorkspaceView, personalEntries, familyVisibleEntries, allAccessibleEntries]);
 
   const canMutateAccount = useCallback(
     (acc: FinanceAccount) =>
@@ -767,6 +785,7 @@ function MainFinanceTracker() {
     amount: number;
     date: string;
     note: string;
+    targetBalance?: number;
   }) => {
     if (!authUser || !userProfile) return;
     const nowIso = new Date().toISOString();
@@ -888,17 +907,30 @@ function MainFinanceTracker() {
     };
 
     const delta = getEntrySignedDelta(newEntry);
+    const nextBalance =
+      typeof data.targetBalance === 'number'
+        ? roundEUR(data.targetBalance)
+        : roundEUR(targetAccount.balance + delta);
     batch.set(doc(db, 'entries', entryId), newEntry);
     batch.update(doc(db, 'accounts', targetAccount.id), {
-      balance: roundEUR(targetAccount.balance + delta),
+      balance: nextBalance,
       updatedAt: nowIso,
     });
 
     try {
       await batch.commit();
-      showToast(
-        `Recorded ${data.type === 'deposit' ? '+' : '-'}${formatEUR(data.amount)} on ${targetAccount.name}.`
-      );
+      if (typeof data.targetBalance === 'number') {
+        showToast(
+          `Updated "${targetAccount.name}" to ${formatEUR(nextBalance)} (${formatEUR(
+            delta,
+            true
+          )} ${data.type === 'deposit' ? 'gain' : 'loss'}).`
+        );
+      } else {
+        showToast(
+          `Recorded ${data.type === 'deposit' ? '+' : '-'}${formatEUR(data.amount)} on ${targetAccount.name}.`
+        );
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `entries/${entryId}`);
     }
@@ -1157,9 +1189,7 @@ function MainFinanceTracker() {
         familyId: '',
         updatedAt: nowIso,
       });
-      if (workspaceView === 'family') {
-        setWorkspaceView('personal');
-      }
+      setWorkspaceView('personal');
       showToast(`Left Family workspace "${familyWorkspace.name}".`);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `users/${authUser.uid}`);
@@ -1294,7 +1324,7 @@ function MainFinanceTracker() {
               if (mutableAccounts.length === 0) {
                 setEditingAccount(null);
                 setAccountModalDefaultScope(
-                  workspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
+                  effectiveWorkspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
                 );
                 setAccountModalOpen(true);
               } else {
@@ -1302,7 +1332,7 @@ function MainFinanceTracker() {
                   visibleAccounts.find((a) => canMutateAccount(a)) || mutableAccounts[0];
                 setEditingEntry(null);
                 setEntryModalDefaultAccount(defaultMutable?.id);
-                setEntryModalDirection('deposit');
+                setEntryModalMode('deposit');
                 setEntryModalOpen(true);
               }
             }}
@@ -1376,21 +1406,26 @@ function MainFinanceTracker() {
           <div className="flex flex-col sm:flex-row sm:items-center gap-4">
             <div>
               <div className="text-xs text-[#57534E] mb-1">Active View Scope</div>
-              {/* View Switcher: Personal | Family | Combined */}
+              {/* View Switcher: Personal only when solo; Personal | Family | Combined when in a family */}
               <div className="inline-flex items-center gap-1 p-1 bg-[#FAF8F5] border border-[#E5E0D8]">
                 {(
-                  [
-                    { id: 'personal', label: 'Personal' },
-                    { id: 'family', label: 'Family' },
-                    { id: 'combined', label: 'Combined' },
-                  ] as { id: WorkspaceView; label: string }[]
+                  (hasFamily
+                    ? [
+                        { id: 'personal', label: 'Personal' },
+                        { id: 'family', label: 'Family' },
+                        { id: 'combined', label: 'Combined' },
+                      ]
+                    : [{ id: 'personal', label: 'Personal' }]) as {
+                    id: WorkspaceView;
+                    label: string;
+                  }[]
                 ).map((view) => (
                   <button
                     key={view.id}
                     type="button"
                     onClick={() => setWorkspaceView(view.id)}
                     className={`px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      workspaceView === view.id
+                      effectiveWorkspaceView === view.id
                         ? 'bg-[#18181B] text-white'
                         : 'text-[#57534E] hover:text-[#18181B]'
                     }`}
@@ -1412,11 +1447,14 @@ function MainFinanceTracker() {
               </div>
               <div>
                 <span>Personal: {formatEUR(metrics.personalTotal)}</span>
-                <span> · </span>
-                <span>
-                  Family ({familyWorkspace ? familyWorkspace.name : 'Not Joined'}):{' '}
-                  {formatEUR(metrics.familyTotal)}
-                </span>
+                {hasFamily && (
+                  <>
+                    <span> · </span>
+                    <span>
+                      Family: {formatEUR(metrics.familyTotal)}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -1427,7 +1465,7 @@ function MainFinanceTracker() {
               onClick={() => {
                 setEditingAccount(null);
                 setAccountModalDefaultScope(
-                  workspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
+                  effectiveWorkspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
                 );
                 setAccountModalOpen(true);
               }}
@@ -1500,9 +1538,9 @@ function MainFinanceTracker() {
             <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-[#E5E0D8] p-6">
                 <div className="text-xs text-[#57534E] mb-2">
-                  {workspaceView === 'personal'
+                  {effectiveWorkspaceView === 'personal'
                     ? 'Personal Net Balance (EUR)'
-                    : workspaceView === 'family'
+                    : effectiveWorkspaceView === 'family'
                     ? 'Family Shared Balance (EUR)'
                     : 'Combined Total Balance (EUR)'}
                 </div>
@@ -1562,7 +1600,7 @@ function MainFinanceTracker() {
             <AnalyticsCharts
               accounts={visibleAccounts}
               entries={visibleEntries}
-              activeView={workspaceView}
+              activeView={effectiveWorkspaceView}
             />
 
             {/* Account Breakdown & Recent Entries Grid */}
@@ -1584,7 +1622,7 @@ function MainFinanceTracker() {
                       onClick={() => {
                         setEditingAccount(null);
                         setAccountModalDefaultScope(
-                          workspaceView === 'family' && userProfile.familyId
+                          effectiveWorkspaceView === 'family' && userProfile.familyId
                             ? 'family'
                             : 'personal'
                         );
@@ -1600,11 +1638,11 @@ function MainFinanceTracker() {
                   {visibleAccounts.length === 0 ? (
                     <div className="py-10 text-center">
                       <p className="text-sm text-[#57534E] mb-4">
-                        {workspaceView === 'family' && !userProfile.familyId
+                        {effectiveWorkspaceView === 'family' && !userProfile.familyId
                           ? 'You have not joined a Family workspace yet.'
                           : 'No EUR accounts exist in this view yet.'}
                       </p>
-                      {workspaceView === 'family' && !userProfile.familyId ? (
+                      {effectiveWorkspaceView === 'family' && !userProfile.familyId ? (
                         <button
                           type="button"
                           onClick={() => setActiveSection('family')}
@@ -1618,7 +1656,7 @@ function MainFinanceTracker() {
                           onClick={() => {
                             setEditingAccount(null);
                             setAccountModalDefaultScope(
-                              workspaceView === 'family' && userProfile.familyId
+                              effectiveWorkspaceView === 'family' && userProfile.familyId
                                 ? 'family'
                                 : 'personal'
                             );
@@ -1731,10 +1769,10 @@ function MainFinanceTracker() {
                                       onClick={() => {
                                         setEditingEntry(null);
                                         setEntryModalDefaultAccount(acc.id);
-                                        setEntryModalDirection('deposit');
+                                        setEntryModalMode('deposit');
                                         setEntryModalOpen(true);
                                       }}
-                                      className="text-xs font-mono text-[#15803D] hover:underline cursor-pointer"
+                                      className="text-xs font-mono text-[#15803D] hover:underline cursor-pointer whitespace-nowrap"
                                     >
                                       +Add
                                     </button>
@@ -1745,12 +1783,26 @@ function MainFinanceTracker() {
                                       onClick={() => {
                                         setEditingEntry(null);
                                         setEntryModalDefaultAccount(acc.id);
-                                        setEntryModalDirection('withdrawal');
+                                        setEntryModalMode('withdrawal');
                                         setEntryModalOpen(true);
                                       }}
-                                      className="text-xs font-mono text-[#B91C1C] hover:underline cursor-pointer"
+                                      className="text-xs font-mono text-[#B91C1C] hover:underline cursor-pointer whitespace-nowrap"
                                     >
                                       -Sub
+                                    </button>
+                                    <span className="text-[#E5E0D8]">/</span>
+                                    <button
+                                      type="button"
+                                      title="Set New Balance (=)"
+                                      onClick={() => {
+                                        setEditingEntry(null);
+                                        setEntryModalDefaultAccount(acc.id);
+                                        setEntryModalMode('set_balance');
+                                        setEntryModalOpen(true);
+                                      }}
+                                      className="text-xs font-mono text-[#0F5338] hover:underline cursor-pointer whitespace-nowrap"
+                                    >
+                                      =Set
                                     </button>
                                     <span className="text-[#E5E0D8]">/</span>
                                     <button
@@ -1760,7 +1812,7 @@ function MainFinanceTracker() {
                                         setEditingAccount(acc);
                                         setAccountModalOpen(true);
                                       }}
-                                      className="text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer"
+                                      className="text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer whitespace-nowrap"
                                     >
                                       Edit
                                     </button>
@@ -1824,7 +1876,7 @@ function MainFinanceTracker() {
                               mutableAccounts[0];
                             setEditingEntry(null);
                             setEntryModalDefaultAccount(defaultMutable?.id);
-                            setEntryModalDirection('deposit');
+                            setEntryModalMode('deposit');
                             setEntryModalOpen(true);
                           }}
                           className="px-4 py-2 bg-[#0F5338] text-white text-xs font-medium cursor-pointer"
@@ -1957,7 +2009,7 @@ function MainFinanceTracker() {
                     onClick={() => {
                       setEditingAccount(null);
                       setAccountModalDefaultScope(
-                        workspaceView === 'family' && userProfile.familyId
+                        effectiveWorkspaceView === 'family' && userProfile.familyId
                           ? 'family'
                           : 'personal'
                       );
@@ -2073,7 +2125,7 @@ function MainFinanceTracker() {
                                     onClick={() => {
                                       setEditingEntry(null);
                                       setEntryModalDefaultAccount(acc.id);
-                                      setEntryModalDirection('deposit');
+                                      setEntryModalMode('deposit');
                                       setEntryModalOpen(true);
                                     }}
                                     className="px-2.5 py-1 bg-[#DCFCE7] text-[#15803D] text-xs font-mono font-medium hover:bg-[#15803D] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
@@ -2085,12 +2137,24 @@ function MainFinanceTracker() {
                                     onClick={() => {
                                       setEditingEntry(null);
                                       setEntryModalDefaultAccount(acc.id);
-                                      setEntryModalDirection('withdrawal');
+                                      setEntryModalMode('withdrawal');
                                       setEntryModalOpen(true);
                                     }}
                                     className="px-2.5 py-1 bg-[#FEE2E2] text-[#B91C1C] text-xs font-mono font-medium hover:bg-[#B91C1C] hover:text-white transition-colors cursor-pointer whitespace-nowrap"
                                   >
                                     - Withdraw
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingEntry(null);
+                                      setEntryModalDefaultAccount(acc.id);
+                                      setEntryModalMode('set_balance');
+                                      setEntryModalOpen(true);
+                                    }}
+                                    className="px-2.5 py-1 bg-[#FAF8F5] border border-[#E5E0D8] text-[#18181B] text-xs font-mono font-medium hover:bg-[#18181B] hover:text-white hover:border-[#18181B] transition-colors cursor-pointer whitespace-nowrap"
+                                  >
+                                    = Set Balance
                                   </button>
                                   <button
                                     type="button"
@@ -2345,7 +2409,6 @@ function MainFinanceTracker() {
         editingAccount={editingAccount}
         defaultScope={accountModalDefaultScope}
         hasFamily={Boolean(userProfile.familyId)}
-        familyName={familyWorkspace?.name}
       />
 
       <EntryModal
@@ -2356,7 +2419,7 @@ function MainFinanceTracker() {
         }}
         accounts={mutableAccounts}
         defaultAccountId={entryModalDefaultAccount}
-        defaultDirection={entryModalDirection}
+        defaultMode={entryModalMode}
         editingEntry={editingEntry}
         onSave={handleSaveEntry}
       />

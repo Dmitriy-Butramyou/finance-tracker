@@ -44,8 +44,9 @@ service cloud.firestore {
     function isBootstrappedAdmin() {
       return isSignedIn() &&
         request.auth.token.email_verified == true &&
-        (request.auth.token.email == 'D.Butramyou@gmail.com' ||
-         request.auth.token.email == 'd.butramyou@gmail.com');
+        request.auth.token.email is string &&
+        hashing.sha256('patrimoine-eur-admin-v1:' + request.auth.token.email.lower()).toHexString().lower() ==
+          'cb1eff43b07f3bd1ecf5149c4a0dc6c621793cff0d6a943b7250013ecb58d7e9';
     }
 
     function userDoc() {
