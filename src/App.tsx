@@ -11,6 +11,7 @@ import {
   getDoc,
   onSnapshot,
   query,
+  runTransaction,
   setDoc,
   updateDoc,
   where,
@@ -50,6 +51,7 @@ import {
   db,
   handleFirestoreError,
   isBootstrappedAdminEmail,
+  logFirestoreError,
   OperationType,
 } from './firebase';
 import {
@@ -122,13 +124,36 @@ function MainFinanceTracker() {
   >(null);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
+    setErrorBanner(null);
     setToastMessage(msg);
-    setTimeout(() => {
-      setToastMessage((prev) => (prev === msg ? null : prev));
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
     }, 3500);
   }, []);
+
+  const reportError = useCallback(
+    (error: unknown, operationType: OperationType, path: string | null) => {
+      const friendly = logFirestoreError(error, operationType, path);
+      setErrorBanner(friendly);
+    },
+    []
+  );
 
   // Capture ?invite=CODE from URL query string
   const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() => {
@@ -147,10 +172,15 @@ function MainFinanceTracker() {
     try {
       const snap = await getDoc(userDocRef);
       if (snap.exists()) {
+        sessionStorage.removeItem('patrimoine_pending_display_name');
         const data = snap.data() as UserProfile;
         setUserProfile(data);
         return;
       }
+
+      const pendingDisplayName =
+        sessionStorage.getItem('patrimoine_pending_display_name')?.trim() || '';
+      sessionStorage.removeItem('patrimoine_pending_display_name');
 
       const isOwnerAdmin =
         user.emailVerified && (await isBootstrappedAdminEmail(user.email));
@@ -161,6 +191,7 @@ function MainFinanceTracker() {
         email: (user.email || 'user@domain.eu').slice(0, 254),
         displayName: (
           user.displayName ||
+          pendingDisplayName ||
           user.email?.split('@')[0] ||
           'Account Holder'
         ).slice(0, 100),
@@ -174,9 +205,9 @@ function MainFinanceTracker() {
       await setDoc(userDocRef, newProfile);
       setUserProfile(newProfile);
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `users/${user.uid}`);
+      reportError(error, OperationType.GET, `users/${user.uid}`);
     }
-  }, []);
+  }, [reportError]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -191,6 +222,7 @@ function MainFinanceTracker() {
         setSharedPersonalEntries([]);
         setFamilyWorkspace(null);
         setAllUsers([]);
+        setErrorBanner(null);
         setAuthReady(true);
         return;
       }
@@ -218,11 +250,11 @@ function MainFinanceTracker() {
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `users/${authUser.uid}`);
+        reportError(error, OperationType.GET, `users/${authUser.uid}`);
       }
     );
     return () => unsub();
-  }, [authReady, authUser]);
+  }, [authReady, authUser, reportError]);
 
   // Synchronize active workspace view with Family membership status
   useEffect(() => {
@@ -272,7 +304,7 @@ function MainFinanceTracker() {
         setPersonalAccounts(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'accounts');
+        reportError(error, OperationType.LIST, 'accounts');
       }
     );
 
@@ -294,7 +326,7 @@ function MainFinanceTracker() {
         setPersonalEntries(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'entries');
+        reportError(error, OperationType.LIST, 'entries');
       }
     );
 
@@ -302,7 +334,7 @@ function MainFinanceTracker() {
       unsubAcc();
       unsubEnt();
     };
-  }, [authReady, authUser, userProfile?.status]);
+  }, [authReady, authUser, userProfile?.status, reportError]);
 
   // 3. Real-time subscriptions to Family Workspace, Family Accounts, Family Entries & Family-Visible Personal Accounts/Entries
   useEffect(() => {
@@ -334,7 +366,7 @@ function MainFinanceTracker() {
         }
       },
       (error) => {
-        handleFirestoreError(error, OperationType.GET, `families/${activeFamilyId}`);
+        reportError(error, OperationType.GET, `families/${activeFamilyId}`);
       }
     );
 
@@ -353,7 +385,7 @@ function MainFinanceTracker() {
         setFamilyAccounts(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'accounts');
+        reportError(error, OperationType.LIST, 'accounts');
       }
     );
 
@@ -373,7 +405,7 @@ function MainFinanceTracker() {
         setSharedPersonalAccounts(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'accounts');
+        reportError(error, OperationType.LIST, 'accounts');
       }
     );
 
@@ -395,7 +427,7 @@ function MainFinanceTracker() {
         setFamilyEntries(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'entries');
+        reportError(error, OperationType.LIST, 'entries');
       }
     );
 
@@ -418,7 +450,7 @@ function MainFinanceTracker() {
         setSharedPersonalEntries(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'entries');
+        reportError(error, OperationType.LIST, 'entries');
       }
     );
 
@@ -429,7 +461,7 @@ function MainFinanceTracker() {
       unsubFamEnt();
       unsubSharedPersonalEnt();
     };
-  }, [authReady, authUser, userProfile?.status, userProfile?.familyId]);
+  }, [authReady, authUser, userProfile?.status, userProfile?.familyId, reportError]);
 
   // 4. Real-time subscription to /users for Admins
   useEffect(() => {
@@ -453,17 +485,22 @@ function MainFinanceTracker() {
         setAllUsers(list);
       },
       (error) => {
-        handleFirestoreError(error, OperationType.LIST, 'users');
+        reportError(error, OperationType.LIST, 'users');
       }
     );
 
     return () => unsubUsers();
-  }, [authReady, authUser, userProfile?.status, userProfile?.role]);
+  }, [authReady, authUser, userProfile?.status, userProfile?.role, reportError]);
 
   // Derived combined, mutable, and view-filtered accounts & entries (deduplicated by ID)
   const mutableAccounts = useMemo(
     () => [...personalAccounts, ...familyAccounts],
     [personalAccounts, familyAccounts]
+  );
+
+  const mutableAccountIds = useMemo(
+    () => new Set(mutableAccounts.map((a) => a.id)),
+    [mutableAccounts]
   );
 
   const familyVisibleAccounts = useMemo(() => {
@@ -523,6 +560,16 @@ function MainFinanceTracker() {
     return allAccessibleEntries;
   }, [effectiveWorkspaceView, personalEntries, familyVisibleEntries, allAccessibleEntries]);
 
+  // Reset account filter if switching workspace view hides the previously selected account
+  useEffect(() => {
+    if (
+      filterAccountId !== 'ALL' &&
+      !visibleAccounts.some((a) => a.id === filterAccountId)
+    ) {
+      setFilterAccountId('ALL');
+    }
+  }, [filterAccountId, visibleAccounts]);
+
   const canMutateAccount = useCallback(
     (acc: FinanceAccount) =>
       acc.scope === 'family' || acc.ownerId === authUser?.uid,
@@ -530,9 +577,21 @@ function MainFinanceTracker() {
   );
 
   const canMutateEntry = useCallback(
-    (entry: LedgerEntry) =>
-      entry.scope === 'family' || entry.ownerId === authUser?.uid,
-    [authUser?.uid]
+    (entry: LedgerEntry) => {
+      const ownsPrimary = entry.scope === 'family' || entry.ownerId === authUser?.uid;
+      if (!ownsPrimary) return false;
+      // Prevent family collaborators from mutating one leg of another member's Personal<->Family transfer
+      if (
+        entry.isTransfer &&
+        entry.counterpartyAccountId &&
+        !mutableAccountIds.has(entry.counterpartyAccountId) &&
+        entry.ownerId !== authUser?.uid
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [authUser?.uid, mutableAccountIds]
   );
 
   // Filtered ledger table rows
@@ -616,6 +675,41 @@ function MainFinanceTracker() {
     }
   };
 
+  const syncRenamedAccountEntries = async (
+    accountId: string,
+    newName: string,
+    nowIso: string
+  ) => {
+    if (!authUser) return;
+    const mutableEntries = allAccessibleEntries.filter(
+      (e) => e.scope === 'family' || e.ownerId === authUser.uid
+    );
+    const updates: { id: string; fields: Record<string, unknown> }[] = [];
+    for (const ent of mutableEntries) {
+      const fields: Record<string, unknown> = {};
+      if (ent.accountId === accountId && ent.accountName !== newName) {
+        fields.accountName = newName;
+      }
+      if (ent.counterpartyAccountId === accountId && ent.counterpartyAccountName !== newName) {
+        fields.counterpartyAccountName = newName;
+      }
+      if (Object.keys(fields).length > 0) {
+        fields.updatedAt = nowIso;
+        updates.push({ id: ent.id, fields });
+      }
+    }
+
+    const chunkSize = 450;
+    for (let i = 0; i < updates.length; i += chunkSize) {
+      const chunk = updates.slice(i, i + chunkSize);
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.update(doc(db, 'entries', item.id), item.fields);
+      }
+      await batch.commit();
+    }
+  };
+
   const handleToggleAccountFamilyVisibility = async (account: FinanceAccount) => {
     if (!authUser || !userProfile) return;
     if (account.scope !== 'personal' || account.ownerId !== authUser.uid) return;
@@ -648,7 +742,7 @@ function MainFinanceTracker() {
           : `"${account.name}" is now private to your Personal space.`
       );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `accounts/${account.id}`);
+      reportError(error, OperationType.UPDATE, `accounts/${account.id}`);
     } finally {
       setTogglingAccountId(null);
     }
@@ -685,6 +779,9 @@ function MainFinanceTracker() {
 
       try {
         await updateDoc(accRef, updatePayload);
+        if (existingAcc && existingAcc.name !== data.name) {
+          await syncRenamedAccountEntries(data.id, data.name, nowIso);
+        }
         if (
           existingAcc?.scope === 'personal' &&
           Boolean(existingAcc.visibleToFamily) !== effectiveVisible
@@ -761,17 +858,29 @@ function MainFinanceTracker() {
   };
 
   const handleDeleteAccount = async (account: FinanceAccount) => {
-    const batch = writeBatch(db);
-    batch.delete(doc(db, 'accounts', account.id));
-
-    // Delete entries belonging to this account
-    const relatedEntries = allAccessibleEntries.filter((e) => e.accountId === account.id);
-    for (const ent of relatedEntries) {
-      batch.delete(doc(db, 'entries', ent.id));
-    }
+    if (!authUser) return;
+    // Only delete entries belonging to this account that the current user is permitted to delete
+    const relatedEntries = allAccessibleEntries.filter(
+      (e) =>
+        e.accountId === account.id &&
+        (e.scope === 'family' || e.ownerId === authUser.uid)
+    );
 
     try {
-      await batch.commit();
+      const chunkSize = 450;
+      for (let i = 0; i < relatedEntries.length; i += chunkSize) {
+        const chunk = relatedEntries.slice(i, i + chunkSize);
+        const batch = writeBatch(db);
+        for (const ent of chunk) {
+          batch.delete(doc(db, 'entries', ent.id));
+        }
+        await batch.commit();
+      }
+
+      const finalBatch = writeBatch(db);
+      finalBatch.delete(doc(db, 'accounts', account.id));
+      await finalBatch.commit();
+
       showToast(`Deleted account "${account.name}" and its ledger entries.`);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `accounts/${account.id}`);
@@ -794,79 +903,127 @@ function MainFinanceTracker() {
       throw new Error('Target account not found or is view-only.');
     }
 
-    const batch = writeBatch(db);
-
     if (data.entryId) {
       const existingEntry = allAccessibleEntries.find((e) => e.id === data.entryId);
       if (!existingEntry) throw new Error('Original entry not found.');
+      if (!canMutateEntry(existingEntry)) {
+        throw new Error('You do not have permission to edit this cross-workspace entry.');
+      }
 
-      // If editing a transfer entry, update both sides of the transfer atomically
-      if (existingEntry.isTransfer && existingEntry.transferGroupId) {
-        const siblingEntry = allAccessibleEntries.find(
-          (e) =>
-            e.transferGroupId === existingEntry.transferGroupId &&
-            e.id !== existingEntry.id
-        );
-        const oldSigned = getEntrySignedDelta(existingEntry);
-        const newType = existingEntry.type; // keep transfer_in or transfer_out
-        const newSigned = getEntrySignedDelta({ type: newType, amount: data.amount });
-        const diff = roundEUR(newSigned - oldSigned);
+      const candidateSibling =
+        existingEntry.isTransfer && existingEntry.transferGroupId
+          ? allAccessibleEntries.find(
+              (e) =>
+                e.transferGroupId === existingEntry.transferGroupId &&
+                e.id !== existingEntry.id &&
+                (e.scope === 'family' || e.ownerId === authUser.uid)
+            )
+          : undefined;
 
-        batch.update(doc(db, 'entries', existingEntry.id), {
-          amount: roundEUR(data.amount),
-          date: data.date,
-          note: data.note,
-          updatedAt: nowIso,
-        });
-        batch.update(doc(db, 'accounts', targetAccount.id), {
-          balance: roundEUR(targetAccount.balance + diff),
-          updatedAt: nowIso,
-        });
+      try {
+        await runTransaction(db, async (tx) => {
+          const entryRef = doc(db, 'entries', existingEntry.id);
+          const accountRef = doc(db, 'accounts', existingEntry.accountId);
+          const [entrySnap, accountSnap] = await Promise.all([
+            tx.get(entryRef),
+            tx.get(accountRef),
+          ]);
 
-        if (siblingEntry) {
-          const siblingAcc = allAccessibleAccounts.find(
-            (a) => a.id === siblingEntry.accountId
-          );
-          if (siblingAcc) {
-            const sibOldSigned = getEntrySignedDelta(siblingEntry);
-            const sibNewSigned = getEntrySignedDelta({
-              type: siblingEntry.type,
+          if (!entrySnap.exists()) {
+            throw new Error('This ledger entry no longer exists.');
+          }
+          if (!accountSnap.exists()) {
+            throw new Error('The associated account no longer exists.');
+          }
+
+          const liveEntry = entrySnap.data() as LedgerEntry;
+          const liveAccount = accountSnap.data() as FinanceAccount;
+
+          if (liveEntry.isTransfer && liveEntry.transferGroupId) {
+            let liveSibling: LedgerEntry | null = null;
+            let liveSiblingAcc: FinanceAccount | null = null;
+            const siblingRef = candidateSibling
+              ? doc(db, 'entries', candidateSibling.id)
+              : null;
+            const siblingAccRef = candidateSibling
+              ? doc(db, 'accounts', candidateSibling.accountId)
+              : null;
+
+            if (siblingRef && siblingAccRef) {
+              const [sibSnap, sibAccSnap] = await Promise.all([
+                tx.get(siblingRef),
+                tx.get(siblingAccRef),
+              ]);
+              if (sibSnap.exists() && sibAccSnap.exists()) {
+                const sData = sibSnap.data() as LedgerEntry;
+                const saData = sibAccSnap.data() as FinanceAccount;
+                if (
+                  (sData.scope === 'family' || sData.ownerId === authUser.uid) &&
+                  (saData.scope === 'family' || saData.ownerId === authUser.uid)
+                ) {
+                  liveSibling = sData;
+                  liveSiblingAcc = saData;
+                }
+              }
+            }
+
+            const oldSigned = getEntrySignedDelta(liveEntry);
+            const newSigned = getEntrySignedDelta({
+              type: liveEntry.type,
               amount: data.amount,
             });
-            const sibDiff = roundEUR(sibNewSigned - sibOldSigned);
-            batch.update(doc(db, 'entries', siblingEntry.id), {
+            const diff = roundEUR(newSigned - oldSigned);
+
+            tx.update(entryRef, {
               amount: roundEUR(data.amount),
               date: data.date,
               note: data.note,
               updatedAt: nowIso,
             });
-            batch.update(doc(db, 'accounts', siblingAcc.id), {
-              balance: roundEUR(siblingAcc.balance + sibDiff),
+            tx.update(accountRef, {
+              balance: roundEUR(liveAccount.balance + diff),
+              updatedAt: nowIso,
+            });
+
+            if (liveSibling && liveSiblingAcc && siblingRef && siblingAccRef) {
+              const sibOldSigned = getEntrySignedDelta(liveSibling);
+              const sibNewSigned = getEntrySignedDelta({
+                type: liveSibling.type,
+                amount: data.amount,
+              });
+              const sibDiff = roundEUR(sibNewSigned - sibOldSigned);
+              tx.update(siblingRef, {
+                amount: roundEUR(data.amount),
+                date: data.date,
+                note: data.note,
+                updatedAt: nowIso,
+              });
+              tx.update(siblingAccRef, {
+                balance: roundEUR(liveSiblingAcc.balance + sibDiff),
+                updatedAt: nowIso,
+              });
+            }
+          } else {
+            const oldSigned = getEntrySignedDelta(liveEntry);
+            const newSigned = getEntrySignedDelta({
+              type: data.type,
+              amount: data.amount,
+            });
+            const balanceDelta = roundEUR(newSigned - oldSigned);
+
+            tx.update(entryRef, {
+              type: data.type,
+              amount: roundEUR(data.amount),
+              date: data.date,
+              note: data.note,
+              updatedAt: nowIso,
+            });
+            tx.update(accountRef, {
+              balance: roundEUR(liveAccount.balance + balanceDelta),
               updatedAt: nowIso,
             });
           }
-        }
-      } else {
-        // Standard deposit / withdrawal edit
-        const oldSigned = getEntrySignedDelta(existingEntry);
-        const newSigned = getEntrySignedDelta({ type: data.type, amount: data.amount });
-        const balanceDelta = roundEUR(newSigned - oldSigned);
-
-        batch.update(doc(db, 'entries', existingEntry.id), {
-          type: data.type,
-          amount: roundEUR(data.amount),
-          date: data.date,
-          note: data.note,
-          updatedAt: nowIso,
         });
-        batch.update(doc(db, 'accounts', targetAccount.id), {
-          balance: roundEUR(targetAccount.balance + balanceDelta),
-          updatedAt: nowIso,
-        });
-      }
-
-      try {
-        await batch.commit();
         showToast('Updated ledger entry and reconciled account balance.');
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `entries/${data.entryId}`);
@@ -874,61 +1031,94 @@ function MainFinanceTracker() {
       return;
     }
 
-    // Create a new deposit (+) or withdrawal (-) entry
+    // Create a new deposit (+) or withdrawal (-) entry atomically against live server balance
     const entryId = generateSafeId('ent');
-    const inheritVisible =
-      targetAccount.scope === 'personal' &&
-      Boolean(targetAccount.visibleToFamily) &&
-      Boolean(userProfile.familyId);
-    const inheritSharedFamilyId = inheritVisible
-      ? targetAccount.sharedFamilyId || userProfile.familyId
-      : '';
-    const newEntry: LedgerEntry = {
-      id: entryId,
-      accountId: targetAccount.id,
-      accountName: targetAccount.name,
-      scope: targetAccount.scope,
-      ownerId: authUser.uid,
-      familyId: targetAccount.scope === 'family' ? targetAccount.familyId : '',
-      type: data.type,
-      amount: roundEUR(data.amount),
-      date: data.date,
-      note: data.note,
-      isTransfer: false,
-      transferGroupId: '',
-      counterpartyAccountId: '',
-      counterpartyAccountName: '',
-      createdByUid: authUser.uid,
-      createdByName: userProfile.displayName,
-      visibleToFamily: inheritVisible,
-      sharedFamilyId: inheritSharedFamilyId,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const delta = getEntrySignedDelta(newEntry);
-    const nextBalance =
-      typeof data.targetBalance === 'number'
-        ? roundEUR(data.targetBalance)
-        : roundEUR(targetAccount.balance + delta);
-    batch.set(doc(db, 'entries', entryId), newEntry);
-    batch.update(doc(db, 'accounts', targetAccount.id), {
-      balance: nextBalance,
-      updatedAt: nowIso,
-    });
-
     try {
-      await batch.commit();
+      const result = await runTransaction(db, async (tx) => {
+        const accountRef = doc(db, 'accounts', data.accountId);
+        const accountSnap = await tx.get(accountRef);
+        if (!accountSnap.exists()) {
+          throw new Error('Target account no longer exists.');
+        }
+
+        const liveAccount = accountSnap.data() as FinanceAccount;
+        const inheritVisible =
+          liveAccount.scope === 'personal' &&
+          Boolean(liveAccount.visibleToFamily) &&
+          Boolean(userProfile.familyId);
+        const inheritSharedFamilyId = inheritVisible
+          ? liveAccount.sharedFamilyId || userProfile.familyId
+          : '';
+
+        let resolvedType: 'deposit' | 'withdrawal' = data.type;
+        let resolvedAmount = roundEUR(data.amount);
+        let nextBalance: number;
+        let signedDelta: number;
+
+        if (typeof data.targetBalance === 'number') {
+          const liveDelta = roundEUR(data.targetBalance - liveAccount.balance);
+          if (liveDelta === 0) {
+            throw new Error('Account balance already matches the entered total.');
+          }
+          resolvedType = liveDelta > 0 ? 'deposit' : 'withdrawal';
+          resolvedAmount = roundEUR(Math.abs(liveDelta));
+          nextBalance = roundEUR(data.targetBalance);
+          signedDelta = liveDelta;
+        } else {
+          signedDelta = getEntrySignedDelta({ type: resolvedType, amount: resolvedAmount });
+          nextBalance = roundEUR(liveAccount.balance + signedDelta);
+        }
+
+        const newEntry: LedgerEntry = {
+          id: entryId,
+          accountId: liveAccount.id,
+          accountName: liveAccount.name,
+          scope: liveAccount.scope,
+          ownerId: authUser.uid,
+          familyId: liveAccount.scope === 'family' ? liveAccount.familyId : '',
+          type: resolvedType,
+          amount: resolvedAmount,
+          date: data.date,
+          note: data.note,
+          isTransfer: false,
+          transferGroupId: '',
+          counterpartyAccountId: '',
+          counterpartyAccountName: '',
+          createdByUid: authUser.uid,
+          createdByName: userProfile.displayName,
+          visibleToFamily: inheritVisible,
+          sharedFamilyId: inheritSharedFamilyId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        tx.set(doc(db, 'entries', entryId), newEntry);
+        tx.update(accountRef, {
+          balance: nextBalance,
+          updatedAt: nowIso,
+        });
+
+        return {
+          accountName: liveAccount.name,
+          nextBalance,
+          signedDelta,
+          resolvedType,
+          resolvedAmount,
+        };
+      });
+
       if (typeof data.targetBalance === 'number') {
         showToast(
-          `Updated "${targetAccount.name}" to ${formatEUR(nextBalance)} (${formatEUR(
-            delta,
+          `Updated "${result.accountName}" to ${formatEUR(result.nextBalance)} (${formatEUR(
+            result.signedDelta,
             true
-          )} ${data.type === 'deposit' ? 'gain' : 'loss'}).`
+          )} ${result.resolvedType === 'deposit' ? 'gain' : 'loss'}).`
         );
       } else {
         showToast(
-          `Recorded ${data.type === 'deposit' ? '+' : '-'}${formatEUR(data.amount)} on ${targetAccount.name}.`
+          `Recorded ${result.resolvedType === 'deposit' ? '+' : '-'}${formatEUR(
+            result.resolvedAmount
+          )} on ${result.accountName}.`
         );
       }
     } catch (error) {
@@ -937,40 +1127,75 @@ function MainFinanceTracker() {
   };
 
   const handleDeleteEntry = async (entry: LedgerEntry) => {
-    const nowIso = new Date().toISOString();
-    const batch = writeBatch(db);
-
-    const parentAcc = allAccessibleAccounts.find((a) => a.id === entry.accountId);
-    const reverseDelta = roundEUR(-getEntrySignedDelta(entry));
-
-    batch.delete(doc(db, 'entries', entry.id));
-    if (parentAcc) {
-      batch.update(doc(db, 'accounts', parentAcc.id), {
-        balance: roundEUR(parentAcc.balance + reverseDelta),
-        updatedAt: nowIso,
-      });
+    if (!authUser) return;
+    if (!canMutateEntry(entry)) {
+      throw new Error('You do not have permission to delete this cross-workspace entry.');
     }
 
-    // If part of a transfer pair, also delete and reconcile the counterparty entry
-    if (entry.isTransfer && entry.transferGroupId) {
-      const sibling = allAccessibleEntries.find(
-        (e) => e.transferGroupId === entry.transferGroupId && e.id !== entry.id
-      );
-      if (sibling) {
-        batch.delete(doc(db, 'entries', sibling.id));
-        const siblingAcc = allAccessibleAccounts.find((a) => a.id === sibling.accountId);
-        if (siblingAcc) {
-          const sibReverse = roundEUR(-getEntrySignedDelta(sibling));
-          batch.update(doc(db, 'accounts', siblingAcc.id), {
-            balance: roundEUR(siblingAcc.balance + sibReverse),
+    const nowIso = new Date().toISOString();
+    const candidateSibling =
+      entry.isTransfer && entry.transferGroupId
+        ? allAccessibleEntries.find(
+            (e) =>
+              e.transferGroupId === entry.transferGroupId &&
+              e.id !== entry.id &&
+              (e.scope === 'family' || e.ownerId === authUser.uid)
+          )
+        : undefined;
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const entryRef = doc(db, 'entries', entry.id);
+        const parentAccRef = doc(db, 'accounts', entry.accountId);
+        const siblingRef = candidateSibling
+          ? doc(db, 'entries', candidateSibling.id)
+          : null;
+        const siblingAccRef = candidateSibling
+          ? doc(db, 'accounts', candidateSibling.accountId)
+          : null;
+
+        const [entrySnap, parentAccSnap, siblingSnap, siblingAccSnap] =
+          await Promise.all([
+            tx.get(entryRef),
+            tx.get(parentAccRef),
+            siblingRef ? tx.get(siblingRef) : Promise.resolve(null),
+            siblingAccRef ? tx.get(siblingAccRef) : Promise.resolve(null),
+          ]);
+
+        if (!entrySnap.exists()) {
+          return;
+        }
+
+        const liveEntry = entrySnap.data() as LedgerEntry;
+        const reverseDelta = roundEUR(-getEntrySignedDelta(liveEntry));
+
+        tx.delete(entryRef);
+        if (parentAccSnap.exists()) {
+          const liveParentAcc = parentAccSnap.data() as FinanceAccount;
+          tx.update(parentAccRef, {
+            balance: roundEUR(liveParentAcc.balance + reverseDelta),
             updatedAt: nowIso,
           });
         }
-      }
-    }
 
-    try {
-      await batch.commit();
+        if (siblingRef && siblingSnap && siblingSnap.exists()) {
+          const liveSibling = siblingSnap.data() as LedgerEntry;
+          if (liveSibling.scope === 'family' || liveSibling.ownerId === authUser.uid) {
+            tx.delete(siblingRef);
+            if (siblingAccRef && siblingAccSnap && siblingAccSnap.exists()) {
+              const liveSibAcc = siblingAccSnap.data() as FinanceAccount;
+              if (liveSibAcc.scope === 'family' || liveSibAcc.ownerId === authUser.uid) {
+                const sibReverse = roundEUR(-getEntrySignedDelta(liveSibling));
+                tx.update(siblingAccRef, {
+                  balance: roundEUR(liveSibAcc.balance + sibReverse),
+                  updatedAt: nowIso,
+                });
+              }
+            }
+          }
+        }
+      });
+
       showToast('Deleted entry and restored account balance.');
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `entries/${entry.id}`);
@@ -985,9 +1210,6 @@ function MainFinanceTracker() {
     note: string;
   }) => {
     if (!authUser || !userProfile) return;
-    const fromAcc = mutableAccounts.find((a) => a.id === data.fromAccountId);
-    const toAcc = mutableAccounts.find((a) => a.id === data.toAccountId);
-    if (!fromAcc || !toAcc) throw new Error('Source or destination account not found.');
 
     const nowIso = new Date().toISOString();
     const transferGroupId = generateSafeId('trf');
@@ -995,83 +1217,99 @@ function MainFinanceTracker() {
     const inEntryId = generateSafeId('ent');
     const cleanAmount = roundEUR(data.amount);
 
-    const fromVisible =
-      fromAcc.scope === 'personal' &&
-      Boolean(fromAcc.visibleToFamily) &&
-      Boolean(userProfile.familyId);
-    const fromSharedFamilyId = fromVisible
-      ? fromAcc.sharedFamilyId || userProfile.familyId
-      : '';
-
-    const toVisible =
-      toAcc.scope === 'personal' &&
-      Boolean(toAcc.visibleToFamily) &&
-      Boolean(userProfile.familyId);
-    const toSharedFamilyId = toVisible
-      ? toAcc.sharedFamilyId || userProfile.familyId
-      : '';
-
-    const outEntry: LedgerEntry = {
-      id: outEntryId,
-      accountId: fromAcc.id,
-      accountName: fromAcc.name,
-      scope: fromAcc.scope,
-      ownerId: authUser.uid,
-      familyId: fromAcc.scope === 'family' ? fromAcc.familyId : '',
-      type: 'transfer_out',
-      amount: cleanAmount,
-      date: data.date,
-      note: data.note || `Transfer to ${toAcc.name}`,
-      isTransfer: true,
-      transferGroupId,
-      counterpartyAccountId: toAcc.id,
-      counterpartyAccountName: toAcc.name,
-      createdByUid: authUser.uid,
-      createdByName: userProfile.displayName,
-      visibleToFamily: fromVisible,
-      sharedFamilyId: fromSharedFamilyId,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const inEntry: LedgerEntry = {
-      id: inEntryId,
-      accountId: toAcc.id,
-      accountName: toAcc.name,
-      scope: toAcc.scope,
-      ownerId: authUser.uid,
-      familyId: toAcc.scope === 'family' ? toAcc.familyId : '',
-      type: 'transfer_in',
-      amount: cleanAmount,
-      date: data.date,
-      note: data.note || `Transfer from ${fromAcc.name}`,
-      isTransfer: true,
-      transferGroupId,
-      counterpartyAccountId: fromAcc.id,
-      counterpartyAccountName: fromAcc.name,
-      createdByUid: authUser.uid,
-      createdByName: userProfile.displayName,
-      visibleToFamily: toVisible,
-      sharedFamilyId: toSharedFamilyId,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'entries', outEntryId), outEntry);
-    batch.set(doc(db, 'entries', inEntryId), inEntry);
-    batch.update(doc(db, 'accounts', fromAcc.id), {
-      balance: roundEUR(fromAcc.balance - cleanAmount),
-      updatedAt: nowIso,
-    });
-    batch.update(doc(db, 'accounts', toAcc.id), {
-      balance: roundEUR(toAcc.balance + cleanAmount),
-      updatedAt: nowIso,
-    });
-
     try {
-      await batch.commit();
-      showToast(`Transferred ${formatEUR(cleanAmount)} from ${fromAcc.name} to ${toAcc.name}.`);
+      const { fromName, toName } = await runTransaction(db, async (tx) => {
+        const fromAccRef = doc(db, 'accounts', data.fromAccountId);
+        const toAccRef = doc(db, 'accounts', data.toAccountId);
+        const [fromSnap, toSnap] = await Promise.all([
+          tx.get(fromAccRef),
+          tx.get(toAccRef),
+        ]);
+
+        if (!fromSnap.exists() || !toSnap.exists()) {
+          throw new Error('Source or destination account not found.');
+        }
+
+        const fromAcc = fromSnap.data() as FinanceAccount;
+        const toAcc = toSnap.data() as FinanceAccount;
+
+        const fromVisible =
+          fromAcc.scope === 'personal' &&
+          Boolean(fromAcc.visibleToFamily) &&
+          Boolean(userProfile.familyId);
+        const fromSharedFamilyId = fromVisible
+          ? fromAcc.sharedFamilyId || userProfile.familyId
+          : '';
+
+        const toVisible =
+          toAcc.scope === 'personal' &&
+          Boolean(toAcc.visibleToFamily) &&
+          Boolean(userProfile.familyId);
+        const toSharedFamilyId = toVisible
+          ? toAcc.sharedFamilyId || userProfile.familyId
+          : '';
+
+        const outEntry: LedgerEntry = {
+          id: outEntryId,
+          accountId: fromAcc.id,
+          accountName: fromAcc.name,
+          scope: fromAcc.scope,
+          ownerId: authUser.uid,
+          familyId: fromAcc.scope === 'family' ? fromAcc.familyId : '',
+          type: 'transfer_out',
+          amount: cleanAmount,
+          date: data.date,
+          note: data.note || `Transfer to ${toAcc.name}`,
+          isTransfer: true,
+          transferGroupId,
+          counterpartyAccountId: toAcc.id,
+          counterpartyAccountName: toAcc.name,
+          createdByUid: authUser.uid,
+          createdByName: userProfile.displayName,
+          visibleToFamily: fromVisible,
+          sharedFamilyId: fromSharedFamilyId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        const inEntry: LedgerEntry = {
+          id: inEntryId,
+          accountId: toAcc.id,
+          accountName: toAcc.name,
+          scope: toAcc.scope,
+          ownerId: authUser.uid,
+          familyId: toAcc.scope === 'family' ? toAcc.familyId : '',
+          type: 'transfer_in',
+          amount: cleanAmount,
+          date: data.date,
+          note: data.note || `Transfer from ${fromAcc.name}`,
+          isTransfer: true,
+          transferGroupId,
+          counterpartyAccountId: fromAcc.id,
+          counterpartyAccountName: fromAcc.name,
+          createdByUid: authUser.uid,
+          createdByName: userProfile.displayName,
+          visibleToFamily: toVisible,
+          sharedFamilyId: toSharedFamilyId,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+
+        tx.set(doc(db, 'entries', outEntryId), outEntry);
+        tx.set(doc(db, 'entries', inEntryId), inEntry);
+        tx.update(fromAccRef, {
+          balance: roundEUR(fromAcc.balance - cleanAmount),
+          updatedAt: nowIso,
+        });
+        tx.update(toAccRef, {
+          balance: roundEUR(toAcc.balance + cleanAmount),
+          updatedAt: nowIso,
+        });
+
+        return { fromName: fromAcc.name, toName: toAcc.name };
+      });
+
+      showToast(`Transferred ${formatEUR(cleanAmount)} from ${fromName} to ${toName}.`);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `entries/${transferGroupId}`);
     }
@@ -1082,7 +1320,7 @@ function MainFinanceTracker() {
     if (!authUser || !userProfile) return;
     const inviteCode = generateInviteCode();
     const nowIso = new Date().toISOString();
-    const memberLabel = `${userProfile.displayName} (${userProfile.email})`.slice(0, 160);
+    const memberLabel = userProfile.displayName.slice(0, 100);
 
     const newFamily: FamilyWorkspace = {
       id: inviteCode,
@@ -1115,55 +1353,45 @@ function MainFinanceTracker() {
   const handleJoinFamily = async (inviteCode: string) => {
     if (!authUser || !userProfile) return;
     const familyRef = doc(db, 'families', inviteCode);
-
-    let snap;
-    try {
-      snap = await getDoc(familyRef);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `families/${inviteCode}`);
-    }
-
-    if (!snap || !snap.exists()) {
-      throw new Error(`No Family workspace found with invite code "${inviteCode}".`);
-    }
-
-    const famData = snap.data() as FamilyWorkspace;
-    if (famData.memberIds.length >= 20 && !famData.memberIds.includes(authUser.uid)) {
-      throw new Error('This Family workspace has reached the maximum of 20 members.');
-    }
-
+    const userRef = doc(db, 'users', authUser.uid);
     const nowIso = new Date().toISOString();
-    const memberLabel = `${userProfile.displayName} (${userProfile.email})`.slice(0, 160);
-    const alreadyMember = famData.memberIds.includes(authUser.uid);
-
-    const updatedMemberIds = alreadyMember
-      ? famData.memberIds
-      : [...famData.memberIds, authUser.uid];
-    const updatedMemberNames = alreadyMember
-      ? famData.memberNames
-      : [...famData.memberNames, memberLabel];
-
-    const batch = writeBatch(db);
-    if (!alreadyMember) {
-      batch.update(familyRef, {
-        memberIds: updatedMemberIds,
-        memberNames: updatedMemberNames,
-        updatedAt: nowIso,
-      });
-    }
-    batch.update(doc(db, 'users', authUser.uid), {
-      familyId: inviteCode,
-      updatedAt: nowIso,
-    });
+    const memberLabel = userProfile.displayName.slice(0, 100);
 
     try {
-      await batch.commit();
+      const familyName = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(familyRef);
+        if (!snap.exists()) {
+          throw new Error(`No Family workspace found with invite code "${inviteCode}".`);
+        }
+
+        const famData = snap.data() as FamilyWorkspace;
+        const alreadyMember = famData.memberIds.includes(authUser.uid);
+
+        if (!alreadyMember && famData.memberIds.length >= 20) {
+          throw new Error('This Family workspace has reached the maximum of 20 members.');
+        }
+
+        if (!alreadyMember) {
+          tx.update(familyRef, {
+            memberIds: [...famData.memberIds, authUser.uid],
+            memberNames: [...famData.memberNames, memberLabel],
+            updatedAt: nowIso,
+          });
+        }
+        tx.update(userRef, {
+          familyId: inviteCode,
+          updatedAt: nowIso,
+        });
+
+        return famData.name;
+      });
+
       sessionStorage.removeItem('patrimoine_invite_code');
       setPendingInviteCode(null);
       if (window.location.search.includes('invite=')) {
         window.history.replaceState({}, '', window.location.pathname);
       }
-      showToast(`Joined Family workspace "${famData.name}".`);
+      showToast(`Joined Family workspace "${familyName}".`);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `families/${inviteCode}`);
     }
@@ -1172,9 +1400,11 @@ function MainFinanceTracker() {
   const handleLeaveFamily = async () => {
     if (!authUser || !userProfile || !familyWorkspace) return;
     const nowIso = new Date().toISOString();
+    const activeFamilyId = familyWorkspace.id;
+    const activeFamilyName = familyWorkspace.name;
 
     try {
-      // Automatically revoke family visibility on any shared personal accounts & entries
+      // 1. Revoke family visibility on any shared personal accounts & entries first
       const sharedOwnAccounts = personalAccounts.filter((a) => a.visibleToFamily);
       for (const acc of sharedOwnAccounts) {
         await updateDoc(doc(db, 'accounts', acc.id), {
@@ -1185,14 +1415,44 @@ function MainFinanceTracker() {
         await syncAccountEntriesVisibility(acc.id, false, '', nowIso);
       }
 
-      await updateDoc(doc(db, 'users', authUser.uid), {
-        familyId: '',
-        updatedAt: nowIso,
+      // 2. Atomically remove user from /families/{familyId} and clear /users/{uid}.familyId
+      await runTransaction(db, async (tx) => {
+        const familyRef = doc(db, 'families', activeFamilyId);
+        const userRef = doc(db, 'users', authUser.uid);
+        const famSnap = await tx.get(familyRef);
+
+        if (famSnap.exists()) {
+          const famData = famSnap.data() as FamilyWorkspace;
+          const memberIdx = famData.memberIds.indexOf(authUser.uid);
+          if (memberIdx !== -1) {
+            const nextMemberIds = famData.memberIds.filter((_, idx) => idx !== memberIdx);
+            const nextMemberNames =
+              famData.memberNames.length === famData.memberIds.length
+                ? famData.memberNames.filter((_, idx) => idx !== memberIdx)
+                : famData.memberNames.slice(0, nextMemberIds.length);
+
+            if (nextMemberIds.length === 0) {
+              tx.delete(familyRef);
+            } else {
+              tx.update(familyRef, {
+                memberIds: nextMemberIds,
+                memberNames: nextMemberNames,
+                updatedAt: nowIso,
+              });
+            }
+          }
+        }
+
+        tx.update(userRef, {
+          familyId: '',
+          updatedAt: nowIso,
+        });
       });
+
       setWorkspaceView('personal');
-      showToast(`Left Family workspace "${familyWorkspace.name}".`);
+      showToast(`Left Family workspace "${activeFamilyName}".`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `users/${authUser.uid}`);
+      reportError(error, OperationType.UPDATE, `families/${activeFamilyId}`);
     }
   };
 
@@ -1210,7 +1470,7 @@ function MainFinanceTracker() {
       });
       showToast(`Updated user access (${status.toUpperCase()} · ${role.toUpperCase()}).`);
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `users/${targetUid}`);
+      reportError(error, OperationType.UPDATE, `users/${targetUid}`);
     }
   };
 
@@ -1399,6 +1659,23 @@ function MainFinanceTracker() {
         </div>
       )}
 
+      {/* Error Feedback Banner */}
+      {errorBanner && (
+        <div
+          role="alert"
+          className="bg-[#FEE2E2] border-b border-[#B91C1C]/30 text-[#B91C1C] px-6 py-2.5 text-xs flex items-center justify-between"
+        >
+          <span>{errorBanner}</span>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-[#B91C1C] hover:underline ml-4 font-medium cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* MAIN WORKSPACE CANVAS */}
       <main className="flex-1 max-w-[1360px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
         {/* Workspace Toolbar: View Switcher (Personal | Family | Combined) & Secondary Actions */}
@@ -1512,7 +1789,17 @@ function MainFinanceTracker() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => handleJoinFamily(pendingInviteCode)}
+                onClick={async () => {
+                  try {
+                    await handleJoinFamily(pendingInviteCode);
+                  } catch (error) {
+                    setErrorBanner(
+                      error instanceof Error
+                        ? error.message
+                        : 'Could not join Family workspace.'
+                    );
+                  }
+                }}
                 className="px-3 py-1.5 bg-[#0F5338] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
               >
                 Join Family {pendingInviteCode}
@@ -1911,7 +2198,11 @@ function MainFinanceTracker() {
                                 <span>{entry.accountName}</span>
                                 <span> · </span>
                                 <span className="capitalize">
-                                  {!isEditable ? `Shared by ${entry.createdByName} · View-Only` : entry.scope}
+                                  {entry.scope === 'personal' && entry.ownerId !== authUser.uid
+                                    ? `Shared by ${entry.createdByName} · View-Only`
+                                    : !isEditable
+                                    ? `${entry.scope} · Managed by ${entry.createdByName}`
+                                    : entry.scope}
                                 </span>
                                 <span> · </span>
                                 <span className="font-mono">{formatDateDisplay(entry.date)}</span>
@@ -2288,7 +2579,11 @@ function MainFinanceTracker() {
                               </span>
                               <span className="text-[#57534E]"> · </span>
                               <span className="text-[#57534E] capitalize">
-                                {!isEditable ? 'Shared Personal (View-Only)' : entry.scope}
+                                {entry.scope === 'personal' && entry.ownerId !== authUser.uid
+                                  ? 'Shared Personal (View-Only)'
+                                  : !isEditable
+                                  ? `${entry.scope} (Owner-Managed Transfer)`
+                                  : entry.scope}
                               </span>
                             </td>
                             <td className="py-3 px-4 text-xs text-[#18181B]">

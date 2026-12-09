@@ -1,9 +1,9 @@
 /**
- * Security Rules Specification & Dirty Dozen Verification Suite
- * Verifies all 12 adversarial payloads defined in security_spec.md are denied.
+ * Security Rules Specification & Adversarial Payload Suite
+ * Documents all 16 adversarial payloads defined in security_spec.md that must be denied.
  */
 
-export interface DirtyDozenTestCase {
+export interface SecurityRuleTestCase {
   id: number;
   name: string;
   collection: string;
@@ -13,7 +13,7 @@ export interface DirtyDozenTestCase {
   expectedResult: 'PERMISSION_DENIED';
 }
 
-export const DIRTY_DOZEN_TESTS: DirtyDozenTestCase[] = [
+export const SECURITY_RULE_TESTS: SecurityRuleTestCase[] = [
   {
     id: 1,
     name: 'Self-Approval Escalation on Signup',
@@ -70,7 +70,7 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenTestCase[] = [
   },
   {
     id: 5,
-    name: 'Family Member Snooping on Personal Account',
+    name: 'Family Member Snooping on Private Personal Account',
     collection: '/accounts/personal_acc_a',
     operation: 'get',
     auth: { uid: 'user_b', email: 'b@example.com', email_verified: true },
@@ -141,4 +141,62 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenTestCase[] = [
     payload: { id: 'invalid$id!with*chars' },
     expectedResult: 'PERMISSION_DENIED',
   },
+  {
+    id: 13,
+    name: 'Signup Email Spoofing',
+    collection: '/users/attacker_2',
+    operation: 'create',
+    auth: { uid: 'attacker_2', email: 'attacker@evil.com', email_verified: true },
+    payload: {
+      uid: 'attacker_2',
+      email: 'trusted@family.eu',
+      displayName: 'Trusted Relative',
+      role: 'user',
+      status: 'pending',
+      familyId: '',
+      createdAt: '2026-12-03T09:00:00.000Z',
+      updatedAt: '2026-12-03T09:00:00.000Z',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    id: 14,
+    name: 'Unverified Family Self-Assignment on User Profile',
+    collection: '/users/attacker_3',
+    operation: 'update',
+    auth: { uid: 'attacker_3', email: 'attacker3@example.com', email_verified: true },
+    payload: {
+      familyId: 'FAM12345',
+      updatedAt: '2026-12-03T09:05:00.000Z',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    id: 15,
+    name: 'Family Membership Takeover / Evicting Existing Members',
+    collection: '/families/FAM12345',
+    operation: 'update',
+    auth: { uid: 'attacker_3', email: 'attacker3@example.com', email_verified: true },
+    payload: {
+      memberIds: ['attacker_3'],
+      memberNames: ['Attacker'],
+      updatedAt: '2026-12-03T09:05:00.000Z',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
+  {
+    id: 16,
+    name: 'Family Member Mutating Shared Personal Account',
+    collection: '/accounts/shared_personal_acc_a',
+    operation: 'update',
+    auth: { uid: 'user_b', email: 'b@example.com', email_verified: true },
+    payload: {
+      balance: 0,
+      updatedAt: '2026-12-03T09:05:00.000Z',
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
 ];
+
+// Backward-compatible alias
+export const DIRTY_DOZEN_TESTS = SECURITY_RULE_TESTS;

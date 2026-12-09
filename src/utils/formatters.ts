@@ -1,11 +1,11 @@
 import {
-  BalanceHistoryPoint,
-  FinanceAccount,
-  LedgerEntry,
-  MonthlyGrowthPoint,
-  TimeRange,
+  type BalanceHistoryPoint,
+  type FinanceAccount,
+  type LedgerEntry,
+  type MonthlyGrowthPoint,
+  type TimeRange,
   VALIDATION_LIMITS,
-} from '../types/finance';
+} from '../types/finance.ts';
 
 const eurFormatter = new Intl.NumberFormat('en-IE', {
   style: 'currency',
@@ -221,20 +221,11 @@ export function computeMonthlyGrowth(
       continue;
     }
     const monthKey = entry.date.slice(0, 7);
-    if (!monthsMap.has(monthKey)) {
-      const [y, m] = monthKey.split('-').map(Number);
-      if (!y || !m) continue;
-      const d = new Date(y, m - 1, 1);
-      monthsMap.set(monthKey, {
-        monthKey,
-        monthLabel: d.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' }),
-        deposits: 0,
-        withdrawals: 0,
-        net: 0,
-      });
+    const bucket = monthsMap.get(monthKey);
+    if (!bucket) {
+      continue;
     }
 
-    const bucket = monthsMap.get(monthKey)!;
     if (entry.type === 'deposit') {
       bucket.deposits = roundEUR(bucket.deposits + entry.amount);
     } else if (entry.type === 'withdrawal') {
@@ -243,7 +234,7 @@ export function computeMonthlyGrowth(
     bucket.net = roundEUR(bucket.deposits - bucket.withdrawals);
   }
 
-  return Array.from(monthsMap.values())
-    .sort((a, b) => a.monthKey.localeCompare(b.monthKey))
-    .slice(-Math.max(monthsCount, 6));
+  return Array.from(monthsMap.values()).sort((a, b) =>
+    a.monthKey.localeCompare(b.monthKey)
+  );
 }

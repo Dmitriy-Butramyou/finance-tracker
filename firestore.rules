@@ -71,23 +71,43 @@ service cloud.firestore {
       return userDoc().familyId;
     }
 
+    function isActiveFamilyMember() {
+      return hasUserDoc() &&
+        userFamilyId() != '' &&
+        exists(/databases/$(database)/documents/families/$(userFamilyId())) &&
+        request.auth.uid in get(/databases/$(database)/documents/families/$(userFamilyId())).data.memberIds;
+    }
+
+    function isMemberOfFamilyAfter(familyId) {
+      return familyId == '' ||
+        (existsAfter(/databases/$(database)/documents/families/$(familyId)) &&
+          request.auth.uid in getAfter(/databases/$(database)/documents/families/$(familyId)).data.memberIds);
+    }
+
     function canAccessScope(scope, ownerId, familyId) {
       return (scope == 'personal' && ownerId == request.auth.uid) ||
-             (scope == 'family' && hasUserDoc() && userFamilyId() != '' && familyId == userFamilyId());
+             (scope == 'family' && isActiveFamilyMember() && familyId == userFamilyId());
     }
 
     function canReadSharedPersonal(data) {
       return data.scope == 'personal' &&
              data.visibleToFamily == true &&
-             hasUserDoc() &&
-             userFamilyId() != '' &&
+             isActiveFamilyMember() &&
              data.sharedFamilyId == userFamilyId();
     }
 
     function isValidSharedPersonalTarget(data) {
       return !('visibleToFamily' in data) ||
              data.visibleToFamily == false ||
-             (data.scope == 'personal' && hasUserDoc() && userFamilyId() != '' && data.sharedFamilyId == userFamilyId());
+             (data.scope == 'personal' && isActiveFamilyMember() && data.sharedFamilyId == userFamilyId());
+    }
+
+    function matchesParentAccountAfter(entryData) {
+      return existsAfter(/databases/$(database)/documents/accounts/$(entryData.accountId)) &&
+        getAfter(/databases/$(database)/documents/accounts/$(entryData.accountId)).data.scope == entryData.scope &&
+        getAfter(/databases/$(database)/documents/accounts/$(entryData.accountId)).data.familyId == entryData.familyId &&
+        (entryData.scope == 'family' ||
+          getAfter(/databases/$(database)/documents/accounts/$(entryData.accountId)).data.ownerId == request.auth.uid);
     }
 
     // =========================================================================
@@ -122,8 +142,8 @@ service cloud.firestore {
         isValidId(data.inviteCode) && data.inviteCode == data.id &&
         isValidId(data.createdBy) &&
         data.memberIds is list && data.memberIds.size() >= 1 && data.memberIds.size() <= 20 &&
+        data.memberNames is list && data.memberNames.size() == data.memberIds.size() &&
         data.memberIds[0] is string && data.memberIds[0].size() >= 1 && data.memberIds[0].size() <= 128 &&
-        data.memberNames is list && data.memberNames.size() >= 1 && data.memberNames.size() <= 20 &&
         data.memberNames[0] is string && data.memberNames[0].size() >= 1 && data.memberNames[0].size() <= 160 &&
         isValidIsoTimestamp(data.createdAt) &&
         isValidIsoTimestamp(data.updatedAt);
@@ -186,6 +206,16 @@ service cloud.firestore {
         isValidOptionalId(data.transferGroupId) &&
         isValidOptionalId(data.counterpartyAccountId) &&
         data.counterpartyAccountName is string && data.counterpartyAccountName.size() <= 80 &&
+        (
+          (data.isTransfer == true &&
+            data.type in ['transfer_in', 'transfer_out'] &&
+            data.transferGroupId != '' &&
+            data.counterpartyAccountId != '') ||
+          (data.isTransfer == false &&
+            data.type in ['deposit', 'withdrawal'] &&
+            data.transferGroupId == '' &&
+            data.counterpartyAccountId == '')
+        ) &&
         isValidId(data.createdByUid) &&
         data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 100 &&
         (!('visibleToFamily' in data) || data.visibleToFamily is bool) &&
@@ -208,6 +238,8 @@ service cloud.firestore {
         isValidUserProfile(incoming()) &&
         incoming().uid == request.auth.uid &&
         userId == request.auth.uid &&
+        request.auth.token.email is string &&
+        incoming().email == request.auth.token.email &&
         (
           (isBootstrappedAdmin() && incoming().role == 'admin' && incoming().status == 'approved') ||
           (incoming().role == 'user' && incoming().status == 'pending' && incoming().familyId == '')
@@ -222,12 +254,13 @@ service cloud.firestore {
           // Action 1: Admin manages user status, role, or familyId
           (isAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'role', 'familyId', 'displayName', 'updatedAt'])) ||
-          // Action 2: Approved user updates their own familyId or displayName
+          // Action 2: Approved user updates their own displayName or joins/leaves a Family they belong to
           (isOwner(userId) &&
             isApprovedUser() &&
             incoming().email == existing().email &&
             incoming().role == existing().role &&
             incoming().status == existing().status &&
+            isMemberOfFamilyAfter(incoming().familyId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['familyId', 'displayName', 'updatedAt']))
         );
 
@@ -246,7 +279,8 @@ service cloud.firestore {
         isValidFamilyWorkspace(incoming()) &&
         incoming().id == familyId &&
         incoming().createdBy == request.auth.uid &&
-        request.auth.uid in incoming().memberIds;
+        incoming().memberIds == [request.auth.uid] &&
+        incoming().memberNames.size() == 1;
 
       allow update: if isApprovedUser() &&
         isValidId(familyId) &&
@@ -257,13 +291,38 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         (
           isAdmin() ||
-          ((request.auth.uid in existing().memberIds || request.auth.uid in incoming().memberIds) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'memberIds', 'memberNames', 'updatedAt']))
+          // Action 1: Existing member renames the family without altering membership
+          (request.auth.uid in existing().memberIds &&
+            incoming().memberIds == existing().memberIds &&
+            incoming().memberNames == existing().memberNames &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])) ||
+          // Action 2: Approved user joins via invite code (append-only for self)
+          (!(request.auth.uid in existing().memberIds) &&
+            request.auth.uid in incoming().memberIds &&
+            incoming().name == existing().name &&
+            incoming().memberIds.hasAll(existing().memberIds) &&
+            incoming().memberIds.size() == existing().memberIds.size() + 1 &&
+            incoming().memberNames.hasAll(existing().memberNames) &&
+            incoming().memberNames.size() == existing().memberNames.size() + 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'memberNames', 'updatedAt'])) ||
+          // Action 3: Existing member leaves the family (remove-only for self)
+          (request.auth.uid in existing().memberIds &&
+            !(request.auth.uid in incoming().memberIds) &&
+            incoming().name == existing().name &&
+            existing().memberIds.hasAll(incoming().memberIds) &&
+            incoming().memberIds.size() == existing().memberIds.size() - 1 &&
+            existing().memberNames.hasAll(incoming().memberNames) &&
+            incoming().memberNames.size() == existing().memberNames.size() - 1 &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberIds', 'memberNames', 'updatedAt']))
         );
 
       allow delete: if isApprovedUser() &&
         isValidId(familyId) &&
-        (existing().createdBy == request.auth.uid || isAdmin());
+        (
+          existing().createdBy == request.auth.uid ||
+          (existing().memberIds.size() == 1 && request.auth.uid in existing().memberIds) ||
+          isAdmin()
+        );
     }
 
     // =========================================================================
@@ -334,7 +393,8 @@ service cloud.firestore {
         incoming().ownerId == request.auth.uid &&
         incoming().createdByUid == request.auth.uid &&
         canAccessScope(incoming().scope, incoming().ownerId, incoming().familyId) &&
-        isValidSharedPersonalTarget(incoming());
+        isValidSharedPersonalTarget(incoming()) &&
+        matchesParentAccountAfter(incoming());
 
       allow update: if isApprovedUser() &&
         isValidId(entryId) &&
@@ -344,6 +404,9 @@ service cloud.firestore {
         incoming().ownerId == existing().ownerId &&
         incoming().scope == existing().scope &&
         incoming().familyId == existing().familyId &&
+        incoming().isTransfer == existing().isTransfer &&
+        incoming().transferGroupId == existing().transferGroupId &&
+        incoming().counterpartyAccountId == existing().counterpartyAccountId &&
         incoming().createdByUid == existing().createdByUid &&
         incoming().createdAt == existing().createdAt &&
         canAccessScope(existing().scope, existing().ownerId, existing().familyId) &&
