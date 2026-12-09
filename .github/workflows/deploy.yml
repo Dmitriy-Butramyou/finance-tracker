@@ -14,8 +14,26 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Verify & Build Release Artifact
+    name: Verify & Build Release Bundle
     runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: finance_tracker_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://ci_user:ci_password@127.0.0.1:5432/finance_tracker_test
 
     steps:
       - name: Checkout repository
@@ -30,20 +48,28 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck & lint Firestore security rules
+      - name: Typecheck frontend and backend
         run: npm run lint
 
-      - name: Run unit tests
+      - name: Run unit and PostgreSQL API integration tests
         run: npm test
 
-      - name: Build production bundle
+      - name: Build client and server bundles
         run: npm run build
 
-      - name: Upload build artifact
+      - name: Assemble minimal release directory
+        run: |
+          mkdir -p release/server
+          cp -r dist release/dist
+          cp -r dist-server release/dist-server
+          cp -r server/migrations release/server/migrations
+          cp package.json package-lock.json release/
+
+      - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-bundle
-          path: dist/
+          name: release-bundle
+          path: release/
           retention-days: 7
 
   deploy:
@@ -53,11 +79,11 @@ jobs:
     environment: production
 
     steps:
-      - name: Download build artifact
+      - name: Download release artifact
         uses: actions/download-artifact@v4
         with:
-          name: dist-bundle
-          path: dist/
+          name: release-bundle
+          path: release/
 
       - name: Validate required deployment secrets
         env:
@@ -76,7 +102,7 @@ jobs:
             exit 1
           fi
 
-      - name: Deploy dist/ to Linux server
+      - name: Deploy release bundle and restart service
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
@@ -107,14 +133,23 @@ jobs:
           chmod 644 "$KNOWN_HOSTS_FILE"
 
           SSH_OPTS="-i $KEY_FILE -p $PORT -o UserKnownHostsFile=$KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes -o BatchMode=yes"
+          TARGET_DIR="${DEPLOY_PATH%/}"
 
           # Ensure target directory exists on the server
-          ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p $(printf '%q' "$DEPLOY_PATH")"
+          ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" "mkdir -p $(printf '%q' "$TARGET_DIR")"
 
-          # Sync production static bundle atomically
-          rsync -az --delete --delay-updates -e "ssh $SSH_OPTS" dist/ "${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH%/}/"
+          # Sync only built assets, compiled server, migrations, and manifests (preserve .env and node_modules)
+          rsync -az --delete --delay-updates \
+            --exclude='.env' \
+            --exclude='node_modules' \
+            -e "ssh $SSH_OPTS" \
+            release/ "${DEPLOY_USER}@${DEPLOY_HOST}:${TARGET_DIR}/"
 
-          # Optional post-deploy hook (e.g. reload nginx/caddy)
+          # Install minimal production-only dependencies (express + pg, ~4 MB)
+          ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "cd $(printf '%q' "$TARGET_DIR") && npm ci --omit=dev --no-audit --no-fund"
+
+          # Optional post-deploy hook (e.g. sudo systemctl restart patrimoine-eur)
           if [ -n "${DEPLOY_POST_CMD:-}" ]; then
             ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" "$DEPLOY_POST_CMD"
           fi

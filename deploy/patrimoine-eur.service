@@ -1,0 +1,24 @@
+[Unit]
+Description=Patrimoine EUR Personal & Family Finance Tracker
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/var/www/patrimoine-eur
+EnvironmentFile=/var/www/patrimoine-eur/.env
+ExecStart=/usr/bin/node /var/www/patrimoine-eur/dist-server/server/index.js
+Restart=on-failure
+RestartSec=3
+
+# Lightweight security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/www/patrimoine-eur
+
+[Install]
+WantedBy=multi-user.target

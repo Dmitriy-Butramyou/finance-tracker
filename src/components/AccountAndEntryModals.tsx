@@ -804,7 +804,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
   useModalEscape(isOpen, submitting, onClose);
 
-  // Initialize only when opening so background Firestore snapshots don't wipe user input
+  // Initialize only when opening so background state refreshes don't wipe user input
   useEffect(() => {
     if (!isOpen) {
       wasOpenRef.current = false;
