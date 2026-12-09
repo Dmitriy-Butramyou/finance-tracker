@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowLeftRight, Equal, Minus, Plus, Trash2, X } from 'lucide-react';
 import {
   AccountCategory,
@@ -8,6 +8,19 @@ import {
   WorkspaceScope,
 } from '../types/finance';
 import { formatEUR, getTodayDateString, roundEUR } from '../utils/formatters';
+
+function useModalEscape(isOpen: boolean, disabled: boolean, onClose: () => void) {
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !disabled) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, disabled, onClose]);
+}
 
 interface AccountModalProps {
   isOpen: boolean;
@@ -40,9 +53,19 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [visibleToFamily, setVisibleToFamily] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const initializedKeyRef = useRef<string | null>(null);
+
+  useModalEscape(isOpen, submitting, onClose);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      initializedKeyRef.current = null;
+      return;
+    }
+    const initKey = editingAccount ? `edit:${editingAccount.id}` : `new:${defaultScope}`;
+    if (initializedKeyRef.current === initKey) return;
+    initializedKeyRef.current = initKey;
+
     setError(null);
     if (editingAccount) {
       setName(editingAccount.name);
@@ -101,16 +124,26 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="account-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+    >
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
         <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
-          <h3 className="font-display text-lg font-semibold text-[#18181B]">
+          <h3 id="account-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
             {editingAccount ? 'Edit EUR Account' : 'Create EUR Account'}
           </h3>
           <button
             type="button"
+            aria-label="Close modal"
+            disabled={submitting}
             onClick={onClose}
-            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer"
+            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
@@ -250,7 +283,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                 />
               </div>
               <p className="text-xs text-[#57534E] mt-1">
-                If greater than €0.00, an opening deposit entry will be recorded automatically.
+                If non-zero, an opening deposit or withdrawal entry will be recorded automatically.
               </p>
             </div>
           )}
@@ -258,8 +291,9 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
@@ -317,9 +351,24 @@ export const EntryModal: React.FC<EntryModalProps> = ({
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const initializedKeyRef = useRef<string | null>(null);
+  const accountsRef = useRef<FinanceAccount[]>(accounts);
+  accountsRef.current = accounts;
 
+  useModalEscape(isOpen, submitting, onClose);
+
+  // Initialize form state only on modal open or editingEntry change — never on background snapshot refreshes
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      initializedKeyRef.current = null;
+      return;
+    }
+    const initKey = editingEntry
+      ? `edit:${editingEntry.id}`
+      : `new:${defaultAccountId || ''}:${defaultMode}`;
+    if (initializedKeyRef.current === initKey) return;
+    initializedKeyRef.current = initKey;
+
     setError(null);
     if (editingEntry) {
       setAccountId(editingEntry.accountId);
@@ -332,15 +381,26 @@ export const EntryModal: React.FC<EntryModalProps> = ({
       setDate(editingEntry.date);
       setNote(editingEntry.note);
     } else {
+      const currentAccounts = accountsRef.current;
       const fallbackAcc =
-        accounts.find((a) => a.id === defaultAccountId)?.id || accounts[0]?.id || '';
+        currentAccounts.find((a) => a.id === defaultAccountId)?.id ||
+        currentAccounts[0]?.id ||
+        '';
       setAccountId(fallbackAcc);
       setMode(defaultMode);
       setAmountInput('');
       setDate(getTodayDateString());
       setNote('');
     }
-  }, [isOpen, editingEntry, defaultAccountId, defaultMode, accounts]);
+  }, [isOpen, editingEntry, defaultAccountId, defaultMode]);
+
+  // If the selected account was removed in the background, select a valid fallback without clearing inputs
+  useEffect(() => {
+    if (!isOpen || editingEntry) return;
+    if (accountId && !accounts.some((a) => a.id === accountId)) {
+      setAccountId(accounts[0]?.id || '');
+    }
+  }, [isOpen, editingEntry, accountId, accounts]);
 
   if (!isOpen) return null;
 
@@ -466,10 +526,18 @@ export const EntryModal: React.FC<EntryModalProps> = ({
     : 'Record Deposit (+)';
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="entry-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+    >
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
         <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
-          <h3 className="font-display text-lg font-semibold text-[#18181B]">
+          <h3 id="entry-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
             {editingEntry
               ? 'Edit Ledger Entry (EUR)'
               : isSetBalanceMode
@@ -478,8 +546,10 @@ export const EntryModal: React.FC<EntryModalProps> = ({
           </h3>
           <button
             type="button"
+            aria-label="Close modal"
+            disabled={submitting}
             onClick={onClose}
-            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer"
+            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
@@ -677,8 +747,9 @@ export const EntryModal: React.FC<EntryModalProps> = ({
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
@@ -727,19 +798,34 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const accountsRef = useRef<FinanceAccount[]>(accounts);
+  accountsRef.current = accounts;
 
+  useModalEscape(isOpen, submitting, onClose);
+
+  // Initialize only when opening so background Firestore snapshots don't wipe user input
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     setError(null);
+    const currentAccounts = accountsRef.current;
     const first =
-      accounts.find((a) => a.id === defaultFromAccountId)?.id || accounts[0]?.id || '';
-    const second = accounts.find((a) => a.id !== first)?.id || '';
+      currentAccounts.find((a) => a.id === defaultFromAccountId)?.id ||
+      currentAccounts[0]?.id ||
+      '';
+    const second = currentAccounts.find((a) => a.id !== first)?.id || '';
     setFromAccountId(first);
     setToAccountId(second);
     setAmountInput('');
     setDate(getTodayDateString());
     setNote('');
-  }, [isOpen, accounts, defaultFromAccountId]);
+  }, [isOpen, defaultFromAccountId]);
 
   if (!isOpen) return null;
 
@@ -792,19 +878,29 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="transfer-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+    >
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
         <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
           <div className="flex items-center gap-2">
             <ArrowLeftRight className="w-4 h-4 text-[#0F5338]" />
-            <h3 className="font-display text-lg font-semibold text-[#18181B]">
+            <h3 id="transfer-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
               Transfer EUR Between Accounts
             </h3>
           </div>
           <button
             type="button"
+            aria-label="Close modal"
+            disabled={submitting}
             onClick={onClose}
-            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer"
+            className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer disabled:opacity-50"
           >
             <X className="w-4 h-4" />
           </button>
@@ -936,8 +1032,9 @@ export const TransferModal: React.FC<TransferModalProps> = ({
           <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
             <button
               type="button"
+              disabled={submitting}
               onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+              className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer disabled:opacity-50"
             >
               Cancel
             </button>
@@ -973,32 +1070,60 @@ export const ConfirmDeleteModal: React.FC<ConfirmDeleteModalProps> = ({
   onConfirm,
 }) => {
   const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useModalEscape(isOpen, deleting, onClose);
+
+  useEffect(() => {
+    if (isOpen) {
+      setError(null);
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
   const handleConfirm = async () => {
+    setError(null);
     setDeleting(true);
     try {
       await onConfirm();
       onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Deletion failed.');
     } finally {
       setDeleting(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="confirm-delete-modal-title"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !deleting) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4"
+    >
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
         <div className="flex items-center gap-2 text-[#B91C1C] mb-3">
           <Trash2 className="w-5 h-5" />
-          <h3 className="font-display text-lg font-semibold text-[#18181B]">{title}</h3>
+          <h3 id="confirm-delete-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
+            {title}
+          </h3>
         </div>
-        <p className="text-sm text-[#57534E] leading-relaxed mb-6">{description}</p>
+        <p className="text-sm text-[#57534E] leading-relaxed mb-4">{description}</p>
+        {error && (
+          <div className="bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3 text-xs mb-4">
+            {error}
+          </div>
+        )}
         <div className="flex items-center justify-end gap-3 pt-4 border-t border-[#E5E0D8]">
           <button
             type="button"
+            disabled={deleting}
             onClick={onClose}
-            className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer"
+            className="px-4 py-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] cursor-pointer disabled:opacity-50"
           >
             Cancel
           </button>

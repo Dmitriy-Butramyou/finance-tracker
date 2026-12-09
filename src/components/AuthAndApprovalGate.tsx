@@ -77,6 +77,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
     setLoading(true);
     try {
       if (mode === 'signup') {
+        if (trimmedName) {
+          sessionStorage.setItem('patrimoine_pending_display_name', trimmedName);
+        }
         const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
         if (trimmedName) {
           await updateProfile(cred.user, { displayName: trimmedName });
@@ -85,6 +88,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
         await signInWithEmailAndPassword(auth, trimmedEmail, password);
       }
     } catch (err: unknown) {
+      sessionStorage.removeItem('patrimoine_pending_display_name');
       const code = (err as { code?: string })?.code || '';
       if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') {
         setNeedsEmailProviderSetup(true);
