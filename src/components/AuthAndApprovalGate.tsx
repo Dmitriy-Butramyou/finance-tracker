@@ -1,15 +1,7 @@
-import React, { useState } from 'react';
-import {
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-} from 'firebase/auth';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Clock,
-  ExternalLink,
   KeyRound,
   Lock,
   LogOut,
@@ -19,44 +11,75 @@ import {
   ShieldCheck,
   User as UserIcon,
 } from 'lucide-react';
-import { auth, FIREBASE_PROJECT_ID, googleProvider } from '../firebase';
+import { api } from '../api';
 import { UserProfile, VALIDATION_LIMITS } from '../types/finance';
 
 interface AuthScreenProps {
   pendingInviteCode: string | null;
+  onAuthSuccess: (user: UserProfile) => void;
 }
 
-export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => {
+const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  google_not_configured: 'Google Sign-In is not enabled on this server yet.',
+  invalid_oauth_state: 'Google Sign-In session expired or was invalid. Please try again.',
+  google_token_exchange_failed: 'Could not complete Google Sign-In. Please try again.',
+  google_missing_token: 'Google Sign-In did not return an access token.',
+  google_userinfo_failed: 'Could not verify your Google profile. Please try again.',
+  google_unverified_email: 'Your Google account email must be verified to sign in.',
+};
+
+export const AuthScreen: React.FC<AuthScreenProps> = ({
+  pendingInviteCode,
+  onAuthSuccess,
+}) => {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [needsEmailProviderSetup, setNeedsEmailProviderSetup] = useState(false);
-
-  const handleGoogleLogin = async () => {
-    setErrorMsg(null);
-    setNeedsEmailProviderSetup(false);
-    setLoading(true);
-    try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user') {
-        setErrorMsg('Sign-in popup was closed before completing authentication.');
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Google authentication failed.');
-      }
-    } finally {
-      setLoading(false);
+  const [googleEnabled, setGoogleEnabled] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('auth_error');
+    if (code) {
+      params.delete('auth_error');
+      const nextSearch = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
+      );
+      return AUTH_ERROR_MESSAGES[code] || 'Authentication failed. Please try again.';
     }
+    return null;
+  });
+
+  useEffect(() => {
+    let mounted = true;
+    api
+      .getAuthProviders()
+      .then((res) => {
+        if (mounted) setGoogleEnabled(Boolean(res.googleEnabled));
+      })
+      .catch(() => {
+        // Default to email/password only if provider check fails
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleGoogleLogin = () => {
+    setErrorMsg(null);
+    const inviteQuery = pendingInviteCode
+      ? `?invite=${encodeURIComponent(pendingInviteCode)}`
+      : '';
+    window.location.href = `/api/auth/google${inviteQuery}`;
   };
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    setNeedsEmailProviderSetup(false);
 
     const trimmedEmail = email.trim();
     const trimmedName = displayName.trim();
@@ -65,43 +88,38 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
       setErrorMsg('Please enter a valid email address.');
       return;
     }
-    if (password.length < 6) {
-      setErrorMsg('Password must be at least 6 characters.');
+    if (mode === 'signup' && password.length < 8) {
+      setErrorMsg('Password must be at least 8 characters.');
       return;
     }
-    if (mode === 'signup' && (!trimmedName || trimmedName.length > VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH)) {
+    if (mode === 'signin' && password.length < 1) {
+      setErrorMsg('Please enter your password.');
+      return;
+    }
+    if (
+      mode === 'signup' &&
+      (!trimmedName || trimmedName.length > VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH)
+    ) {
       setErrorMsg('Please provide your full name (1–100 characters).');
       return;
     }
 
     setLoading(true);
     try {
-      if (mode === 'signup') {
-        if (trimmedName) {
-          sessionStorage.setItem('patrimoine_pending_display_name', trimmedName);
-        }
-        const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, password);
-        if (trimmedName) {
-          await updateProfile(cred.user, { displayName: trimmedName });
-        }
-      } else {
-        await signInWithEmailAndPassword(auth, trimmedEmail, password);
-      }
+      const res =
+        mode === 'signup'
+          ? await api.register({
+              email: trimmedEmail,
+              password,
+              displayName: trimmedName,
+            })
+          : await api.login({
+              email: trimmedEmail,
+              password,
+            });
+      onAuthSuccess(res.user);
     } catch (err: unknown) {
-      sessionStorage.removeItem('patrimoine_pending_display_name');
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/operation-not-allowed' || code === 'auth/configuration-not-found') {
-        setNeedsEmailProviderSetup(true);
-        setErrorMsg(
-          'Email/Password sign-in is not yet enabled in your Firebase Console. Enable it below or sign in with Google.'
-        );
-      } else if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-        setErrorMsg('Invalid email or password. Please check your credentials or create an account.');
-      } else if (code === 'auth/email-already-in-use') {
-        setErrorMsg('An account with this email already exists. Switch to Sign In.');
-      } else {
-        setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
-      }
+      setErrorMsg(err instanceof Error ? err.message : 'Authentication failed.');
     } finally {
       setLoading(false);
     }
@@ -115,7 +133,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
           Patrimoine EUR
         </span>
         <span className="text-xs text-[#57534E] font-mono">
-          EUR (€) Private &amp; Family Ledger
+          EUR (€) Self-Hosted Private &amp; Family Ledger
         </span>
       </header>
 
@@ -132,9 +150,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
                 Disciplined clarity for your personal and family capital.
               </h1>
               <p className="text-sm text-[#57534E] leading-relaxed mb-8">
-                Manage personal bank accounts and shared family cash reserves in a unified Euro
-                ledger. Every internal transfer is reconciled atomically so monthly net growth
-                reflects only genuine income and expenditure.
+                Manage personal bank accounts and shared family cash reserves in a self-hosted
+                Euro ledger backed by PostgreSQL. Every internal transfer is reconciled inside
+                ACID transactions so monthly net growth reflects only genuine income and
+                expenditure.
               </p>
 
               {pendingInviteCode && (
@@ -155,8 +174,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
                     01. Strict Workspace Isolation
                   </div>
                   <div className="text-xs text-[#57534E] mt-1">
-                    Personal accounts stay strictly private to you, while Family accounts allow
-                    equal collaboration among invited members.
+                    Personal accounts stay strictly private to you (or view-only if shared),
+                    while Family accounts allow equal collaboration among invited members.
                   </div>
                 </div>
                 <div>
@@ -164,8 +183,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
                     02. Administrator Approval Gate
                   </div>
                   <div className="text-xs text-[#57534E] mt-1">
-                    New accounts begin in a pending verification state. Cloud Firestore Security
-                    Rules block all financial reads and writes until approved by the Administrator.
+                    New accounts begin in a pending verification state. Server-side access
+                    controls block all financial reads and writes until approved by the
+                    Administrator.
                   </div>
                 </div>
                 <div>
@@ -173,8 +193,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
                     03. Transfer-Aware Net Growth
                   </div>
                   <div className="text-xs text-[#57534E] mt-1">
-                    Cross-transfers between Personal and Family accounts update balances accurately
-                    without distorting monthly profit and loss charts.
+                    Cross-transfers between Personal and Family accounts update balances
+                    atomically without distorting monthly profit and loss charts.
                   </div>
                 </div>
               </div>
@@ -182,7 +202,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
 
             <div className="pt-8 mt-8 border-t border-[#E5E0D8] flex items-center justify-between text-xs text-[#57534E]">
               <span>Currency Standard: EUR (€)</span>
-              <span>Zero-Trust Firestore Rules</span>
+              <span>PostgreSQL ACID Ledger</span>
             </div>
           </div>
 
@@ -194,7 +214,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
               </h2>
               <p className="text-sm text-[#57534E] mt-1">
                 {mode === 'signin'
-                  ? 'Authenticate with Google or your registered email credentials.'
+                  ? googleEnabled
+                    ? 'Authenticate with Google or your registered email credentials.'
+                    : 'Authenticate with your registered email credentials.'
                   : 'Create an account. New registrations require administrator approval.'}
               </p>
             </div>
@@ -231,63 +253,47 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
               </button>
             </div>
 
-            {/* Google Login CTA */}
-            <button
-              type="button"
-              onClick={handleGoogleLogin}
-              disabled={loading}
-              className="w-full py-2.5 px-4 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-50 mb-6"
-            >
-              <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
-                <path
-                  fill="#4285F4"
-                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                />
-                <path
-                  fill="#34A853"
-                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                />
-                <path
-                  fill="#FBBC05"
-                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                />
-                <path
-                  fill="#EA4335"
-                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                />
-              </svg>
-              <span>Continue with Google</span>
-            </button>
+            {/* Google Login CTA (shown when server OAuth is configured) */}
+            {googleEnabled && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  disabled={loading}
+                  className="w-full py-2.5 px-4 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-50 mb-6"
+                >
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24">
+                    <path
+                      fill="#4285F4"
+                      d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                    />
+                  </svg>
+                  <span>Continue with Google</span>
+                </button>
 
-            <div className="relative flex py-2 items-center mb-6">
-              <div className="flex-grow border-t border-[#E5E0D8]" />
-              <span className="flex-shrink mx-4 text-xs text-[#57534E]">or use email</span>
-              <div className="flex-grow border-t border-[#E5E0D8]" />
-            </div>
+                <div className="relative flex py-2 items-center mb-6">
+                  <div className="flex-grow border-t border-[#E5E0D8]" />
+                  <span className="flex-shrink mx-4 text-xs text-[#57534E]">or use email</span>
+                  <div className="flex-grow border-t border-[#E5E0D8]" />
+                </div>
+              </>
+            )}
 
             {errorMsg && (
-              <div className="bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3.5 text-xs mb-5 space-y-2">
-                <div>{errorMsg}</div>
-                {needsEmailProviderSetup && (
-                  <div className="pt-2 border-t border-[#B91C1C]/20 text-[#18181B]">
-                    <p className="mb-1.5 font-medium">
-                      How to enable Email/Password in Firebase Console:
-                    </p>
-                    <ol className="list-decimal list-inside space-y-1 text-xs text-[#57534E] mb-2">
-                      <li>Open your project&apos;s Firebase Authentication Providers page.</li>
-                      <li>Click &ldquo;Email/Password&rdquo;, toggle Enable, and click Save.</li>
-                    </ol>
-                    <a
-                      href={`https://console.firebase.google.com/project/${FIREBASE_PROJECT_ID}/authentication/providers`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F5338] underline"
-                    >
-                      <span>Open Firebase Auth Console ({FIREBASE_PROJECT_ID})</span>
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  </div>
-                )}
+              <div className="bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3.5 text-xs mb-5">
+                {errorMsg}
               </div>
             )}
 
@@ -339,10 +345,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
                   <input
                     type="password"
                     required
-                    minLength={6}
+                    minLength={mode === 'signup' ? 8 : 1}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Minimum 6 characters"
+                    placeholder={mode === 'signup' ? 'Minimum 8 characters' : 'Enter your password'}
                     className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
                   />
                 </div>
@@ -369,7 +375,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
 
       <footer className="w-full border-t border-[#E5E0D8] bg-white px-6 py-4 flex flex-col sm:flex-row items-center justify-between text-xs text-[#57534E] gap-2">
         <span>Patrimoine EUR · Personal &amp; Family Wealth Tracker</span>
-        <span>Protected by Cloud Firestore Zero-Trust Rules</span>
+        <span>Self-Hosted PostgreSQL Backend</span>
       </footer>
     </div>
   );
@@ -378,11 +384,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ pendingInviteCode }) => 
 interface ApprovalGateScreenProps {
   profile: UserProfile;
   onRefreshProfile: () => Promise<void>;
+  onSignOut: () => Promise<void>;
 }
 
 export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
   profile,
   onRefreshProfile,
+  onSignOut,
 }) => {
   const [checking, setChecking] = useState(false);
 
@@ -404,7 +412,9 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
           Patrimoine EUR
         </span>
         <button
-          onClick={() => signOut(auth)}
+          onClick={() => {
+            void onSignOut();
+          }}
           className="inline-flex items-center gap-2 text-xs font-medium text-[#57534E] hover:text-[#18181B] transition-colors cursor-pointer"
         >
           <LogOut className="w-3.5 h-3.5" />
@@ -434,7 +444,7 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
           <p className="text-sm text-[#57534E] leading-relaxed mb-6">
             {isRejected
               ? 'The administrator has restricted access for this profile. Please contact the ledger administrator if you believe this is an error.'
-              : 'For security, new registrations start in a restricted verification state. Firestore Security Rules prohibit reading or writing any financial accounts, ledger entries, or family workspaces until the Administrator approves your profile.'}
+              : 'For security, new registrations start in a restricted verification state. Server-side access controls prohibit reading or writing any financial accounts, ledger entries, or family workspaces until the Administrator approves your profile.'}
           </p>
 
           <div className="bg-[#FAF8F5] border border-[#E5E0D8] p-4 mb-6 space-y-2 text-xs">
@@ -467,7 +477,9 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
 
             <button
               type="button"
-              onClick={() => signOut(auth)}
+              onClick={() => {
+                void onSignOut();
+              }}
               className="px-4 py-2 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -478,8 +490,8 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
           <div className="mt-6 pt-6 border-t border-[#E5E0D8] flex items-start gap-2.5 text-xs text-[#57534E]">
             <Lock className="w-4 h-4 text-[#0F5338] shrink-0 mt-0.5" />
             <span>
-              Real-time listener active: this screen will automatically unlock and load your EUR
-              dashboard the moment the Administrator approves your account in the Admin panel.
+              Status check active: this screen checks automatically every 10 seconds and unlocks
+              your EUR dashboard as soon as the Administrator approves your profile.
             </span>
           </div>
         </div>
@@ -489,7 +501,7 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
         <span>Patrimoine EUR</span>
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-[#0F5338]" />
-          <span>Firestore Rule Gate Enforced</span>
+          <span>Server Access Gate Enforced</span>
         </span>
       </footer>
     </div>

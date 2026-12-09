@@ -449,7 +449,7 @@ export const AdminApprovalSection: React.FC<AdminApprovalSectionProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-6 border-b border-[#E5E0D8] mb-6">
         <div>
           <div className="text-xs text-[#57534E] mb-1">
-            Firestore Security Rule Gatekeeper · {pendingCount} Pending · {approvedCount} Approved
+            Server-Side Access Gatekeeper · {pendingCount} Pending · {approvedCount} Approved
           </div>
           <h2 className="font-display text-2xl font-semibold text-[#18181B]">
             Administrator Approval Panel

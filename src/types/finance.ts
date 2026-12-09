@@ -7,7 +7,7 @@ export type EntryType = 'deposit' | 'withdrawal' | 'transfer_in' | 'transfer_out
 export type TimeRange = '1M' | '3M' | '1Y' | 'ALL';
 
 /**
- * Validation constants synchronized verbatim with firebase-blueprint.json & firestore.rules
+ * Validation constants synchronized with server/migrations/001_init.sql & server/app.ts
  */
 export const VALIDATION_LIMITS = {
   ID_MAX_LENGTH: 128,
