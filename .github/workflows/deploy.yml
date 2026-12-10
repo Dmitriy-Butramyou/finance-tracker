@@ -4,6 +4,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      bump:
+        description: Semantic version bump for the GitHub Release
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: read
@@ -153,3 +164,97 @@ jobs:
           if [ -n "${DEPLOY_POST_CMD:-}" ]; then
             ssh $SSH_OPTS "${DEPLOY_USER}@${DEPLOY_HOST}" "$DEPLOY_POST_CMD"
           fi
+
+  release:
+    name: Create GitHub Release
+    needs: [build-and-test, deploy]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository with full history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version
+        id: version
+        env:
+          BUMP_OVERRIDE: ${{ inputs.bump || 'auto' }}
+        run: |
+          set -euo pipefail
+
+          # Skip if this exact commit already has a semver tag (e.g. manual re-deploy)
+          EXISTING_TAG="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' | head -n 1 || true)"
+          if [ -n "$EXISTING_TAG" ]; then
+            echo "Commit already tagged as ${EXISTING_TAG}; skipping duplicate release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${EXISTING_TAG}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LAST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+
+          if [ -z "$LAST_TAG" ]; then
+            BASE_VER="$(jq -r '.version' package.json)"
+            NEXT_TAG="v${BASE_VER}"
+          else
+            VER="${LAST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VER"
+
+            BUMP="$BUMP_OVERRIDE"
+            if [ "$BUMP" = "auto" ]; then
+              COMMITS="$(git log "${LAST_TAG}..HEAD" --pretty=format:'%s%n%b')"
+              if printf '%s\n' "$COMMITS" | grep -Eq '(^BREAKING CHANGE:|^((\* |- )?[a-z]+(\([^)]+\))?!:))'; then
+                BUMP="major"
+              elif printf '%s\n' "$COMMITS" | grep -Eq '^((\* |- )?feat(\([^)]+\))?:)'; then
+                BUMP="minor"
+              else
+                BUMP="patch"
+              fi
+            fi
+
+            case "$BUMP" in
+              major)
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+                ;;
+              minor)
+                MINOR=$((MINOR + 1))
+                PATCH=0
+                ;;
+              patch)
+                PATCH=$((PATCH + 1))
+                ;;
+              *)
+                echo "::error::Unsupported bump value: $BUMP"
+                exit 1
+                ;;
+            esac
+
+            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Previous tag: ${LAST_TAG:-<none>}"
+          echo "Next release tag: ${NEXT_TAG}"
+
+      - name: Create GitHub Release & Tag
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          RELEASE_URL="$(gh release create "$NEXT_TAG" \
+            --target "${GITHUB_SHA}" \
+            --title "$NEXT_TAG" \
+            --generate-notes)"
+          {
+            echo "### Published Release ${NEXT_TAG}"
+            echo "- Release URL: ${RELEASE_URL}"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

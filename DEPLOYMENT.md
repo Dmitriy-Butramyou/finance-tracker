@@ -104,7 +104,16 @@ Configure under **Settings → Secrets and variables → Actions** (or the **`pr
 
 ---
 
-## 6. Lightweight Daily PostgreSQL Backup
+## 6. Automated GitHub Releases
+
+After every successful deployment to `main`, `.github/workflows/deploy.yml` automatically creates a new semantic-version Git tag and **GitHub Release** with generated release notes:
+- Starts from `package.json` (`v1.0.0`) if no release tags exist yet.
+- Automatically bumps **major** (`BREAKING CHANGE:` or `!:`), **minor** (`feat:`), or **patch** (fixes/refactors/chores) based on commits since the previous tag.
+- Skips duplicate releases if the same commit is manually re-deployed, and supports manual bump overrides (`auto` / `patch` / `minor` / `major`) via **Actions → Deploy to Linux Server → Run workflow**.
+
+---
+
+## 7. Lightweight Daily PostgreSQL Backup
 
 Add a root cron job (`sudo crontab -e`) to keep compressed nightly backups of all databases on your shared Postgres server (tiny — typically a few KB):
 
