@@ -79,7 +79,7 @@ Enable HTTPS with Certbot (`sudo certbot --nginx -d finance.example.com`) so ses
 
 ## 4. Optional Google Sign-In Setup
 
-Email & Password authentication works out of the box (the very first user who registers — or the email set in `ADMIN_EMAIL` — automatically becomes the approved Admin).
+Email & Password authentication works out of the box (the very first user who registers automatically becomes the approved Admin).
 
 To also enable **Continue with Google**:
 1. In Google Cloud Console → **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** (Web application).

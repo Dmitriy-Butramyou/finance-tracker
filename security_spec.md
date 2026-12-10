@@ -2,7 +2,7 @@
 
 ## 1. Data & Authorization Invariants
 
-1. **Admin Approval Gate**: Every user except the bootstrapped Admin (first registered user or `ADMIN_EMAIL`) starts with `role = 'user'` and `status = 'pending'`. All financial API routes (`/api/state`, `/api/accounts*`, `/api/entries*`, `/api/transfers`, `/api/families*`) strictly reject non-approved users with `403 Forbidden`.
+1. **Admin Approval Gate**: Every user except the first registered user in the `users` table starts with `role = 'user'` and `status = 'pending'`. All financial API routes (`/api/state`, `/api/accounts*`, `/api/entries*`, `/api/transfers`, `/api/families*`) strictly reject non-approved users with `403 Forbidden`.
 2. **Session & CSRF Protection**:
    - Passwords are hashed with Node `crypto.scrypt` + per-user random salt and verified with `crypto.timingSafeEqual`.
    - Sessions use 256-bit random tokens hashed with SHA-256 in PostgreSQL `sessions` and stored in `HttpOnly`, `SameSite=Lax` cookies (`Secure` under HTTPS).

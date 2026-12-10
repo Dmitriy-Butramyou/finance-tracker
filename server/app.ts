@@ -355,7 +355,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           throw new HttpError(409, 'An account with this email already exists. Switch to Sign In.');
         }
 
-        const isAdminBootstrap = await shouldBootstrapAdmin(client, rawEmail);
+        const isAdminBootstrap = await shouldBootstrapAdmin(client);
         const role: UserRole = isAdminBootstrap ? 'admin' : 'user';
         const status: ApprovalStatus = isAdminBootstrap ? 'approved' : 'pending';
 
@@ -551,7 +551,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         }
 
         const uid = generateServerId('usr');
-        const isAdminBootstrap = await shouldBootstrapAdmin(client, normalizedEmail);
+        const isAdminBootstrap = await shouldBootstrapAdmin(client);
         const role: UserRole = isAdminBootstrap ? 'admin' : 'user';
         const status: ApprovalStatus = isAdminBootstrap ? 'approved' : 'pending';
 
