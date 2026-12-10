@@ -182,18 +182,10 @@ export async function getAuthenticatedUser(
 
 /**
  * Determines whether a newly registering user should be auto-promoted to Admin.
- * - Matches ADMIN_EMAIL env var (case-insensitive), OR
- * - Is the very first user created in the database (serialized with pg_advisory_xact_lock).
+ * Only the very first user created in the `users` table receives Admin access
+ * (serialized with pg_advisory_xact_lock to prevent concurrent signup races).
  */
-export async function shouldBootstrapAdmin(
-  client: DbClient,
-  normalizedEmail: string
-): Promise<boolean> {
-  const configuredAdmin = process.env.ADMIN_EMAIL?.trim().toLowerCase();
-  if (configuredAdmin && configuredAdmin === normalizedEmail) {
-    return true;
-  }
-  // Serialize first-user check inside the active transaction to prevent concurrent admin races
+export async function shouldBootstrapAdmin(client: DbClient): Promise<boolean> {
   await client.query('SELECT pg_advisory_xact_lock(72839104)');
   const countRes = await client.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM users');
   return Number(countRes.rows[0]?.count || '0') === 0;
