@@ -1,5 +1,6 @@
 ---
-description: End-to-end 4-stage multi-agent feature workflow (architect -> engineer -> tester -> reviewer) with spec approval gate and bounded fix loops.
+name: feature
+description: Run the end-to-end 4-stage multi-agent feature pipeline (architect -> engineer -> tester -> reviewer) with user spec approval and bounded 3-iteration fix loops. Invoke via /feature <task description> or when implementing any multi-file feature.
 ---
 
 # `/feature <task description>` — Multi-Agent Feature Pipeline
