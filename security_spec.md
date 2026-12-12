@@ -2,7 +2,7 @@
 
 ## 1. Data & Authorization Invariants
 
-1. **Admin Approval Gate**: Every user except the first registered user in the `users` table starts with `role = 'user'` and `status = 'pending'`. All financial API routes (`/api/state`, `/api/accounts*`, `/api/entries*`, `/api/transfers`, `/api/families*`) strictly reject non-approved users with `403 Forbidden`.
+1. **Admin Approval Gate**: Every user except the first registered user in the `users` table starts with `role = 'user'` and `status = 'pending'`. All financial API routes (`/api/state`, `/api/accounts*`, `/api/entries*`, `/api/transfers`, `/api/families*`, `/api/sync/guest-data`) strictly reject non-approved users with `403 Forbidden`.
 2. **Session & CSRF Protection**:
    - Passwords are hashed with Node `crypto.scrypt` + per-user random salt and verified with `crypto.timingSafeEqual`.
    - Sessions use 256-bit random tokens hashed with SHA-256 in PostgreSQL `sessions` and stored in `HttpOnly`, `SameSite=Lax` cookies (`Secure` under HTTPS).
@@ -19,7 +19,10 @@
 5. **Relational & ACID Integrity**:
    - All EUR balances and amounts are stored as exact integer `BIGINT` cents (`balance_cents`, `amount_cents`) with PostgreSQL `CHECK` constraints enforcing valid bounds, scopes, and transfer consistency.
    - Account balance updates, transfers, and `targetBalance` reconciliations execute inside PostgreSQL `BEGIN ... SELECT ... FOR UPDATE ... COMMIT` transactions with deterministic lock ordering to prevent race conditions and deadlocks.
+6. **Guest Mode Local Isolation & Server-Enforced Sync Integrity**:
+   - Unauthenticated Guest Mode data is stored strictly locally in browser `localStorage` and never touches PostgreSQL until the user signs in and holds an administrator-approved session.
+   - `POST /api/sync/guest-data` requires an authenticated, approved session and the `X-Requested-With: fetch` CSRF header, unconditionally forces `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `visible_to_family = FALSE`, and `shared_family_id = NULL` (ignoring any forged client ownership or family fields), validates exact integer-cent balance-to-entry parity and transfer pair integrity before opening a transaction, enforces payload and batch caps (`100` accounts, `5,000` entries, `2 MiB`), and commits atomically and idempotently via `guest_sync_batches` locked under `SELECT uid FROM users WHERE uid = $1 FOR UPDATE`.
 
 ## 2. Automated Verification
 
-All invariants above are verified automatically on every Pull Request and push to `main` via `npm test` against a live `postgres:16-alpine` instance in `.github/workflows/ci.yml` (`server/app.test.ts` and `src/utils/formatters.test.ts`).
+All invariants above are verified automatically on every Pull Request and push to `main` via `npm test` against a live `postgres:16-alpine` instance in `.github/workflows/ci.yml` (`server/app.test.ts`, `src/utils/formatters.test.ts`, and `src/repositories/localStorageRepository.test.ts`).

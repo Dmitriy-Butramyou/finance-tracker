@@ -32,6 +32,7 @@ import {
   type EntryType,
   type FamilyWorkspace,
   type FinanceAccount,
+  type GuestSyncResponse,
   type LedgerEntry,
   type UserProfile,
   type UserRole,
@@ -193,6 +194,26 @@ function validateNote(value: unknown): string {
   return note;
 }
 
+const MIN_SYNC_TIMESTAMP_MS = Date.UTC(1970, 0, 1);
+const MAX_SYNC_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
+
+function normalizeSyncTimestamp(value: unknown, fallbackIso: string): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length > 0 && trimmed.length <= 64) {
+      const parsed = Date.parse(trimmed);
+      if (
+        !Number.isNaN(parsed) &&
+        parsed >= MIN_SYNC_TIMESTAMP_MS &&
+        parsed <= MAX_SYNC_TIMESTAMP_MS
+      ) {
+        return new Date(parsed).toISOString();
+      }
+    }
+  }
+  return fallbackIso;
+}
+
 async function getVerifiedActiveFamilyId(
   db: DbPool | DbClient,
   user: UserRow
@@ -258,9 +279,8 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
     next();
   });
 
-  app.use(express.json({ limit: '100kb' }));
-
   // CSRF protection on state-changing API routes via custom fetch header
+  // Placed before JSON body parsing so missing-CSRF requests are rejected before buffering payloads.
   app.use('/api', (req, res, next) => {
     if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
       return next();
@@ -270,6 +290,16 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
       return;
     }
     next();
+  });
+
+  const defaultJsonParser = express.json({ limit: '100kb' });
+  const syncJsonParser = express.json({ limit: VALIDATION_LIMITS.SYNC_MAX_PAYLOAD_BYTES });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && req.path === '/api/sync/guest-data') {
+      syncJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
   });
 
   const asyncHandler =
@@ -701,6 +731,544 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           sharedPersonalEntries: sharedPersonalEntRes.rows.map(mapEntryRow),
           allUsers: allUsersRes.rows.map(mapUserRow),
         });
+      },
+      { approved: true }
+    )
+  );
+
+  // ===========================================================================
+  // GUEST LOCAL-STORAGE DATA SYNC (ATOMIC & IDEMPOTENT)
+  // ===========================================================================
+  app.post(
+    '/api/sync/guest-data',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+          throw new HttpError(400, 'Invalid guest sync payload.');
+        }
+
+        // 1. Batch envelope validation
+        const rawSyncId = (req.body as Record<string, unknown>).syncId;
+        if (
+          typeof rawSyncId !== 'string' ||
+          rawSyncId.length < 8 ||
+          rawSyncId.length > VALIDATION_LIMITS.ID_MAX_LENGTH ||
+          !VALIDATION_LIMITS.ID_PATTERN.test(rawSyncId)
+        ) {
+          throw new HttpError(
+            400,
+            'syncId must be 8–128 characters containing only letters, digits, hyphens, or underscores.'
+          );
+        }
+        const syncId = rawSyncId;
+
+        const rawAccounts = (req.body as Record<string, unknown>).accounts;
+        const rawEntries = (req.body as Record<string, unknown>).entries;
+        if (!Array.isArray(rawAccounts)) {
+          throw new HttpError(400, 'accounts must be an array.');
+        }
+        if (!Array.isArray(rawEntries)) {
+          throw new HttpError(400, 'entries must be an array.');
+        }
+        if (rawAccounts.length > VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS) {
+          throw new HttpError(
+            400,
+            `Guest sync batch cannot exceed ${VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS} accounts.`
+          );
+        }
+        if (rawEntries.length > VALIDATION_LIMITS.SYNC_MAX_ENTRIES) {
+          throw new HttpError(
+            400,
+            `Guest sync batch cannot exceed ${VALIDATION_LIMITS.SYNC_MAX_ENTRIES} entries.`
+          );
+        }
+
+        // Empty payload no-op (no DB writes, no guest_sync_batches row)
+        if (rawAccounts.length === 0 && rawEntries.length === 0) {
+          const emptyResult: GuestSyncResponse = {
+            ok: true,
+            alreadySynced: false,
+            accountsImported: 0,
+            entriesImported: 0,
+            accountIdMap: {},
+          };
+          res.json(emptyResult);
+          return;
+        }
+        if (rawAccounts.length === 0 && rawEntries.length > 0) {
+          throw new HttpError(400, 'Entries cannot reference missing accounts.');
+        }
+
+        const serverNowIso = new Date().toISOString();
+
+        // 2. Accounts validation
+        interface ValidatedSyncAccount {
+          clientId: string;
+          name: string;
+          category: AccountCategory;
+          claimedBalanceCents: number;
+          computedBalanceCents: number;
+          createdAt: string;
+          updatedAt: string;
+        }
+
+        const validatedAccounts: ValidatedSyncAccount[] = [];
+        const accountsByClientId = new Map<string, ValidatedSyncAccount>();
+
+        for (const item of rawAccounts) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new HttpError(400, 'Each guest account must be an object.');
+          }
+          const acc = item as Record<string, unknown>;
+          const clientId = acc.clientId;
+          if (
+            typeof clientId !== 'string' ||
+            clientId.length < 1 ||
+            clientId.length > VALIDATION_LIMITS.ID_MAX_LENGTH ||
+            !VALIDATION_LIMITS.ID_PATTERN.test(clientId)
+          ) {
+            throw new HttpError(400, 'Each guest account must have a valid clientId.');
+          }
+          if (accountsByClientId.has(clientId)) {
+            throw new HttpError(400, 'Duplicate account clientId in guest sync payload.');
+          }
+
+          const name = typeof acc.name === 'string' ? acc.name.trim() : '';
+          if (!name || name.length > VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH) {
+            throw new HttpError(
+              400,
+              `Account name is required (max ${VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH} chars).`
+            );
+          }
+
+          const category = validateCategory(acc.category);
+          if (typeof acc.balance !== 'number') {
+            throw new HttpError(400, 'Please provide a valid EUR amount.');
+          }
+          const claimedBalanceCents = eurToCents(acc.balance, true, true);
+          const createdAt = normalizeSyncTimestamp(acc.createdAt, serverNowIso);
+          const updatedAt = normalizeSyncTimestamp(acc.updatedAt, serverNowIso);
+
+          // Note: any client-sent scope, ownerId, familyId, visibleToFamily, or sharedFamilyId
+          // is deliberately ignored; server unconditionally enforces personal ownership.
+          const validated: ValidatedSyncAccount = {
+            clientId,
+            name,
+            category,
+            claimedBalanceCents,
+            computedBalanceCents: 0,
+            createdAt,
+            updatedAt,
+          };
+          validatedAccounts.push(validated);
+          accountsByClientId.set(clientId, validated);
+        }
+
+        // 3. Entries validation
+        interface ValidatedSyncEntry {
+          clientId: string;
+          accountClientId: string;
+          type: EntryType;
+          amountCents: number;
+          date: string;
+          note: string;
+          isTransfer: boolean;
+          transferGroupClientId: string;
+          counterpartyAccountClientId: string;
+          counterpartyAccountName: string;
+          createdAt: string;
+          updatedAt: string;
+        }
+
+        const validatedEntries: ValidatedSyncEntry[] = [];
+        const seenEntryClientIds = new Set<string>();
+        const transferGroups = new Map<string, ValidatedSyncEntry[]>();
+
+        for (const item of rawEntries) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new HttpError(400, 'Each guest entry must be an object.');
+          }
+          const ent = item as Record<string, unknown>;
+          const clientId = ent.clientId;
+          if (
+            typeof clientId !== 'string' ||
+            clientId.length < 1 ||
+            clientId.length > VALIDATION_LIMITS.ID_MAX_LENGTH ||
+            !VALIDATION_LIMITS.ID_PATTERN.test(clientId)
+          ) {
+            throw new HttpError(400, 'Each guest entry must have a valid clientId.');
+          }
+          if (seenEntryClientIds.has(clientId)) {
+            throw new HttpError(400, 'Duplicate entry clientId in guest sync payload.');
+          }
+          seenEntryClientIds.add(clientId);
+
+          const accountClientId = ent.accountClientId;
+          if (typeof accountClientId !== 'string' || !accountsByClientId.has(accountClientId)) {
+            throw new HttpError(400, 'Entry references an unknown account.');
+          }
+
+          if (typeof ent.amount !== 'number') {
+            throw new HttpError(400, 'Please provide a valid EUR amount.');
+          }
+          const amountCents = eurToCents(ent.amount, false, false);
+          if (amountCents <= 0) {
+            throw new HttpError(400, 'EUR amount must be greater than €0.00.');
+          }
+
+          const date = validateDate(ent.date);
+          if (ent.note !== undefined && typeof ent.note !== 'string') {
+            throw new HttpError(400, 'Entry note must be a string.');
+          }
+          const note = validateNote(ent.note);
+
+          if (typeof ent.isTransfer !== 'boolean') {
+            throw new HttpError(400, 'Entry isTransfer flag must be a boolean.');
+          }
+          const isTransfer = ent.isTransfer;
+          const rawType = ent.type;
+          const rawTransferGroupId = ent.transferGroupClientId;
+          const rawCounterpartyId = ent.counterpartyAccountClientId;
+          const rawCounterpartyName = ent.counterpartyAccountName;
+
+          let type: EntryType;
+          let transferGroupClientId = '';
+          let counterpartyAccountClientId = '';
+          let counterpartyAccountName = '';
+
+          if (!isTransfer) {
+            if (rawType !== 'deposit' && rawType !== 'withdrawal') {
+              throw new HttpError(400, 'Non-transfer entry type must be deposit or withdrawal.');
+            }
+            if (rawTransferGroupId !== undefined && rawTransferGroupId !== '') {
+              throw new HttpError(400, 'Non-transfer entry cannot have a transferGroupClientId.');
+            }
+            if (rawCounterpartyId !== undefined && rawCounterpartyId !== '') {
+              throw new HttpError(
+                400,
+                'Non-transfer entry cannot have a counterpartyAccountClientId.'
+              );
+            }
+            type = rawType;
+          } else {
+            if (rawType !== 'transfer_in' && rawType !== 'transfer_out') {
+              throw new HttpError(400, 'Transfer entry type must be transfer_in or transfer_out.');
+            }
+            if (
+              typeof rawTransferGroupId !== 'string' ||
+              rawTransferGroupId.length < 1 ||
+              rawTransferGroupId.length > VALIDATION_LIMITS.ID_MAX_LENGTH ||
+              !VALIDATION_LIMITS.ID_PATTERN.test(rawTransferGroupId)
+            ) {
+              throw new HttpError(400, 'Transfer entry requires a valid transferGroupClientId.');
+            }
+            if (rawCounterpartyName !== undefined && typeof rawCounterpartyName !== 'string') {
+              throw new HttpError(400, 'Counterparty account name must be a string.');
+            }
+            const trimmedCounterpartyName =
+              typeof rawCounterpartyName === 'string' ? rawCounterpartyName.trim() : '';
+            if (trimmedCounterpartyName.length > VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH) {
+              throw new HttpError(
+                400,
+                `Counterparty account name cannot exceed ${VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH} characters.`
+              );
+            }
+            if (rawCounterpartyId !== undefined && typeof rawCounterpartyId !== 'string') {
+              throw new HttpError(400, 'Invalid counterpartyAccountClientId.');
+            }
+            const cId = typeof rawCounterpartyId === 'string' ? rawCounterpartyId : '';
+            if (cId !== '') {
+              if (!accountsByClientId.has(cId)) {
+                throw new HttpError(400, 'Transfer entry references an unknown counterparty account.');
+              }
+              if (cId === accountClientId) {
+                throw new HttpError(400, 'Transfer source and destination accounts must be different.');
+              }
+            }
+
+            type = rawType;
+            transferGroupClientId = rawTransferGroupId;
+            counterpartyAccountClientId = cId;
+            counterpartyAccountName = trimmedCounterpartyName;
+          }
+
+          const createdAt = normalizeSyncTimestamp(ent.createdAt, serverNowIso);
+          const updatedAt = normalizeSyncTimestamp(ent.updatedAt, serverNowIso);
+
+          const validatedEntry: ValidatedSyncEntry = {
+            clientId,
+            accountClientId,
+            type,
+            amountCents,
+            date,
+            note,
+            isTransfer,
+            transferGroupClientId,
+            counterpartyAccountClientId,
+            counterpartyAccountName,
+            createdAt,
+            updatedAt,
+          };
+          validatedEntries.push(validatedEntry);
+
+          if (isTransfer) {
+            const group = transferGroups.get(transferGroupClientId);
+            if (group) {
+              group.push(validatedEntry);
+            } else {
+              transferGroups.set(transferGroupClientId, [validatedEntry]);
+            }
+          }
+        }
+
+        // 4. Transfer group pair integrity
+        for (const legs of transferGroups.values()) {
+          if (legs.length === 1) {
+            if (legs[0].counterpartyAccountClientId !== '') {
+              throw new HttpError(400, 'Invalid transfer pair in guest sync payload.');
+            }
+          } else if (legs.length === 2) {
+            const outLeg = legs.find((l) => l.type === 'transfer_out');
+            const inLeg = legs.find((l) => l.type === 'transfer_in');
+            if (
+              !outLeg ||
+              !inLeg ||
+              outLeg.amountCents !== inLeg.amountCents ||
+              outLeg.date !== inLeg.date ||
+              outLeg.accountClientId === inLeg.accountClientId ||
+              outLeg.counterpartyAccountClientId !== inLeg.accountClientId ||
+              inLeg.counterpartyAccountClientId !== outLeg.accountClientId
+            ) {
+              throw new HttpError(400, 'Invalid transfer pair in guest sync payload.');
+            }
+          } else {
+            throw new HttpError(400, 'Invalid transfer pair in guest sync payload.');
+          }
+        }
+
+        // 5. Exact cent balance verification
+        for (const ent of validatedEntries) {
+          const acc = accountsByClientId.get(ent.accountClientId)!;
+          acc.computedBalanceCents += entrySignedCents(ent.type, ent.amountCents);
+        }
+
+        const maxBalanceCents = VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100;
+        for (const acc of validatedAccounts) {
+          if (Math.abs(acc.computedBalanceCents) > maxBalanceCents) {
+            throw new HttpError(400, 'EUR amount exceeds the permitted limit.');
+          }
+          if (acc.computedBalanceCents !== acc.claimedBalanceCents) {
+            throw new HttpError(
+              400,
+              'Account balance does not match the sum of its ledger entries.'
+            );
+          }
+        }
+
+        // 6. Single PostgreSQL ACID transaction with user-level serialization & idempotency
+        const syncResponse = await withTransaction(pool, async (client): Promise<GuestSyncResponse> => {
+          const lockedUser = await client.query<{ uid: string; status: ApprovalStatus }>(
+            'SELECT uid, status FROM users WHERE uid = $1 FOR UPDATE',
+            [user.uid]
+          );
+          if (!lockedUser.rows[0]) {
+            throw new HttpError(404, 'User not found.');
+          }
+          if (lockedUser.rows[0].status !== 'approved') {
+            throw new HttpError(403, 'Account is awaiting administrator approval.');
+          }
+
+          const existingBatch = await client.query<{
+            accounts_imported: number;
+            entries_imported: number;
+            account_id_map: Record<string, string> | null;
+          }>(
+            `SELECT accounts_imported, entries_imported, account_id_map
+               FROM guest_sync_batches
+              WHERE user_id = $1 AND sync_id = $2`,
+            [user.uid, syncId]
+          );
+          if (existingBatch.rows[0]) {
+            const batch = existingBatch.rows[0];
+            return {
+              ok: true,
+              alreadySynced: true,
+              accountsImported: Number(batch.accounts_imported),
+              entriesImported: Number(batch.entries_imported),
+              accountIdMap:
+                batch.account_id_map && typeof batch.account_id_map === 'object'
+                  ? batch.account_id_map
+                  : {},
+            };
+          }
+
+          // Generate fresh server IDs & deterministic mapping
+          const accountIdMap: Record<string, string> = {};
+          const accIds: string[] = [];
+          const accNames: string[] = [];
+          const accCategories: string[] = [];
+          const accBalanceCents: string[] = [];
+          const accCreatedAts: string[] = [];
+          const accUpdatedAts: string[] = [];
+
+          for (const acc of validatedAccounts) {
+            const serverAccId = generateServerId('acc');
+            accountIdMap[acc.clientId] = serverAccId;
+            accIds.push(serverAccId);
+            accNames.push(acc.name);
+            accCategories.push(acc.category);
+            accBalanceCents.push(String(acc.computedBalanceCents));
+            accCreatedAts.push(acc.createdAt);
+            accUpdatedAts.push(acc.updatedAt);
+          }
+
+          await client.query(
+            `INSERT INTO accounts (
+               id, name, category, scope, owner_id, family_id,
+               balance_cents, visible_to_family, shared_family_id,
+               created_at, updated_at
+             )
+             SELECT
+               v.id, v.name, v.category, 'personal', $1, NULL,
+               v.balance_cents, FALSE, NULL,
+               v.created_at, v.updated_at
+             FROM UNNEST(
+               $2::text[],
+               $3::text[],
+               $4::text[],
+               $5::bigint[],
+               $6::timestamptz[],
+               $7::timestamptz[]
+             ) AS v(id, name, category, balance_cents, created_at, updated_at)`,
+            [
+              user.uid,
+              accIds,
+              accNames,
+              accCategories,
+              accBalanceCents,
+              accCreatedAts,
+              accUpdatedAts,
+            ]
+          );
+
+          if (validatedEntries.length > 0) {
+            const transferGroupIdMap = new Map<string, string>();
+            for (const groupClientId of transferGroups.keys()) {
+              transferGroupIdMap.set(groupClientId, generateServerId('trf'));
+            }
+
+            const entIds: string[] = [];
+            const entAccountIds: string[] = [];
+            const entTypes: string[] = [];
+            const entAmountCents: string[] = [];
+            const entDates: string[] = [];
+            const entNotes: string[] = [];
+            const entIsTransfers: boolean[] = [];
+            const entTransferGroupIds: (string | null)[] = [];
+            const entCounterpartyIds: (string | null)[] = [];
+            const entCounterpartyNames: string[] = [];
+            const entCreatedAts: string[] = [];
+            const entUpdatedAts: string[] = [];
+
+            for (const ent of validatedEntries) {
+              entIds.push(generateServerId('ent'));
+              entAccountIds.push(accountIdMap[ent.accountClientId]);
+              entTypes.push(ent.type);
+              entAmountCents.push(String(ent.amountCents));
+              entDates.push(ent.date);
+              entNotes.push(ent.note);
+              entIsTransfers.push(ent.isTransfer);
+              entTransferGroupIds.push(
+                ent.isTransfer ? (transferGroupIdMap.get(ent.transferGroupClientId) ?? null) : null
+              );
+              entCounterpartyIds.push(
+                ent.isTransfer && ent.counterpartyAccountClientId
+                  ? accountIdMap[ent.counterpartyAccountClientId]
+                  : null
+              );
+              entCounterpartyNames.push(
+                ent.isTransfer
+                  ? ent.counterpartyAccountClientId
+                    ? accountsByClientId.get(ent.counterpartyAccountClientId)!.name
+                    : ent.counterpartyAccountName
+                  : ''
+              );
+              entCreatedAts.push(ent.createdAt);
+              entUpdatedAts.push(ent.updatedAt);
+            }
+
+            await client.query(
+              `INSERT INTO entries (
+                 id, account_id, scope, owner_id, family_id, type,
+                 amount_cents, entry_date, note, is_transfer,
+                 transfer_group_id, counterparty_account_id, counterparty_account_name,
+                 created_by_uid, created_at, updated_at
+               )
+               SELECT
+                 v.id, v.account_id, 'personal', $1, NULL, v.type,
+                 v.amount_cents, v.entry_date, v.note, v.is_transfer,
+                 v.transfer_group_id, v.counterparty_account_id, v.counterparty_account_name,
+                 $1, v.created_at, v.updated_at
+               FROM UNNEST(
+                 $2::text[],
+                 $3::text[],
+                 $4::text[],
+                 $5::bigint[],
+                 $6::text[],
+                 $7::text[],
+                 $8::boolean[],
+                 $9::text[],
+                 $10::text[],
+                 $11::text[],
+                 $12::timestamptz[],
+                 $13::timestamptz[]
+               ) AS v(
+                 id, account_id, type, amount_cents, entry_date, note, is_transfer,
+                 transfer_group_id, counterparty_account_id, counterparty_account_name,
+                 created_at, updated_at
+               )`,
+              [
+                user.uid,
+                entIds,
+                entAccountIds,
+                entTypes,
+                entAmountCents,
+                entDates,
+                entNotes,
+                entIsTransfers,
+                entTransferGroupIds,
+                entCounterpartyIds,
+                entCounterpartyNames,
+                entCreatedAts,
+                entUpdatedAts,
+              ]
+            );
+          }
+
+          await client.query(
+            `INSERT INTO guest_sync_batches (
+               user_id, sync_id, accounts_imported, entries_imported, account_id_map
+             ) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+            [
+              user.uid,
+              syncId,
+              validatedAccounts.length,
+              validatedEntries.length,
+              JSON.stringify(accountIdMap),
+            ]
+          );
+
+          return {
+            ok: true,
+            alreadySynced: false,
+            accountsImported: validatedAccounts.length,
+            entriesImported: validatedEntries.length,
+            accountIdMap,
+          };
+        });
+
+        res.json(syncResponse);
       },
       { approved: true }
     )
@@ -1914,6 +2482,15 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof HttpError) {
       res.status(err.status).json({ error: err.message });
+      return;
+    }
+    const bodyErr = err as { type?: string };
+    if (bodyErr?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Request payload exceeds the maximum permitted size.' });
+      return;
+    }
+    if (bodyErr?.type === 'entity.parse.failed') {
+      res.status(400).json({ error: 'Invalid JSON request payload.' });
       return;
     }
     const pgErr = err as { code?: string; message?: string };

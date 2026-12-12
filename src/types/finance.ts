@@ -24,6 +24,9 @@ export const VALIDATION_LIMITS = {
   ENTRY_NOTE_MAX_LENGTH: 280,
   DATE_PATTERN: /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/,
   MAX_EUR_AMOUNT: 1_000_000_000,
+  SYNC_MAX_ACCOUNTS: 100,
+  SYNC_MAX_ENTRIES: 5_000,
+  SYNC_MAX_PAYLOAD_BYTES: 2 * 1024 * 1024,
 } as const;
 
 export interface UserProfile {
@@ -100,4 +103,57 @@ export interface MonthlyGrowthPoint {
   deposits: number;
   withdrawals: number;
   net: number;
+}
+
+export interface GuestAccountSyncInput {
+  clientId: string;
+  name: string;
+  category: AccountCategory;
+  balance: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface GuestEntrySyncInput {
+  clientId: string;
+  accountClientId: string;
+  type: EntryType;
+  amount: number;
+  date: string;
+  note: string;
+  isTransfer: boolean;
+  transferGroupClientId: string;
+  counterpartyAccountClientId: string;
+  counterpartyAccountName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface GuestSyncRequest {
+  syncId: string;
+  accounts: GuestAccountSyncInput[];
+  entries: GuestEntrySyncInput[];
+}
+
+export interface GuestSyncResponse {
+  ok: true;
+  alreadySynced: boolean;
+  accountsImported: number;
+  entriesImported: number;
+  accountIdMap: Record<string, string>;
+}
+
+export interface GuestStorageEnvelope {
+  schemaVersion: 1;
+  syncId: string;
+  updatedAt: string;
+  accounts: FinanceAccount[];
+  entries: LedgerEntry[];
+}
+
+export interface GuestDataSummary {
+  accountCount: number;
+  entryCount: number;
+  totalBalance: number;
+  isStorageDegraded: boolean;
 }

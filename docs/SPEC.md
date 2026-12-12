@@ -1,494 +1,566 @@
-# Feature Specification: User Panel & Self-Service Account Management
+# Feature Specification: Guest Mode with Local Storage & Account Sync
 
 ## 1. Goal & Scope
 
 ### Goal
-Add a **User Panel** to Patrimoine EUR enabling authenticated users to:
-1. Update their **display name** (`displayName`).
-2. Update their **email address** (`email`) with case-insensitive uniqueness enforcement.
-3. Update their **password** (or set an initial password for Google OAuth-only users).
-4. Permanently **delete their account** after confirming inside an irreversible-action confirmation pop-up modal:
-   - All of the user's personal data (profile, sessions, personal accounts, personal ledger entries) is permanently deleted.
-   - If the user belongs to a **Family workspace**:
-     - If **no other participants remain** in `family_members`, the Family workspace and all its family accounts and family ledger entries are permanently deleted.
-     - If **one or more other participants remain** in `family_members`, the Family workspace, its shared family accounts, balances, and ledger history remain completely intact.
+Enable unauthenticated visitors to use Patrimoine EUR immediately in **Guest Mode** with full core personal ledger functionality persisted in browser `localStorage`, while keeping PostgreSQL strictly reserved for authenticated, administrator-approved accounts. When a guest signs in or registers (via email/password or Google OAuth) and holds an approved session, their local guest dataset migrates cleanly, atomically, and idempotently into their PostgreSQL account.
 
 ### Explicit Non-Goals
-- Email verification / SMTP confirmation links (self-hosted app has no outbound mail server).
-- Account recovery / soft-delete / undo window (deletion is hard-delete and irreversible).
-- Admin deleting other users from the Admin Gate (out of scope; self-service only).
-- Linking or unlinking Google OAuth accounts from the User Panel.
-- Multi-currency changes or financial schema modifications unrelated to user ownership/deletion.
+- Multi-device or cloud sync for unauthenticated guests (Guest Mode is strictly local to the current browser origin).
+- Offline-first / PWA conflict resolution or background sync queue for already-authenticated users (authenticated users always read/write directly to PostgreSQL via `ApiRepository`).
+- Guest access to Family workspaces, Admin Gate, or server-side User Panel settings (all require an authenticated, approved account).
+- Relaxing any server-side security invariant in `security_spec.md` (unapproved users remain strictly blocked from all financial endpoints, including guest sync).
+- Adding new production runtime `dependencies` to `package.json` (runtime remains strictly `express` + `pg`).
 
 ---
 
-## 2. Target File Plan & Non-Overlapping Engineer Slices
+## 2. Current Architecture Analysis
 
-Files are partitioned into two strictly disjoint ownership slices so parallel `engineer` subagents never edit the same file.
+Inspection of the current repository establishes the exact integration points and constraints:
 
-### Slice 1 — Shared Types, PostgreSQL Migration, Backend API & Integration Tests
-| File | Action | Responsibility |
+| File | Current Behavior & Relevant Details | Impact of Guest Mode |
 | --- | --- | --- |
-| `src/types/finance.ts` | Modify | Add `PASSWORD_MIN_LENGTH`, `PASSWORD_MAX_LENGTH`, `EMAIL_PATTERN` to `VALIDATION_LIMITS`; add `hasPassword: boolean` and `hasGoogle: boolean` to `UserProfile`. |
-| `server/migrations/002_user_account_deletion.sql` | Create | Add idempotent migration: case-insensitive email unique index `idx_users_email_lower`; alter `families.created_by` and `entries.created_by_uid` to nullable with `ON DELETE SET NULL`. |
-| `server/auth.ts` | Modify | Populate `hasPassword` and `hasGoogle` in `mapUserRow`; add `rotateUserSessions(client, userId)` helper. |
-| `server/app.ts` | Modify | Update `ACCOUNT_SELECT` and `ENTRY_SELECT` to `LEFT JOIN users` with `'Former Member'` fallback; handle nullable `families.created_by` and `entries.created_by_uid`; add `PATCH /api/user/profile`, `PATCH /api/user/email`, `PATCH /api/user/password`, `DELETE /api/user`; tighten email validation on `POST /api/auth/register`. |
-| `server/app.test.ts` | Modify | Add end-to-end PostgreSQL integration tests covering name/email/password updates, OAuth-only password setup, session rotation, sole-admin protection, multi-member family survival (including cross-workspace transfer survival), and sole-member family cascade deletion. |
-
-### Slice 2 — Frontend API Client, Validation Utilities, User Panel UI & Unit Tests
-| File | Action | Responsibility |
-| --- | --- | --- |
-| `src/api.ts` | Modify | Add typed methods `updateProfile`, `updateEmail`, `updatePassword`, `deleteAccount`. |
-| `src/utils/formatters.ts` | Modify | Export pure helpers `normalizeEmail(email: string)` and `isValidEmail(email: string)` using `VALIDATION_LIMITS` from `../types/finance.ts`. |
-| `src/utils/formatters.test.ts` | Modify | Add unit tests for `normalizeEmail` and `isValidEmail`. |
-| `src/components/UserPanelSection.tsx` | Create | Build `UserPanelSection` (profile summary, separate forms for Display Name, Email, Password, and Danger Zone) plus `DeleteAccountModal` confirmation pop-up. |
-| `src/App.tsx` | Modify | Extend `ActiveSection` with `'profile'`; add `User Panel` nav button (desktop + mobile) and clickable user name shortcut in workspace toolbar; wire mutation handlers and clean post-delete sign-out/state reset. |
-
-> **Parallel Coordination Note:** `src/types/finance.ts` is owned solely by Slice 1. If Slice 1 and Slice 2 execute concurrently, Slice 2 must implement strictly against the TypeScript interfaces defined in Section 4 below, and final `npm run lint && npm test && npm run build` verification runs once both slices complete. Alternatively, `src/types/finance.ts` may be committed first before launching both slices.
+| `src/App.tsx` (1,979 lines) | Calls `api.getMe()` on mount (`bootstrapSession`, L176). When `!userProfile` (L645), renders a full-page login wall (`AuthScreen`). When `userProfile.status !== 'approved'` (L659), renders `ApprovalGateScreen` with 10s polling (L199). All financial mutations call `api.*` directly (L404–L532). `handleSignOut` (L232) and `handleDeleteUserAccount` (L615) call `resetCollections()`. | Remove `!userProfile` login wall; route account/entry/transfer reads & writes through active `FinanceRepository`; orchestrate post-auth sync across login, registration, Google OAuth callback, and pending->approved transitions; add Guest Banner, Sync Banner, `AuthModal`, and guest-friendly Family/User Panel views. |
+| `src/components/AuthAndApprovalGate.tsx` (510 lines) | Exports full-page `AuthScreen` (L31) with `?auth_error=` URL parsing (L41), `api.getAuthProviders()` check, Google OAuth redirect (`/api/auth/google`), and email/password forms; plus `ApprovalGateScreen` (L390). | Refactor auth form into reusable dismissible `AuthModal` (`role="dialog"`, `aria-modal="true"`) with local-data sync preview notice; keep `ApprovalGateScreen` and add preserved-guest-data callout when local guest records exist. |
+| `src/components/AccountAndEntryModals.tsx` (1,143 lines) | `AccountModal`, `EntryModal`, `TransferModal`, `ConfirmDeleteModal` are already pure prop-driven components using `VALIDATION_LIMITS` and `roundEUR`. `AccountModal` already disables Family scope and sharing when `hasFamily={false}`. | Zero breaking changes needed! Modals remain storage-agnostic. |
+| `src/components/UserPanelSection.tsx` (764 lines) | Authenticated self-service profile, email, password, and irreversible `DeleteAccountModal` calling `DELETE /api/user` (`api.deleteUserAccount`). | Authenticated-only; in Guest Mode, `profile` section renders `GuestUserPanelSection` instead. On `DELETE /api/user`, `App.tsx` resets cleanly to empty Guest Mode. |
+| `src/components/FamilyAndAdminViews.tsx` (596 lines) | `FamilyWorkspaceSection` and `AdminApprovalSection` require `profile: UserProfile`. | Authenticated-only; in Guest Mode, `family` section renders `GuestFamilyPromptSection` (including detected `?invite=CODE` prompt), and `admin` nav tab is hidden. |
+| `src/api.ts` (220 lines) | Typed `fetch('/api/...')` client setting `X-Requested-With: fetch` on all non-GET/HEAD requests and throwing `ApiError(status, message)`. | Add `api.syncGuestData(payload: GuestSyncRequest)`. |
+| `src/types/finance.ts` (104 lines) | Shared by client (`tsconfig.json`) and server (`tsconfig.server.json`). Defines `VALIDATION_LIMITS`, `FinanceAccount`, `LedgerEntry`, `UserProfile`, etc. | Add guest sync batch limits (`SYNC_MAX_ACCOUNTS`, `SYNC_MAX_ENTRIES`, `SYNC_MAX_PAYLOAD_BYTES`) and sync payload/response interfaces. |
+| `src/utils/formatters.ts` (254 lines) | Pure EUR math/formatting (`roundEUR`, `getTodayDateString`, `getEntrySignedDelta`, `computeBalanceHistory`, `computeMonthlyGrowth`) using `.ts` relative imports for Node native test runner. | Reused directly by `LocalStorageRepository` (no duplication of rounding/delta logic). |
+| `server/app.ts` (1,937 lines) | Global `app.use(express.json({ limit: '100kb' }))` (L261) and global CSRF guard on `/api` (L264). `withAuth(handler, { approved: true })` (L289) enforces `401`/`403`. All mutations run inside `withTransaction` with exact integer `BIGINT` cents and deterministic lock ordering. | Add route-scoped `2mb` JSON body parser for `/api/sync/guest-data` (and `413` JSON handler), plus `POST /api/sync/guest-data` with full validation, idempotency, and single-transaction ACID import. |
+| `server/migrations/` | Contains `001_init.sql` and `002_user_account_deletion.sql`. Applied sequentially & idempotently by `runMigrations()` in `server/db.ts`. | Add `server/migrations/003_guest_sync_idempotency.sql`. |
+| `security_spec.md` (26 lines) | Authoritative invariants: approval gate, CSRF, family membership, personal/family boundaries, exact cent ACID integrity. | Document `/api/sync/guest-data` under Invariant #1 and add Guest Mode local-only / server-enforced ownership invariants. |
+| `package.json` (42 lines) | `"test:unit"` runs only `src/utils/formatters.test.ts` (L17). | Add `src/repositories/localStorageRepository.test.ts` to `"test:unit"`. |
 
 ---
 
-## 3. Data Model & Migrations
+## 3. Target File Plan & Strictly Non-Overlapping Engineer Slices
+
+Files are partitioned into **three strictly disjoint ownership slices** so parallel `engineer` subagents never modify the same file.
+
+### Slice 1 — Shared Types, PostgreSQL Migration, Backend Sync API & Integration Tests
+| File | Action | Responsibility |
+| --- | --- | --- |
+| `src/types/finance.ts` | Modify | Add `SYNC_MAX_ACCOUNTS`, `SYNC_MAX_ENTRIES`, `SYNC_MAX_PAYLOAD_BYTES` to `VALIDATION_LIMITS`; export `GuestAccountSyncInput`, `GuestEntrySyncInput`, `GuestSyncRequest`, `GuestSyncResponse`, `GuestStorageEnvelope`, and `GuestDataSummary`. |
+| `server/migrations/003_guest_sync_idempotency.sql` | Create | Create `guest_sync_batches` table with composite PK `(user_id, sync_id)`, `ON DELETE CASCADE` to `users(uid)`, imported counts, and `account_id_map JSONB`. |
+| `server/app.ts` | Modify | Replace unconditional `express.json({ limit: '100kb' })` with path-aware JSON parsing (`2mb` for `POST /api/sync/guest-data`, `100kb` for all other routes); return `413` JSON on `entity.too.large`; implement `POST /api/sync/guest-data` inside `withAuth(..., { approved: true })` and `withTransaction`. |
+| `security_spec.md` | Modify | Add `/api/sync/guest-data` to Invariant #1 route list and document Guest Mode local-only isolation & server-side sync validation invariants. |
+| `server/app.test.ts` | Modify | Add end-to-end PostgreSQL integration tests for `POST /api/sync/guest-data` (auth/approval/CSRF gates, happy path with transfers & orphaned transfer leg, additive merge with existing server data, retry & concurrent idempotency, balance mismatch & tampering rejection, rollback atomicity, batch/size bounds, and user-deletion cascade). |
+
+### Slice 2 — Frontend Repository Adapter Layer, API Client & Unit Tests
+| File | Action | Responsibility |
+| --- | --- | --- |
+| `src/api.ts` | Modify | Add `syncGuestData: (payload: GuestSyncRequest) => request<GuestSyncResponse>('/api/sync/guest-data', { method: 'POST', body: JSON.stringify(payload) })`. |
+| `src/repositories/financeRepository.ts` | Create | Define `FinanceRepository` interface, `WorkspaceFinanceSnapshot`, input/result types, `GUEST_STORAGE_KEY`, `GUEST_OWNER_ID`, `GUEST_DISPLAY_NAME`. (Uses `.ts` relative import to `../types/finance.ts`.) |
+| `src/repositories/localStorageRepository.ts` | Create | Implement `LocalStorageRepository` (injectable `Storage` for Node tests, `crypto.randomUUID()`, exact integer-cent math, `VALIDATION_LIMITS` checks, single-key atomic v1 envelope, `QuotaExceededError` & `SecurityError` in-memory fallback, corrupted JSON recovery, `hasGuestData`, `getGuestSummary`, `getSyncPayload`, `clearGuestData`). (Uses `.ts` relative imports so Node `--experimental-strip-types` runs it natively.) |
+| `src/repositories/apiRepository.ts` | Create | Implement `ApiRepository` delegating `FinanceRepository` methods to `src/api.ts`. |
+| `src/repositories/localStorageRepository.test.ts` | Create | Comprehensive Node unit tests for `LocalStorageRepository` (CRUD, opening balance entry, targetBalance reconciliation, transfer create/edit/delete, rename & delete cascades, cent precision, validation limits, quota/disabled/corrupted storage resilience, sync payload extraction & clear). |
+| `package.json` | Modify | Update `"test:unit"` script to run both `src/utils/formatters.test.ts` and `src/repositories/localStorageRepository.test.ts`. |
+
+### Slice 3 — Frontend Guest UI, Auth Modal, Sync Orchestration & Session Reset
+| File | Action | Responsibility |
+| --- | --- | --- |
+| `src/components/AuthAndApprovalGate.tsx` | Modify | Export dismissible `AuthModal` (supporting `isOpen`, `initialMode`, `pendingInviteCode`, `guestSummary`, `initialError`, `onClose`, `onAuthSuccess`) reusing email/password + Google OAuth form; enhance `ApprovalGateScreen` with optional `guestSummary` callout showing preserved local data pending approval. |
+| `src/components/GuestModeViews.tsx` | Create | Create warm-editorial components: `GuestModeBanner`, `SyncStatusBanner` (syncing state + non-destructive retry & confirmed discard controls on error), `GuestFamilyPromptSection` (explaining Family Space requires sign-in + invite code support), and `GuestUserPanelSection` (local storage status, Safari 7-day notice, Sign In/Register CTAs, confirmed Clear Local Guest Data). |
+| `src/App.tsx` | Modify | Remove `!userProfile` login wall; wire `LocalStorageRepository` vs `ApiRepository` via `FinanceRepository`; implement unified `syncGuestDataIfPresent()` flow across email login, first-user registration, Google OAuth redirect return, and pending->approved unlock; add cross-tab `storage` event listener; wire `AuthModal`, `GuestModeBanner`, `SyncStatusBanner`, guest Family/User Panel views, and clean logout / account deletion resets. |
+
+> **Parallel Execution Note:** `src/types/finance.ts` is owned exclusively by Slice 1. To avoid transient type errors during parallel execution, either commit `src/types/finance.ts` first before launching Slices 1–3, or have Slices 2 and 3 implement strictly against the exact TypeScript definitions in Section 5.1 below and run `npm run lint && npm test && npm run build` once all three slices complete.
+
+---
+
+## 4. Data Model & PostgreSQL Migration
 
 ### Why a Migration Is Required
-Inspection of `server/migrations/001_init.sql` reveals three referential integrity blockers on user deletion:
-1. `families.created_by TEXT NOT NULL REFERENCES users(uid)` has **no `ON DELETE` clause** (`NO ACTION` / `RESTRICT`), causing PostgreSQL error `23503` if a family creator deletes their account while other members remain (even if the creator left the family earlier).
-2. `entries.created_by_uid TEXT NOT NULL REFERENCES users(uid)` has **no `ON DELETE` clause**, causing error `23503` when deleting a user who recorded entries on a surviving family account.
-3. `accounts.owner_id` and `entries.owner_id` have `ON DELETE CASCADE` to `users(uid)`. For `scope = 'family'` accounts/entries created by the deleting user, cascading from `users` would destroy surviving family data unless `owner_id` is reassigned inside the delete transaction first.
-4. `users.email` has a case-sensitive `UNIQUE` constraint only; adding a functional unique index on `LOWER(email)` enforces case-insensitive uniqueness at the database layer.
+Guest-to-user sync must be **strictly idempotent** across network timeouts, client retries, double-clicks, and concurrent multi-tab logins. Tracking completed sync batches in PostgreSQL keyed by `(user_id, sync_id)` guarantees that retrying the same guest batch returns `200 OK` without inserting duplicate accounts or ledger entries.
 
-### New Sequential Migration: `server/migrations/002_user_account_deletion.sql`
+### New Sequential Migration: `server/migrations/003_guest_sync_idempotency.sql`
 ```sql
--- Support safe user account deletion and case-insensitive email uniqueness
+-- Idempotency tracking for guest localStorage-to-account data migration
 
--- 1. Enforce case-insensitive email uniqueness at the database level
-CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+CREATE TABLE IF NOT EXISTS guest_sync_batches (
+  user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+  sync_id TEXT NOT NULL CHECK (char_length(sync_id) BETWEEN 8 AND 128),
+  accounts_imported INTEGER NOT NULL CHECK (accounts_imported >= 0),
+  entries_imported INTEGER NOT NULL CHECK (entries_imported >= 0),
+  account_id_map JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, sync_id)
+);
 
--- 2. Allow families.created_by to be NULL with ON DELETE SET NULL
-ALTER TABLE families ALTER COLUMN created_by DROP NOT NULL;
-
-DO $$
-DECLARE
-  con_name TEXT;
-BEGIN
-  FOR con_name IN
-    SELECT c.conname
-      FROM pg_constraint c
-      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
-     WHERE c.conrelid = 'families'::regclass
-       AND c.contype = 'f'
-       AND a.attname = 'created_by'
-  LOOP
-    EXECUTE format('ALTER TABLE families DROP CONSTRAINT %I', con_name);
-  END LOOP;
-
-  ALTER TABLE families
-    ADD CONSTRAINT fk_families_created_by
-    FOREIGN KEY (created_by) REFERENCES users(uid) ON DELETE SET NULL;
-END $$;
-
--- 3. Allow entries.created_by_uid to be NULL with ON DELETE SET NULL
-ALTER TABLE entries ALTER COLUMN created_by_uid DROP NOT NULL;
-
-DO $$
-DECLARE
-  con_name TEXT;
-BEGIN
-  FOR con_name IN
-    SELECT c.conname
-      FROM pg_constraint c
-      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
-     WHERE c.conrelid = 'entries'::regclass
-       AND c.contype = 'f'
-       AND a.attname = 'created_by_uid'
-  LOOP
-    EXECUTE format('ALTER TABLE entries DROP CONSTRAINT %I', con_name);
-  END LOOP;
-
-  ALTER TABLE entries
-    ADD CONSTRAINT fk_entries_created_by_uid
-    FOREIGN KEY (created_by_uid) REFERENCES users(uid) ON DELETE SET NULL;
-END $$;
+CREATE INDEX IF NOT EXISTS idx_guest_sync_batches_created_at
+  ON guest_sync_batches(created_at);
 ```
 
-### Query Updates Required by Nullable References
-In `server/app.ts`:
-- `ACCOUNT_SELECT`: change `JOIN users u ON u.uid = a.owner_id` to `LEFT JOIN users u ON u.uid = a.owner_id` and select `COALESCE(u.display_name, 'Former Member') AS owner_name`.
-- `ENTRY_SELECT`: change `JOIN users u ON u.uid = e.created_by_uid` to `LEFT JOIN users u ON u.uid = e.created_by_uid` and select `COALESCE(u.display_name, 'Former Member') AS created_by_name`.
-- `EntryQueryRow.created_by_uid`: type as `string | null`; in `mapEntryRow`: `createdByUid: row.created_by_uid || ''`.
-- `GET /api/state` family row type: `created_by: string | null`; map as `createdBy: f.created_by || ''`.
-- All monetary columns (`balance_cents`, `amount_cents`) remain untouched as exact `BIGINT` cents; surviving family balances are never modified when a departing user deletes their account.
+### Schema & Integrity Properties
+- **Cascade on user deletion:** `user_id REFERENCES users(uid) ON DELETE CASCADE` ensures `DELETE /api/user` automatically removes all sync batch records for a deleted user without extra FK cleanup.
+- **No changes to existing financial tables:** `accounts` and `entries` retain all existing `BIGINT` cent columns (`balance_cents`, `amount_cents`) and `CHECK` constraints untouched.
+- **User-scoped idempotency:** Primary key `(user_id, sync_id)` prevents cross-user sync ID collisions or probing.
+- **Stored mapping:** `account_id_map JSONB` stores `{ "<clientAccountUuid>": "<serverAccId>" }` so idempotent replay responses match the original response payload exactly.
 
 ---
 
-## 4. Interfaces & API Contracts
+## 5. Interfaces & API Contracts
 
-### 4.1 Shared TypeScript Types (`src/types/finance.ts`)
-Add to `VALIDATION_LIMITS`:
+### 5.1 Shared TypeScript Types (`src/types/finance.ts`)
+
+Extend `VALIDATION_LIMITS`:
 ```ts
-EMAIL_PATTERN: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
-PASSWORD_MIN_LENGTH: 8,
-PASSWORD_MAX_LENGTH: 128,
+export const VALIDATION_LIMITS = {
+  // ...existing constants unchanged...
+  SYNC_MAX_ACCOUNTS: 100,
+  SYNC_MAX_ENTRIES: 5_000,
+  SYNC_MAX_PAYLOAD_BYTES: 2 * 1024 * 1024, // 2 MiB
+} as const;
 ```
-Extend `UserProfile`:
+
+Add shared guest sync & storage types:
 ```ts
-export interface UserProfile {
-  uid: string;
-  email: string;
-  displayName: string;
-  role: UserRole;
-  status: ApprovalStatus;
-  familyId: string;
-  hasPassword: boolean;
-  hasGoogle: boolean;
-  createdAt: string;
+export interface GuestAccountSyncInput {
+  clientId: string;
+  name: string;
+  category: AccountCategory;
+  balance: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface GuestEntrySyncInput {
+  clientId: string;
+  accountClientId: string;
+  type: EntryType;
+  amount: number;
+  date: string;
+  note: string;
+  isTransfer: boolean;
+  transferGroupClientId: string;
+  counterpartyAccountClientId: string;
+  counterpartyAccountName: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface GuestSyncRequest {
+  syncId: string;
+  accounts: GuestAccountSyncInput[];
+  entries: GuestEntrySyncInput[];
+}
+
+export interface GuestSyncResponse {
+  ok: true;
+  alreadySynced: boolean;
+  accountsImported: number;
+  entriesImported: number;
+  accountIdMap: Record<string, string>;
+}
+
+export interface GuestStorageEnvelope {
+  schemaVersion: 1;
+  syncId: string;
   updatedAt: string;
+  accounts: FinanceAccount[];
+  entries: LedgerEntry[];
 }
-```
-In `server/auth.ts`, `mapUserRow(row: UserRow): UserProfile` sets:
-- `hasPassword: Boolean(row.password_hash)`
-- `hasGoogle: Boolean(row.google_sub)`
-(Never expose `password_hash` or `google_sub` to clients.)
 
-Add helper in `server/auth.ts`:
-```ts
-export async function rotateUserSessions(client: DbClient, userId: string): Promise<string> {
-  await client.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
-  return createSession(client, userId);
+export interface GuestDataSummary {
+  accountCount: number;
+  entryCount: number;
+  totalBalance: number;
+  isStorageDegraded: boolean;
 }
 ```
 
-### 4.2 REST API Endpoints (`server/app.ts`)
+### 5.2 Backend REST Endpoint: `POST /api/sync/guest-data` (`server/app.ts`)
 
-All endpoints below:
-- Require valid `HttpOnly` session cookie via `withAuth(handler)` (authenticated user; does not expose financial data and cannot alter `role`, `status`, or `family_id`).
-- Require `X-Requested-With: fetch` header (enforced globally by existing `/api` CSRF middleware; missing header returns `403`).
-- Operate strictly on `req.authUser!.uid` (no `:uid` URL parameter — prevents IDOR).
-
-#### 1. `PATCH /api/user/profile` — Update Display Name
-- **Request JSON:**
-  ```json
-  { "displayName": "Clara Beaumont" }
-  ```
-- **Validation:**
-  - `displayName` trimmed; length must be `1..VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH (100)`.
-  - Invalid -> `400 { "error": "Please provide your full name (1–100 characters)." }`
-- **Database Operation:**
-  - `UPDATE users SET display_name = $1, updated_at = NOW() WHERE uid = $2 RETURNING *`
-  - If no row returned -> `404 { "error": "User not found." }`
-- **Response `200 OK`:**
-  ```json
-  { "user": { /* UserProfile */ } }
-  ```
-
-#### 2. `PATCH /api/user/email` — Update Email Address
-- **Request JSON:**
-  ```json
-  { "email": "new@domain.eu", "currentPassword": "optional-when-no-password" }
-  ```
-- **Validation:**
-  - Normalize: `email = raw.trim().toLowerCase()`.
-  - Must be non-empty, length `<= VALIDATION_LIMITS.EMAIL_MAX_LENGTH (254)`, and match `VALIDATION_LIMITS.EMAIL_PATTERN`. Invalid -> `400 { "error": "Please enter a valid email address." }`.
-  - If `email === user.email`: `400 { "error": "New email address must be different from your current email." }`.
-  - If `user.password_hash !== null`:
-    - `currentPassword` must be a non-empty string verified with `verifyPassword(currentPassword, user.password_hash)` **before** opening the DB transaction (avoids holding pool connections during `scrypt`).
-    - Missing or mismatch -> `400 { "error": "Current password is incorrect." }`.
-- **Transaction & Locking:**
-  - `SELECT * FROM users WHERE uid = $1 FOR UPDATE`
-  - If `freshUser.password_hash !== user.password_hash` -> `409 { "error": "Account credentials changed concurrently. Please try again." }`
-  - Check uniqueness: `SELECT 1 FROM users WHERE LOWER(email) = $1 AND uid <> $2` -> if found, `409 { "error": "An account with this email address already exists." }`
-  - `UPDATE users SET email = $1, updated_at = NOW() WHERE uid = $2 RETURNING *`
-  - Rotate sessions via `rotateUserSessions(client, user.uid)` and set fresh session cookie via `setSessionCookie(req, res, newToken)`.
-- **Response `200 OK`:**
-  ```json
-  { "user": { /* UserProfile */ } }
-  ```
-
-#### 3. `PATCH /api/user/password` — Change or Set Password
-- **Request JSON:**
-  ```json
-  { "currentPassword": "required-if-hasPassword", "newPassword": "new-secret-password" }
-  ```
-- **Validation:**
-  - `newPassword` must be a string with length between `VALIDATION_LIMITS.PASSWORD_MIN_LENGTH (8)` and `VALIDATION_LIMITS.PASSWORD_MAX_LENGTH (128)`. Invalid -> `400 { "error": "Password must be between 8 and 128 characters." }`.
-  - If `user.password_hash !== null`:
-    - `currentPassword` must be a non-empty string verified via `verifyPassword(currentPassword, user.password_hash)` **before** opening the transaction. Missing or mismatch -> `400 { "error": "Current password is incorrect." }`.
-    - If `newPassword === currentPassword` -> `400 { "error": "New password must be different from your current password." }`.
-  - Hash `newPassword` via `hashPassword(newPassword)` **before** opening the transaction.
-- **Transaction & Locking:**
-  - `SELECT * FROM users WHERE uid = $1 FOR UPDATE`
-  - Optimistic check: if `freshUser.password_hash !== user.password_hash` -> `409 { "error": "Account credentials changed concurrently. Please try again." }`
-  - `UPDATE users SET password_hash = $1, updated_at = NOW() WHERE uid = $2 RETURNING *`
-  - Rotate sessions via `rotateUserSessions(client, user.uid)` and set fresh session cookie via `setSessionCookie(req, res, newToken)`.
-- **Response `200 OK`:**
-  ```json
-  { "ok": true, "user": { /* UserProfile */ } }
-  ```
-
-#### 4. `DELETE /api/user` — Permanently Delete Account
-- **Request:** No request body required (confirmed via irreversible confirmation pop-up modal; protected by session cookie + `X-Requested-With: fetch` CSRF header).
-- **Atomic Transaction & Deadlock-Free Locking (`withTransaction`):**
-  1. Acquire advisory transaction lock `SELECT pg_advisory_xact_lock(72839104)` (same lock key as `shouldBootstrapAdmin` in `server/auth.ts` — serializes sole-admin checks and empty-DB re-bootstrap).
-  2. Discover **all** family IDs referencing this user (including families the user currently belongs to AND any families where they previously created accounts/entries or the family row itself):
-     ```sql
-     SELECT DISTINCT fid FROM (
-       SELECT family_id AS fid FROM family_members WHERE user_id = $1
-       UNION
-       SELECT id AS fid FROM families WHERE created_by = $1
-       UNION
-       SELECT family_id AS fid FROM accounts WHERE scope = 'family' AND owner_id = $1 AND family_id IS NOT NULL
-       UNION
-       SELECT family_id AS fid FROM entries WHERE scope = 'family' AND (owner_id = $1 OR created_by_uid = $1) AND family_id IS NOT NULL
-     ) AS affected
-     ORDER BY fid ASC
-     ```
-  3. Lock all affected `families` in deterministic ascending ID order:
-     ```sql
-     SELECT id FROM families WHERE id = ANY($1) ORDER BY id FOR UPDATE
-     ```
-     *(Matches `families -> users` lock order used by `/api/families/join` and `/api/families/leave`, preventing deadlocks.)*
-  4. Lock the user row:
-     ```sql
-     SELECT * FROM users WHERE uid = $1 FOR UPDATE
-     ```
-     If missing -> `404 { "error": "User not found." }`.
-  5. **Sole-Admin Protection Check:**
-     If `freshUser.role === 'admin' && freshUser.status === 'approved'`:
-     ```sql
-     SELECT COUNT(*)::text AS total_others,
-            COUNT(*) FILTER (WHERE role = 'admin' AND status = 'approved')::text AS other_admins
-       FROM users
-      WHERE uid <> $1
-     ```
-     If `Number(total_others) > 0 && Number(other_admins) === 0`:
-     throw `HttpError(409, 'You are the only approved administrator while other users exist. Promote another approved user to Administrator before deleting your account.')`.
-     *(If `total_others === 0`, deletion IS permitted so the sole user can reset the instance cleanly.)*
-  6. **Personal Data Cleanup (prevents `visible_to_family` CHECK violation):**
-     - Clear family sharing on user's personal accounts:
-       ```sql
-       UPDATE accounts
-          SET visible_to_family = FALSE,
-              shared_family_id = NULL,
-              updated_at = NOW()
-        WHERE owner_id = $1 AND scope = 'personal' AND visible_to_family = TRUE
-       ```
-     - Delete all user's personal accounts (cascades all personal entries; `ON DELETE SET NULL` cleanly clears `counterparty_account_id` on any surviving cross-workspace family transfer entries while preserving `counterparty_account_name`, amounts, and balances):
-       ```sql
-       DELETE FROM accounts WHERE owner_id = $1 AND scope = 'personal'
-       ```
-  7. **Family Membership & Conditional Family Deletion / Handover:**
-     - Remove user from `family_members`:
-       ```sql
-       DELETE FROM family_members WHERE user_id = $1
-       ```
-     - Clear user's `family_id`:
-       ```sql
-       UPDATE users SET family_id = NULL, updated_at = NOW() WHERE uid = $1
-       ```
-     - For each locked `fid` in `lockedFamilyIds`:
-       - Query earliest remaining participant:
-         ```sql
-         SELECT user_id
-           FROM family_members
-          WHERE family_id = $1
-          ORDER BY joined_at ASC, user_id ASC
-          LIMIT 1
-         ```
-       - **Branch A — No remaining participants (`rows.length === 0`):**
-         - Clear any `shared_family_id` pointing to `fid` (prevents `23514` CHECK violation on `ON DELETE SET NULL`):
-           ```sql
-           UPDATE accounts
-              SET visible_to_family = FALSE,
-                  shared_family_id = NULL,
-                  updated_at = NOW()
-            WHERE shared_family_id = $1
-           ```
-         - Delete family (cascades all `scope = 'family'` accounts and entries for `fid`):
-           ```sql
-           DELETE FROM families WHERE id = $1
-           ```
-         - Set `deletedFamily = true`.
-       - **Branch B — One or more remaining participants (`successorUid = rows[0].user_id`):**
-         - Reassign `families.created_by` if needed:
-           ```sql
-           UPDATE families SET created_by = $1, updated_at = NOW()
-            WHERE id = $2 AND created_by = $3
-           ```
-         - Reassign `accounts.owner_id` on surviving family accounts (prevents `ON DELETE CASCADE` wipe):
-           ```sql
-           UPDATE accounts SET owner_id = $1, updated_at = NOW()
-            WHERE scope = 'family' AND family_id = $2 AND owner_id = $3
-           ```
-         - Reassign `entries.owner_id` on surviving family entries (prevents `ON DELETE CASCADE` wipe):
-           ```sql
-           UPDATE entries SET owner_id = $1, updated_at = NOW()
-            WHERE scope = 'family' AND family_id = $2 AND owner_id = $3
-           ```
-         - Anonymize `entries.created_by_uid` on surviving family entries:
-           ```sql
-           UPDATE entries SET created_by_uid = NULL, updated_at = NOW()
-            WHERE scope = 'family' AND family_id = $1 AND created_by_uid = $2
-           ```
-  8. **Delete User Row:**
-     - `DELETE FROM users WHERE uid = $1` (cascades all `sessions` rows).
-- **Post-Transaction:**
-  - `clearSessionCookie(req, res)`.
-- **Response `200 OK`:**
-  ```json
-  { "ok": true, "deletedFamily": true }
-  ```
-
-### 4.3 Frontend API Client (`src/api.ts`)
-Add to `api`:
-```ts
-updateProfile: (data: { displayName: string }) =>
-  request<{ user: UserProfile }>('/api/user/profile', {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  }),
-
-updateEmail: (data: { email: string; currentPassword?: string }) =>
-  request<{ user: UserProfile }>('/api/user/email', {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  }),
-
-updatePassword: (data: { currentPassword?: string; newPassword: string }) =>
-  request<{ ok: boolean; user: UserProfile }>('/api/user/password', {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  }),
-
-deleteAccount: () =>
-  request<{ ok: boolean; deletedFamily: boolean }>('/api/user', {
-    method: 'DELETE',
-  }),
-```
-
----
-
-## 5. Frontend Architecture & UX Plan
-
-### 5.1 Navigation & State (`src/App.tsx`)
-- Extend `ActiveSection`:
-  `type ActiveSection = 'overview' | 'ledger' | 'family' | 'profile' | 'admin';`
-- Add a `User Panel` nav button in both the desktop `<nav>` (Zone 2) and mobile navigation bar, styled identically to `Dashboard`, `Accounts & Ledger`, `Family Space`, and `Admin Gate`.
-- In the Workspace Toolbar (`Signed in as {userProfile.displayName} · {userProfile.email}`), make `{userProfile.displayName}` a subtle clickable button (`hover:underline cursor-pointer`) that opens `setActiveSection('profile')`.
-- Compute `isSoleAdminWithOtherUsers`:
+#### Security & Middleware
+- **Body Parser:** Replace global `app.use(express.json({ limit: '100kb' }))` with path-aware JSON parsing:
   ```ts
-  const isSoleAdminWithOtherUsers =
-    userProfile.role === 'admin' &&
-    allUsers.length > 1 &&
-    allUsers.filter((u) => u.role === 'admin' && u.status === 'approved').length <= 1;
+  const defaultJsonParser = express.json({ limit: '100kb' });
+  const syncJsonParser = express.json({ limit: VALIDATION_LIMITS.SYNC_MAX_PAYLOAD_BYTES });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && req.path === '/api/sync/guest-data') {
+      syncJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
   ```
-- Handlers in `App.tsx`:
-  - `handleUpdateDisplayName(displayName)` -> calls `api.updateProfile`, calls `refreshWorkspaceState()`, shows toast `"Display name updated."`.
-  - `handleUpdateEmail(email, currentPassword?)` -> calls `api.updateEmail`, calls `refreshWorkspaceState()`, shows toast `"Email address updated."`.
-  - `handleUpdatePassword(newPassword, currentPassword?)` -> calls `api.updatePassword`, calls `refreshWorkspaceState()`, shows toast `"Password updated. Other active sessions were signed out."`.
-  - `handleDeleteAccount()` -> calls `api.deleteAccount()`, resets `userProfile` to `null`, calls `resetCollections()`, resets `activeSection` to `'overview'`, clears `errorBanner`/`toastMessage` (rendering `AuthScreen` cleanly).
+  In the centralized error handler, detect `(err as { type?: string })?.type === 'entity.too.large'` and respond with `413 { error: 'Request payload exceeds the maximum permitted size.' }`.
+- **CSRF Protection:** Enforced by existing global `/api` middleware (`X-Requested-With: fetch` required; missing -> `403`).
+- **Auth & Approval Gate:** Wrapped in `withAuth(..., { approved: true })`:
+  - Unauthenticated -> `401 { "error": "Authentication required." }`
+  - `pending` or `rejected` -> `403 { "error": "Account is awaiting administrator approval." }`
 
-### 5.2 User Panel Component (`src/components/UserPanelSection.tsx`)
-Follows the warm editorial visual system (`#FAF8F5` canvas, `#FFFFFF` cards, `#E5E0D8` 1px borders, `#0F5338` primary CTA, `#18181B` ink, `#57534E` secondary, `#B91C1C` danger, `Fraunces` display headers, `JetBrains Mono` for email/dates):
+#### Request JSON (`GuestSyncRequest`)
+```json
+{
+  "syncId": "550e8400-e29b-41d4-a716-446655440000",
+  "accounts": [
+    {
+      "clientId": "11111111-1111-4111-8111-111111111111",
+      "name": "BNP Paribas",
+      "category": "bank",
+      "balance": 1250.50,
+      "createdAt": "2026-12-01T10:00:00.000Z",
+      "updatedAt": "2026-12-05T14:20:00.000Z"
+    }
+  ],
+  "entries": [
+    {
+      "clientId": "22222222-2222-4222-8222-222222222222",
+      "accountClientId": "11111111-1111-4111-8111-111111111111",
+      "type": "deposit",
+      "amount": 1250.50,
+      "date": "2026-12-01",
+      "note": "Opening account balance",
+      "isTransfer": false,
+      "transferGroupClientId": "",
+      "counterpartyAccountClientId": "",
+      "counterpartyAccountName": "",
+      "createdAt": "2026-12-01T10:00:00.000Z",
+      "updatedAt": "2026-12-01T10:00:00.000Z"
+    }
+  ]
+}
+```
 
-1. **Profile Overview Card:**
-   - Eyebrow: `Account Settings & Security · {role}`
-   - Heading (`font-display text-2xl`): `User Panel`
-   - Summary grid (`bg-[#FAF8F5] border border-[#E5E0D8]`): Display Name, Email (`font-mono`), Sign-In Methods (`Email & Password`, `Google`, or both based on `hasPassword`/`hasGoogle`), Family Membership status, Member Since date.
-2. **Display Name Form Card:**
-   - Full Name input (`maxLength={VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH}`), inline error box, `Save Display Name` button (`bg-[#0F5338]`).
-   - Preserves unsaved edits across background state refreshes; syncs when `profile.displayName` updates after save.
-3. **Email Address Form Card:**
-   - New Email input (`type="email"`, `maxLength={VALIDATION_LIMITS.EMAIL_MAX_LENGTH}`).
-   - Current Password input (`type="password"`, required) shown only when `profile.hasPassword === true`.
-   - Inline note when `profile.hasGoogle === true`: clarifies Google Sign-In stays linked via Google account ID.
-   - Inline error box + `Update Email` button.
-4. **Password Form Card:**
-   - Heading: `Change Password` (when `hasPassword`) or `Set Account Password` (when `!hasPassword`).
-   - Current Password input (only when `hasPassword === true`).
-   - New Password input (`minLength={8}`, `maxLength={128}`).
-   - Confirm New Password input (client-side equality validation before API call).
-   - Security note explaining other sessions will be signed out while keeping this session active.
-   - Clears all password fields upon successful update.
-5. **Danger Zone Card (`Delete Account`):**
-   - Border `border-[#B91C1C]/30`, `#B91C1C` heading with `AlertTriangle`/`Trash2` icon.
-   - Explicit warning of irreversible deletion of profile and all personal accounts/entries.
-   - Dynamic family impact notice:
-     - Not in a family: states personal data will be permanently deleted.
-     - Sole family member (`family.memberIds.length <= 1`): explicitly warns that `"{family.name}"` and all its shared accounts & entries will also be permanently deleted.
-     - Multi-member family (`family.memberIds.length > 1`): explicitly states that `"{family.name}"` and its shared accounts/entries will remain intact for the other `{family.memberIds.length - 1}` participant(s).
-   - If `isSoleAdminWithOtherUsers`: shows an inline warning that another approved user must be promoted to Administrator in `Admin Gate` before deleting this account, and disables the delete button (backed by server `409` enforcement).
-   - `Delete My Account` button (`bg-[#B91C1C] hover:bg-[#991B1B] text-white`) — opens `DeleteAccountModal`.
+#### Complete Server-Side Validation Rules (Executed Before Opening DB Transaction)
+All failures throw `HttpError(400, <clear message>)` and perform zero DB writes:
+1. **Batch Envelope:**
+   - `syncId` must be a non-empty string, length `8..VALIDATION_LIMITS.ID_MAX_LENGTH (128)`, matching `VALIDATION_LIMITS.ID_PATTERN`.
+   - `accounts` must be an array with `length <= VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS (100)`.
+   - `entries` must be an array with `length <= VALIDATION_LIMITS.SYNC_MAX_ENTRIES (5000)`.
+   - **Empty payload no-op:** If `accounts.length === 0 && entries.length === 0`, return `200 OK` immediately with `{ ok: true, alreadySynced: false, accountsImported: 0, entriesImported: 0, accountIdMap: {} }` without creating a batch row.
+   - If `accounts.length === 0 && entries.length > 0`, reject with `400` (`"Entries cannot reference missing accounts."`).
+2. **Accounts Validation:**
+   - Each account `clientId`: non-empty string (`1..128`, matching `ID_PATTERN`), unique within `accounts` (duplicate -> `400`).
+   - `name`: trimmed string, `1..VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH (80)`.
+   - `category`: `'bank' | 'cash' | 'savings'`.
+   - `balance`: valid EUR amount via `eurToCents(acc.balance, true, true)` (within `±MAX_EUR_AMOUNT`).
+   - `createdAt` / `updatedAt`: optional ISO-8601 parseable timestamp (`!Number.isNaN(Date.parse(ts))`), defaulting to current server time if omitted/invalid.
+   - Ignore any client-sent `scope`, `ownerId`, `familyId`, `visibleToFamily`, `sharedFamilyId`; server unconditionally assigns `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `visible_to_family = FALSE`, `shared_family_id = NULL`.
+3. **Entries Validation:**
+   - Each entry `clientId`: non-empty string (`1..128`, matching `ID_PATTERN`), unique within `entries` (duplicate -> `400`).
+   - `accountClientId`: must exist in the payload's `accounts` map (orphan entry -> `400`).
+   - `amount`: positive EUR amount via `eurToCents(ent.amount, false, false)` (`> 0` and `<= MAX_EUR_AMOUNT`).
+   - `date`: validated via `validateDate(ent.date)` (`YYYY-MM-DD`).
+   - `note`: validated via `validateNote(ent.note)` (`<= 280` chars).
+   - `isTransfer` & `type` consistency (matching `001_init.sql` CHECK constraint):
+     - If `isTransfer === false`: `type` must be `'deposit' | 'withdrawal'`; `transferGroupClientId` must be `''`; `counterpartyAccountClientId` must be `''`.
+     - If `isTransfer === true`: `type` must be `'transfer_in' | 'transfer_out'`; `transferGroupClientId` must be non-empty (`1..128`, matching `ID_PATTERN`); `counterpartyAccountName` must be `<= VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH (80)`; if `counterpartyAccountClientId` is non-empty, it MUST exist in payload `accounts` and MUST NOT equal `accountClientId`.
+4. **Transfer Group Pair Integrity:**
+   - Group all `isTransfer === true` entries by `transferGroupClientId`:
+     - **1 leg (orphaned leg from a previously deleted local account):** Valid ONLY if `counterpartyAccountClientId === ''` (or does not reference a live account; if non-empty and missing, rejected above). Preserves `counterpartyAccountName` and stores `counterparty_account_id = NULL`.
+     - **2 legs (paired transfer):** Must contain exactly one `'transfer_out'` and one `'transfer_in'`, with identical `amountCents`, identical `date`, and reciprocal account links (`out.accountClientId === in.counterpartyAccountClientId` and `in.accountClientId === out.counterpartyAccountClientId`, with distinct accounts).
+     - **> 2 legs or malformed pair:** Reject with `400` (`"Invalid transfer pair in guest sync payload."`).
+5. **Exact Cent Balance Verification (Accounting Integrity):**
+   - For every account in `accounts`, compute:
+     `computedBalanceCents = SUM(entrySignedCents(e.type, e.amountCents))` across all entries targeting `account.clientId`.
+   - Verify `Math.abs(computedBalanceCents) <= VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100`.
+   - Verify `computedBalanceCents === claimedBalanceCents` (mismatch -> `400 { "error": "Account balance does not match the sum of its ledger entries." }`).
+   - Store `computedBalanceCents` in `accounts.balance_cents`.
 
-### 5.3 Confirmation Pop-Up Modal (`DeleteAccountModal`, co-located in `UserPanelSection.tsx`)
-- Accessibility & modal invariants:
-  - `role="dialog"`, `aria-modal="true"`, `aria-labelledby="delete-account-modal-title"`.
-  - Dismissible via `Escape` key and backdrop click when not submitting.
-  - Inline error message area (`#FEE2E2` / `#B91C1C`) for server errors (e.g., concurrent sole-admin conflict).
-  - Never resets state on background refreshes.
-- Content:
-  - Clear warning banner: `"This action is permanent and cannot be undone."`
-  - Bullet list summarizing exact deletion scope (personal accounts/entries + dynamic family deletion or preservation message).
-  - Simple confirmation click (no password input required).
-  - Footer: `Cancel` button + `Yes, Permanently Delete Account` button (`bg-[#B91C1C]`).
+#### Single PostgreSQL ACID Transaction & Lock Ordering
+Inside `withTransaction(pool, async (client) => { ... })`:
+1. **Serialize concurrent syncs for this user:**
+   ```sql
+   SELECT uid FROM users WHERE uid = $1 FOR UPDATE
+   ```
+   *(Lock hierarchy check: `DELETE /api/user` locks `families -> users`; `/api/sync/guest-data` never locks `families` and only inserts new `accounts`/`entries` after locking `users`. Zero deadlock risk.)*
+2. **Idempotency check:**
+   ```sql
+   SELECT accounts_imported, entries_imported, account_id_map
+     FROM guest_sync_batches
+    WHERE user_id = $1 AND sync_id = $2
+   ```
+   If a row exists -> commit/return `200 OK`:
+   ```json
+   {
+     "ok": true,
+     "alreadySynced": true,
+     "accountsImported": 2,
+     "entriesImported": 5,
+     "accountIdMap": { "<clientId>": "<serverId>" }
+   }
+   ```
+3. **Generate fresh server IDs & build deterministic maps:**
+   - For each account: `serverAccId = generateServerId('acc')`; record `accountIdMap[acc.clientId] = serverAccId`.
+   - For each distinct `transferGroupClientId`: `serverTrfId = generateServerId('trf')`.
+4. **Insert all `accounts` rows** (with `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `visible_to_family = FALSE`, `shared_family_id = NULL`, `balance_cents = computedBalanceCents`, preserving validated `created_at` / `updated_at`).
+5. **Insert all `entries` rows** (with fresh `generateServerId('ent')`, mapped `account_id`, mapped `transfer_group_id` or `NULL`, mapped `counterparty_account_id` or `NULL`, `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `created_by_uid = user.uid`, preserving validated `created_at` / `updated_at`).
+6. **Record idempotency ledger row:**
+   ```sql
+   INSERT INTO guest_sync_batches (user_id, sync_id, accounts_imported, entries_imported, account_id_map)
+   VALUES ($1, $2, $3, $4, $5::jsonb)
+   ```
+7. **Commit & respond `200 OK`:**
+   ```json
+   {
+     "ok": true,
+     "alreadySynced": false,
+     "accountsImported": 2,
+     "entriesImported": 5,
+     "accountIdMap": { "1111...": "acc_..." }
+   }
+   ```
+   *(If any statement throws, `withTransaction` issues `ROLLBACK` — zero partial inserts.)*
+
+### 5.3 Frontend Repository Interface (`src/repositories/financeRepository.ts`)
+
+```ts
+export const GUEST_STORAGE_KEY = 'patrimoine_eur_guest_v1';
+export const GUEST_OWNER_ID = 'guest_local';
+export const GUEST_DISPLAY_NAME = 'Guest (Local)';
+
+export interface WorkspaceFinanceSnapshot {
+  profile: UserProfile | null;
+  family: FamilyWorkspace | null;
+  personalAccounts: FinanceAccount[];
+  familyAccounts: FinanceAccount[];
+  sharedPersonalAccounts: FinanceAccount[];
+  personalEntries: LedgerEntry[];
+  familyEntries: LedgerEntry[];
+  sharedPersonalEntries: LedgerEntry[];
+  allUsers: UserProfile[];
+}
+
+export interface CreateAccountInput {
+  name: string;
+  category: AccountCategory;
+  scope: WorkspaceScope;
+  initialBalance: number;
+  visibleToFamily: boolean;
+}
+
+export interface UpdateAccountInput {
+  name?: string;
+  category?: AccountCategory;
+  visibleToFamily?: boolean;
+}
+
+export interface CreateEntryInput {
+  accountId: string;
+  type: 'deposit' | 'withdrawal';
+  amount: number;
+  date: string;
+  note: string;
+  targetBalance?: number;
+}
+
+export interface CreateEntryResult {
+  entry: LedgerEntry;
+  accountName: string;
+  nextBalance: number;
+  signedDelta: number;
+  resolvedType: 'deposit' | 'withdrawal';
+  resolvedAmount: number;
+}
+
+export interface UpdateEntryInput {
+  type: 'deposit' | 'withdrawal';
+  amount: number;
+  date: string;
+  note: string;
+}
+
+export interface CreateTransferInput {
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number;
+  date: string;
+  note: string;
+}
+
+export interface CreateTransferResult {
+  fromName: string;
+  toName: string;
+  amount: number;
+}
+
+export interface FinanceRepository {
+  readonly mode: 'guest' | 'authenticated';
+  getWorkspaceData(): Promise<WorkspaceFinanceSnapshot>;
+  createAccount(input: CreateAccountInput): Promise<{ account: FinanceAccount }>;
+  updateAccount(accountId: string, input: UpdateAccountInput): Promise<{ account: FinanceAccount }>;
+  deleteAccount(accountId: string): Promise<{ ok: boolean }>;
+  createEntry(input: CreateEntryInput): Promise<CreateEntryResult>;
+  updateEntry(entryId: string, input: UpdateEntryInput): Promise<{ ok: boolean }>;
+  deleteEntry(entryId: string): Promise<{ ok: boolean }>;
+  createTransfer(input: CreateTransferInput): Promise<CreateTransferResult>;
+}
+```
+
+### 5.4 `LocalStorageRepository` Accounting & Persistence Contract (`src/repositories/localStorageRepository.ts`)
+
+1. **Constructor:** `new LocalStorageRepository(storage?: Storage)` — defaults to `globalThis.localStorage` guarded in `try/catch` (handles Safari/Firefox private/restricted mode throwing `SecurityError`). If storage is unavailable, sets `isStorageDegraded = true` and falls back to an in-memory `GuestStorageEnvelope`.
+2. **ID Generation:** Uses `crypto.randomUUID()` for `syncId`, account IDs, entry IDs, and `transferGroupId`.
+3. **Single-Key Atomic Writes:** Every mutation clones the current envelope, validates all inputs against `VALIDATION_LIMITS`, executes integer-cent math (`Math.round(val * 100)`), enforces `SYNC_MAX_ACCOUNTS` / `SYNC_MAX_ENTRIES`, updates `updatedAt`, and writes once via `storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(nextEnvelope))`.
+   - If `setItem` throws `QuotaExceededError` (or any storage write error), the in-memory state is NOT mutated and an Error with user-friendly message (`"Browser local storage is full. Delete old entries or sign in to save your ledger to the server."`) is thrown so the calling modal displays it inline.
+4. **Backend Parity Rules:**
+   - `createAccount`: enforces `scope === 'personal'` (rejects `'family'`), `visibleToFamily = false`, `ownerId = GUEST_OWNER_ID`, `ownerName = GUEST_DISPLAY_NAME`. If `initialCents !== 0`, creates an `"Opening account balance"` entry on `getTodayDateString()`.
+   - `updateAccount`: updates `name`, `category`, `updatedAt`; if `name` changed, updates `accountName` on all entries with `entry.accountId === accountId` AND `counterpartyAccountName` on all entries with `entry.counterpartyAccountId === accountId`.
+   - `deleteAccount`: removes the account, cascades removal of all entries where `entry.accountId === accountId`, and clears `counterpartyAccountId = ''` (preserving `counterpartyAccountName`) on surviving entries where `entry.counterpartyAccountId === accountId`.
+   - `createEntry`: supports both explicit `deposit`/`withdrawal` and `targetBalance` reconciliation (`deltaCents = targetCents - currentCents`; rejects zero delta or out-of-bounds delta/balance), updates account balance in cents, returns exact `CreateEntryResult`.
+   - `updateEntry`: for non-transfers, updates `type`/`amount`/`date`/`note` and adjusts account balance by exact cent diff; for transfers (`isTransfer && transferGroupId`), updates `amount`/`date`/`note` on BOTH entry and sibling (if sibling still exists) and adjusts BOTH account balances atomically.
+   - `deleteEntry`: deletes entry (and sibling if transfer) and reverses signed cent delta(s) on the affected account(s).
+   - `createTransfer`: requires two distinct existing accounts, creates `transfer_out` + `transfer_in` legs sharing a `crypto.randomUUID()` `transferGroupId` with default notes (`Transfer to ${to.name}` / `Transfer from ${from.name}`), deducts from source and adds to destination in exact cents.
+5. **Sync Helper Methods (on `LocalStorageRepository`):**
+   - `hasGuestData(): boolean` — true iff `accounts.length > 0 || entries.length > 0`.
+   - `getGuestSummary(): GuestDataSummary` — returns `{ accountCount, entryCount, totalBalance, isStorageDegraded }`.
+   - `getSyncPayload(): GuestSyncRequest | null` — returns `null` when empty, or normalized `GuestSyncRequest` mapping `FinanceAccount` -> `GuestAccountSyncInput` and `LedgerEntry` -> `GuestEntrySyncInput`.
+   - `clearGuestData(): void` — removes `GUEST_STORAGE_KEY` from storage and resets in-memory fallback (so any subsequent guest activity mints a fresh `syncId`).
+   - `reloadFromStorage(): void` — re-reads and validates `GUEST_STORAGE_KEY` (used by cross-tab `storage` listener); if JSON is corrupted or wrong schema, resets cleanly to an empty envelope and sets a recoverable warning flag (`hadCorruptedData`).
 
 ---
 
-## 6. Security, Concurrency & Edge-Case Analysis
+## 6. Frontend State Machine & UX Design
 
-| Scenario | Expected Behavior |
-| --- | --- |
-| Missing `X-Requested-With: fetch` header | Blocked by global `/api` CSRF guard with `403`. |
-| Unauthenticated request | Rejected by `withAuth` with `401`. |
-| Email duplicate differing only by case (`Alice@Family.EU` vs `alice@family.eu`) | Normalized to lowercase + blocked by `LOWER(email)` query & `idx_users_email_lower` with `409`. |
-| Google OAuth-only user (`password_hash === null`) updates email or sets password | Allowed without `currentPassword`; once password is set, `hasPassword` flips to `true` and future email/password updates require `currentPassword`. |
-| Wrong `currentPassword` on email or password change | Rejected with `400` (`"Current password is incorrect."`) — avoids `401` so global session-expiry handlers don't mistakenly sign out the user. |
-| Stolen session on another browser when password or email changes | `rotateUserSessions` deletes all old `sessions` rows for `uid` and issues a single fresh cookie to the active browser; old cookies immediately fail with `401`. |
-| User creates family + family account + family entries, another member joins, then creator deletes account | Family, family account, balances, and all family entries survive intact; `families.created_by`, `accounts.owner_id`, and `entries.owner_id` are reassigned to the earliest remaining member; `entries.created_by_uid` becomes `NULL` and renders as `"Former Member"`. |
-| User had previously left a family (where another member remains) and later deletes account | Affected-family discovery unions `families.created_by`, `accounts`, and `entries` in addition to `family_members`, so surviving family data is still reassigned/anonymized cleanly without FK violation or cascade wipe. |
-| User made a Personal <-> Family cross-workspace transfer, then deletes account while another member stays | Personal account + personal leg are deleted; surviving family transfer leg retains exact amount/balance/note/counterparty name with `counterparty_account_id = NULL`, and remaining family members can view/edit/delete it cleanly. |
-| User is the ONLY participant in a family (even with `visible_to_family = TRUE` personal accounts) and deletes account | Sharing flags cleared first (avoiding `23514` CHECK error), personal accounts deleted, family row deleted (cascading all family accounts & entries). |
-| Concurrent `POST /api/families/join` while sole member deletes account | Both transactions acquire `FOR UPDATE` on the `families` row; strictly serialized — either join commits first (member count = 1, family survives) or delete commits first (join returns `404`). No deadlock, no orphaned data. |
-| Sole approved Admin deletes account while other users exist | Blocked with `409 Conflict` under `pg_advisory_xact_lock(72839104)`. |
-| Sole user in the entire DB (who is Admin) deletes account | Allowed; `users` table becomes empty, and the next registered user cleanly bootstraps as Admin via `shouldBootstrapAdmin`. |
+### 6.1 Application Lifecycle State Machine
+
+```text
+[bootstrapping] (GET /api/auth/me)
+  ├── user === null ──────────────────────────► [guest] (LocalStorageRepository)
+  │                                               │
+  │                                               ├─ User opens AuthModal & logs in / registers / Google OAuth
+  │                                               │
+  ├── user.status !== 'approved' ─────────────► [approval_gate] (ApprovalGateScreen)
+  │     ▲                                         │   • localStorage guest data PRESERVED untouched
+  │     │                                         │   • Polls /api/auth/me every 10s
+  │     │                                         ├─ Admin approves user ──────────────────────┐
+  │     │                                         └─ User clicks Sign Out ──► [guest]          │
+  │     │                                            (unsynced local guest data preserved)     │
+  │                                                                                            ▼
+  └── user.status === 'approved' ─────────────► [approved] (ApiRepository) ◄───────────────────┘
+                                                  │
+                                                  ├─ On transition into approved (login / 1st-user register /
+                                                  │  OAuth return / pending->approved):
+                                                  │    if localRepo.hasGuestData():
+                                                  │      syncStatus = 'syncing'
+                                                  │      POST /api/sync/guest-data
+                                                  │        ├─ 200 OK ──► localRepo.clearGuestData()
+                                                  │        │             refreshWorkspaceState()
+                                                  │        │             toast("Synced X accounts & Y entries")
+                                                  │        └─ Error  ──► KEEP localStorage intact!
+                                                  │                      refreshWorkspaceState()
+                                                  │                      syncStatus = 'error' (Retry / Discard banner)
+                                                  │
+                                                  ├─ User clicks Sign Out (POST /api/auth/logout)
+                                                  │    ──► clear all React state, modals, filters, banners
+                                                  │        return to [guest] (empty if synced)
+                                                  │
+                                                  └─ User deletes account (DELETE /api/user)
+                                                       ──► clear all React state + localRepo.clearGuestData()
+                                                           return to [guest] (completely empty)
+```
+
+### 6.2 UI & Visual Design (Warm Editorial System Preserved)
+
+All new UI elements strictly use `#FAF8F5` canvas, `#FFFFFF` cards, `#E5E0D8` 1px borders, `#0F5338` forest primary accent, `#18181B` ink, `#57534E` secondary text, `#15803D` gain, `#B91C1C` loss, `Fraunces` headings, and `JetBrains Mono` / `tabular-nums` figures:
+
+1. **Guest Mode Banner (`GuestModeBanner` in `src/components/GuestModeViews.tsx`):**
+   - Placed directly below the sticky `<header>` (above `<main>`) when `!userProfile`.
+   - Subtle `#F3F0EA` background with `border-b border-[#E5E0D8]`, small local-storage icon (`HardDrive`), concise copy:
+     `"Guest Mode — Your data is saved locally in this browser. Sign in or create an account to back up and sync your ledger."`
+   - If `guestSummary.accountCount > 0 || guestSummary.entryCount > 0`: shows compact mono count (`2 accounts · 5 entries local`).
+   - If `guestSummary.isStorageDegraded`: shows amber inline note that browser storage is blocked and records exist only for this tab session.
+   - Right-aligned CTAs: `"Sign In"` (secondary white/border button) and `"Create Account"` (primary `#0F5338` button) — opening `AuthModal` in `'signin'` or `'signup'` mode.
+2. **Workspace Toolbar in Guest Mode (`src/App.tsx`):**
+   - Left: `Personal` scope pill + `"Guest Mode · Saved locally in this browser"` + `Personal: €X.XX`.
+   - Right: `New Account`, `Transfer EUR`, and `"Sign In / Sync"` button (replacing `"Sign Out"`).
+3. **Auth Modal (`AuthModal` in `src/components/AuthAndApprovalGate.tsx`):**
+   - `role="dialog"`, `aria-modal="true"`, `aria-labelledby="auth-modal-title"`, `Escape` & backdrop dismissal when `!loading`.
+   - Segmented switch: `Sign In` / `Create Account`.
+   - Google OAuth button (`Continue with Google`) when `googleEnabled === true` (navigates to `/api/auth/google`, carrying `?invite=...` if present; `localStorage` automatically survives the full-page redirect).
+   - If `guestSummary.accountCount > 0 || guestSummary.entryCount > 0`, displays a reassuring `#FAF8F5` callout:
+     `"Sync ready: Your ${accountCount} local account(s) and ${entryCount} ledger entry(ies) will migrate automatically once your account is approved."`
+   - If URL has `?auth_error=...` on initial load, `App.tsx` parses/strips the query param and opens `AuthModal` with the decoded error message immediately.
+4. **Sync Status Banner (`SyncStatusBanner` in `src/components/GuestModeViews.tsx`):**
+   - Shown for approved authenticated users while `syncStatus === 'syncing'` (`"Syncing your local guest data to your account..."` with spinner) or `syncStatus === 'error'`:
+     - Shows the exact failure reason + count of preserved local records.
+     - `"Retry Sync"` button (`#0F5338`) — retries `POST /api/sync/guest-data` with the exact same `syncId`.
+     - `"Discard Local Data"` secondary button — opens inline confirmation (`"Permanently delete local browser copy?"`) so users are never trapped by corrupted local data, while never silently discarding anything.
+5. **Restricted Views in Guest Mode:**
+   - **Family Space (`GuestFamilyPromptSection`):** Editorial card explaining collaborative Family workspaces require an approved account, highlighting `pendingInviteCode` if present, with `"Sign In"` and `"Create Account"` buttons.
+   - **User Panel (`GuestUserPanelSection`):** Displays local storage summary (accounts, entries, total EUR, storage health), Safari ITP 7-day browser eviction notice, `"Sign In to Sync"` / `"Create Account to Sync"` CTAs, and a Danger Zone `"Clear Local Guest Data"` button guarded by `ConfirmDeleteModal`.
+   - **Admin Gate:** Hidden from navigation when `!userProfile` (only shown when `userProfile?.role === 'admin'`).
+6. **Footer in Guest Mode:**
+   - Displays `Mode: Guest (Local Storage)` instead of `Role / Status`.
 
 ---
 
-## 7. Testing & Acceptance Criteria
+## 7. Security, Concurrency & Comprehensive Edge-Case Checklist
 
-### Unit Tests (`src/utils/formatters.test.ts`, run via `npm run test:unit`)
-1. `normalizeEmail` trims whitespace and lowercases input cleanly.
-2. `isValidEmail` accepts valid emails (including subdomains/plus tags) and rejects empty strings, missing `@`/domain TLD, internal spaces, and strings exceeding `VALIDATION_LIMITS.EMAIL_MAX_LENGTH`.
-
-### PostgreSQL API Integration Tests (`server/app.test.ts`, run via `npm run test:api`)
-1. **Profile updates & validation:**
-   - Update display name (`PATCH /api/user/profile`) -> reflected in `/api/auth/me`, `/api/state`, family roster `memberNames`, and entry `createdByName`; rejects empty or >100-char names (`400`).
-   - Update email (`PATCH /api/user/email`) -> rejects missing/wrong `currentPassword` (`400`), rejects case-insensitive duplicate email (`409`), succeeds with valid `currentPassword`, rotates session cookie (old cookie returns `401`), and login works with the new email.
-   - Update password (`PATCH /api/user/password`) -> rejects short (<8) password (`400`), wrong `currentPassword` (`400`), identical password (`400`); succeeds, invalidates prior session cookies, and allows login with new password (old password fails with `401`).
-   - Google OAuth-only user (simulated row with `password_hash = NULL, google_sub = 'g_123'`) -> `hasPassword === false`, `hasGoogle === true`; can update email without `currentPassword` and set initial password via `PATCH /api/user/password` -> `hasPassword` becomes `true`.
-2. **Account deletion & family preservation vs. cascade:**
-   - **Sole-admin guard:** Approved admin cannot delete account while another user exists (`409`). After promoting Bob to admin, Alice can delete herself.
-   - **Multi-member family preservation:** Alice creates family `F`, creates family account `FamAcc` (€200), logs family entry, transfers €150 from `Alice Personal` -> `FamAcc` (balance €350), Bob joins `F`. Alice deletes her account (`DELETE /api/user`):
-     - Returns `200 { ok: true, deletedFamily: false }`.
-     - Alice's session cookie is invalidated (`GET /api/auth/me` returns `{ user: null }`).
-     - Alice's user row, personal accounts, and personal entries are completely gone from PostgreSQL.
-     - Bob's `GET /api/state` succeeds (`200`): family `F` still exists (`memberIds: [bobUid]`), `FamAcc` still exists with exact balance `€350`, all family entries still exist (with `createdByName: 'Former Member'` on Alice's entries), and Bob can still edit/delete the surviving family entries.
-   - **Sole-member family deletion:** Bob (now the sole remaining member of `F`, with a `visible_to_family = TRUE` personal account) deletes his account (`DELETE /api/user`):
-     - Returns `200 { ok: true, deletedFamily: true }`.
-     - `users`, `sessions`, `families`, `family_members`, `accounts`, and `entries` tables all have `0` rows remaining!
-   - **Clean re-bootstrap:** Registering a new user after all users deleted bootstraps as approved `admin`.
-3. **CSRF check:** `PATCH /api/user/profile` and `DELETE /api/user` without `X-Requested-With: fetch` return `403`.
-
-### Acceptance Criteria
-- [ ] `npm run lint` passes with zero TypeScript errors for both client and server (`strict: true`).
-- [ ] `npm run test:unit` passes all unit tests.
-- [ ] `npm run test:api` passes all existing and new PostgreSQL integration tests (with `002_user_account_deletion.sql` applied cleanly and idempotently).
-- [ ] `npm run build` succeeds cleanly with zero production dependency additions in `package.json`.
-- [ ] In the browser, an authenticated user can open `User Panel`, update display name, email, and password with inline validation and feedback, click `Delete My Account`, see the irreversible confirmation pop-up modal (dismissible via Cancel / Escape / backdrop), confirm deletion with a click (no password field), and be cleanly signed out to the login screen with all owned data removed (and family data deleted if and only if no other members remained).
+| # | Edge Case / Scenario | Required Behavior & Safeguard |
+| --- | --- | --- |
+| 1 | **Safari ITP 7-day `localStorage` eviction** | Safari's Intelligent Tracking Prevention evicts script-writable `localStorage` after 7 days of no user interaction on the origin. Mitigated via: (a) clear persistent Guest Mode Banner urging sign-up/backup, (b) explicit 7-day browser-eviction notice in `GuestUserPanelSection`, and (c) graceful boot into an empty guest workspace if Safari evicted the key (no crash). |
+| 2 | **Duplicate prevention & retry idempotency** | `LocalStorageRepository` generates a stable `syncId = crypto.randomUUID()` per guest dataset and preserves it across failed attempts. `POST /api/sync/guest-data` locks `users WHERE uid = $1 FOR UPDATE`, checks `guest_sync_batches(user_id, sync_id)`, and returns `200 { alreadySynced: true }` on retries, double-clicks, or post-commit network timeouts without inserting duplicates. |
+| 3 | **Partial sync failures & ACID rollback** | All inserts (`accounts`, `entries`, `guest_sync_batches`) execute inside a single `withTransaction(pool, ...)`. Any SQL error, constraint violation, or validation error triggers `ROLLBACK` — zero partial records in PostgreSQL. Frontend keeps `localStorage` untouched on non-200 responses and shows the non-destructive `SyncStatusBanner` with `"Retry Sync"`. |
+| 4 | **`localStorage` quota exceeded / disabled / private browsing / corrupted JSON** | • `QuotaExceededError` on `setItem`: mutation aborts cleanly without mutating in-memory state and surfaces a clear error message inside the modal.<br>• `SecurityError` (cookies/storage blocked): `LocalStorageRepository` degrades gracefully to an in-memory store, sets `isStorageDegraded = true`, and displays a banner warning that data will not survive reload.<br>• Corrupted JSON or invalid schema in `localStorage`: caught inside `try/catch`, resets safely to an empty v1 envelope (avoiding white-screen crash) and surfaces a non-fatal notice. |
+| 5 | **Cross-tab storage sync & concurrent tab login conflicts** | • In Guest Mode, `App.tsx` subscribes to `window.addEventListener('storage', ...)` on `GUEST_STORAGE_KEY` and refreshes local collections whenever another tab mutates guest data (existing modal `initializedKeyRef` guards prevent wiping open forms).<br>• If Tab A and Tab B both log in and trigger `POST /api/sync/guest-data` simultaneously with the same `syncId`, the `SELECT uid FROM users FOR UPDATE` row lock serializes them: Tab A imports & commits, Tab B sees the committed `guest_sync_batches` row and returns `alreadySynced: true` with zero duplicates. |
+| 6 | **Google OAuth full-page redirect flow** | Clicking `Continue with Google` navigates away to `/api/auth/google` -> Google -> `/api/auth/google/callback` -> redirects to `/` (or `/?invite=CODE` / `/?auth_error=...`). Browser `localStorage` is origin-scoped and survives the full-page redirect intact. On return, `bootstrapSession()` fetches `/api/auth/me`: if approved, automatically runs `syncGuestDataIfPresent()`; if pending, renders `ApprovalGateScreen` while preserving `localStorage`; if `?auth_error=` is present, opens `AuthModal` with the error while keeping guest data intact. |
+| 7 | **Pending-approval & rejected user registration** | Per `security_spec.md` Invariant #1, the 2nd+ registered user starts `pending` and receives `403` on `/api/state` and `/api/sync/guest-data`. Frontend MUST NOT call `/api/sync/guest-data` or clear `localStorage` while `status !== 'approved'`. `ApprovalGateScreen` informs the user their local data is safely preserved. As soon as an Admin approves them (detected by 10s poll or manual refresh), `bootstrapSession()` sees `status === 'approved'` and immediately migrates their preserved `localStorage` data! |
+| 8 | **Logout & account deletion (`DELETE /api/user`) cleanup** | • **Approved user logout (`handleSignOut`):** Calls `POST /api/auth/logout`, clears `userProfile`, all collections, `familyWorkspace`, `allUsers`, `activeSection` -> `'overview'`, `workspaceView` -> `'personal'`, all open modals (`accountModalOpen`, `entryModalOpen`, `transferModalOpen`, `deleteTarget`), search/filters, error/toast banners, and `syncState`. Never writes any authenticated user data to `localStorage`.<br>• **Pending user logout:** Signs out the pending session cookie and returns to Guest Mode while preserving their unsynced pre-registration `localStorage` data.<br>• **Account deletion (`handleDeleteUserAccount`):** Calls `DELETE /api/user` (PostgreSQL `ON DELETE CASCADE` also cleans up `guest_sync_batches`), clears all React state AND calls `localRepository.clearGuestData()` to guarantee a clean empty Guest Mode workspace. |
+| 9 | **Existing user logging in with both server data and local guest data** | Additive merge: `POST /api/sync/guest-data` assigns fresh server IDs (`acc_*`, `ent_*`, `trf_*`) and inserts guest personal accounts/entries alongside the user's pre-existing PostgreSQL accounts/entries. Existing balances and histories are never overwritten or merged by name. After `200 OK`, `localStorage` is cleared and `refreshWorkspaceState()` displays the full combined personal + family portfolio. |
+| 10 | **Empty guest payload no-op** | Frontend skips calling `POST /api/sync/guest-data` when `!localRepository.hasGuestData()`. Server also treats `{ syncId, accounts: [], entries: [] }` as a `200 OK` no-op (`accountsImported: 0, entriesImported: 0`) without writing to `guest_sync_batches`. |
+| 11 | **Invalid or tampered local payload rejection** | Server validates every field strictly: rejects forged `scope = 'family'`, ignores client `ownerId`/`familyId`/`visibleToFamily`, rejects missing/duplicate `clientId`, rejects out-of-range EUR amounts (`> MAX_EUR_AMOUNT` or `<= 0` on entries), rejects malformed dates/notes/categories, rejects broken transfer pairs (mismatched amounts/dates, same-direction legs, self-transfers, >2 legs), rejects `balance !== SUM(entries)` discrepancies (`400`), rejects batches exceeding `SYNC_MAX_ACCOUNTS`/`SYNC_MAX_ENTRIES` (`400`), rejects bodies > 2 MiB (`413`), and rejects missing CSRF header (`403`). |
 
 ---
 
-## 8. Confirmed Design Decisions
+## 8. Testing & Acceptance Criteria
 
-1. **Delete Account pop-up confirmation:** Simple confirmation click without password input (`DELETE /api/user` requires no password body; protected by session cookie + CSRF header + irreversible confirmation modal).
-2. **Sole Admin deletion safeguard:** Blocks the sole approved Admin from deleting themselves while other users exist (`409`), while permitting deletion when they are the only user in the database.
-3. **Pending / Rejected user UI (`ApprovalGateScreen`):** User Panel lives inside the approved workspace; `ApprovalGateScreen` remains unchanged.
+### 8.1 Unit Tests (`src/repositories/localStorageRepository.test.ts`, run via `npm run test:unit`)
+1. **Account CRUD & Opening Balance:** Creating a `€500.25` personal account produces an `"Opening account balance"` deposit entry and exact balance `500.25`; creating a `€0` account creates 0 entries; rejecting `scope: 'family'` and invalid names/categories/amounts.
+2. **Rename & Delete Cascades:** Renaming an account updates `accountName` on its entries and `counterpartyAccountName` on counterparty transfer legs; deleting an account removes its entries and clears `counterpartyAccountId` (preserving `counterpartyAccountName`) on surviving transfer legs.
+3. **Entry CRUD & Set-Balance Reconciliation:** Deposits, withdrawals, floating-point cent precision (`0.1 + 0.2 === 0.3`), `targetBalance` gain/loss calculation, zero-delta rejection, editing entry type/amount updates balance accurately, deleting entry reverses balance.
+4. **Transfer Lifecycle:** Creating a transfer generates paired `transfer_out`/`transfer_in` legs with shared UUID `transferGroupId`; editing one leg synchronizes amount/date/note and balances on both accounts; deleting one leg removes both legs and restores both balances; self-transfer rejected.
+5. **Storage Resilience:**
+   - Simulated `QuotaExceededError` on `setItem` throws a clear error without corrupting prior state.
+   - Simulated `SecurityError` (unavailable storage) activates in-memory fallback with `isStorageDegraded: true` and full CRUD still works.
+   - Corrupted JSON in `localStorage` recovers cleanly to empty v1 envelope without throwing.
+6. **Sync Payload & Clear:** `hasGuestData()`, `getGuestSummary()`, `getSyncPayload()` return exact normalized payloads with stable `syncId`; `clearGuestData()` wipes `GUEST_STORAGE_KEY` and generates a new `syncId` for subsequent guest records.
+
+### 8.2 PostgreSQL API Integration Tests (`server/app.test.ts`, run via `npm run test:api`)
+1. **Security Gates:**
+   - Unauthenticated `POST /api/sync/guest-data` -> `401`.
+   - Missing `X-Requested-With: fetch` -> `403`.
+   - `pending` user `POST /api/sync/guest-data` -> `403` (zero rows inserted).
+   - `rejected` user `POST /api/sync/guest-data` -> `403`.
+2. **Happy Path & Transfer Integrity:**
+   - Approved user imports 2 personal accounts (Bank + Cash), deposits, withdrawals, a paired internal transfer, and an orphaned single-leg transfer (where counterparty account was deleted locally):
+     - Returns `200 { ok: true, alreadySynced: false, accountsImported: 2, entriesImported: N, accountIdMap }`.
+     - `GET /api/state` returns exact balances, preserved dates/notes, linked server `transferGroupId` on paired legs, `counterpartyAccountId: ''` with preserved `counterpartyAccountName` on orphaned leg, and all rows owned by `user.uid` with `scope: 'personal'`, `visibleToFamily: false`.
+     - Editing/deleting an imported transfer leg via `PATCH`/`DELETE /api/entries/:id` adjusts both imported accounts atomically.
+3. **Additive Merge with Existing Data:**
+   - Existing user with pre-existing PostgreSQL account `Main Bank (€1000)` syncs guest batch containing `Main Bank (€250)` + `Cash (€50)` -> all 3 accounts exist independently with exact total `€1300`.
+4. **Idempotency (Sequential Retry & Concurrent Double-Submit):**
+   - Re-submitting the same `syncId` returns `200 { ok: true, alreadySynced: true }` with identical `accountIdMap` and zero duplicate rows in `accounts`/`entries`.
+   - Sending two parallel `Promise.all` requests with the same `syncId` results in exactly one import (`alreadySynced: false` on one, `alreadySynced: true` on the other) and exact row counts.
+5. **Validation, Tampering & Atomic Rollback:**
+   - Balance mismatch (`account.balance = 999` when entries sum to `100`) -> `400`, zero rows inserted.
+   - Malformed transfer pair (mismatched amounts / duplicate `transfer_out` / self-transfer) -> `400`, zero rows inserted.
+   - Entry referencing nonexistent `accountClientId` -> `400`, zero rows inserted.
+   - Batch exceeding `SYNC_MAX_ACCOUNTS` -> `400`.
+   - Empty batch `{ syncId, accounts: [], entries: [] }` -> `200` no-op, zero `guest_sync_batches` rows created.
+6. **Account Deletion Cascade:**
+   - After syncing guest data, user calls `DELETE /api/user` -> `guest_sync_batches` rows for that user are automatically removed (`0` rows remaining).
+
+### 8.3 Acceptance Criteria
+- [ ] `npm run lint` passes with zero TypeScript errors across client and server (`strict: true`).
+- [ ] `npm run test:unit` passes all tests in `formatters.test.ts` and `localStorageRepository.test.ts`.
+- [ ] `npm run test:api` passes all existing and new PostgreSQL integration tests (with `003_guest_sync_idempotency.sql` applied idempotently).
+- [ ] `npm run build` succeeds cleanly with zero additions to production `dependencies` in `package.json`.
+- [ ] **Browser E2E Verification:**
+  - Unauthenticated visitor lands directly on the Dashboard (no login wall), sees the subtle Guest Mode banner, creates 2 accounts, logs deposits/withdrawals/`= Set Balance`, executes a transfer, views updated Recharts charts and filterable Ledger, and reloads the page with all data persisted via `localStorage`.
+  - Clicking `Family Space` or `User Panel` in Guest Mode displays helpful sign-in/sync prompts without errors; `Clear Local Guest Data` works with confirmation.
+  - Registering as the first user (auto-approved Admin) immediately syncs guest data via `POST /api/sync/guest-data`, clears `patrimoine_eur_guest_v1` from `localStorage`, shows sync confirmation toast, and displays all migrated accounts/entries from PostgreSQL.
+  - Registering as a second user (`pending`) keeps guest data in `localStorage` while on `ApprovalGateScreen`; once approved by Admin, auto-syncs cleanly on approval unlock and clears `localStorage`.
+  - Logging out clears all user state in memory and returns cleanly to an empty Guest Mode workspace with zero leaked records in UI or `localStorage`.
+  - Deleting an account via `User Panel` returns cleanly to an empty Guest Mode workspace.
+
+---
+
+## 9. Open Design Decisions Requiring User Confirmation
+
+1. **Additive Merge on Existing-User Login:** When an existing user with PostgreSQL accounts logs in while holding local guest data, this spec performs an automatic **additive merge** (appending guest accounts as new personal accounts rather than overwriting or merging by name). Confirm if automatic additive sync is preferred over a confirmation dialog asking "Merge vs. Discard".
+2. **Pending User Sign-Out Behavior:** When a `pending` user signs out from `ApprovalGateScreen` before being approved, this spec preserves their unsynced guest `localStorage` so they can continue budgeting locally until approved (while an approved user signing out always enters an empty Guest Mode). Confirm this distinction matches expectations.
+3. **Sync Batch Caps:** Confirm `SYNC_MAX_ACCOUNTS = 100`, `SYNC_MAX_ENTRIES = 5000`, and `SYNC_MAX_PAYLOAD_BYTES = 2 MiB` are appropriate limits for guest migration payloads.

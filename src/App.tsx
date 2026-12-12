@@ -8,7 +8,9 @@ import {
   ArrowLeftRight,
   Building2,
   Edit3,
+  HardDrive,
   Landmark,
+  LogIn,
   LogOut,
   Pencil,
   Plus,
@@ -26,18 +28,37 @@ import {
   TransferModal,
 } from './components/AccountAndEntryModals';
 import { AnalyticsCharts } from './components/AnalyticsCharts';
-import { ApprovalGateScreen, AuthScreen } from './components/AuthAndApprovalGate';
+import {
+  ApprovalGateScreen,
+  AuthModal,
+  getAuthErrorMessage,
+} from './components/AuthAndApprovalGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   AdminApprovalSection,
   FamilyWorkspaceSection,
 } from './components/FamilyAndAdminViews';
+import {
+  GuestFamilyPromptSection,
+  GuestModeBanner,
+  GuestUserPanelSection,
+  SyncStatusBanner,
+} from './components/GuestModeViews';
 import { UserPanelSection } from './components/UserPanelSection';
+import { ApiRepository } from './repositories/apiRepository';
+import {
+  FinanceRepository,
+  GUEST_OWNER_ID,
+  GUEST_STORAGE_KEY,
+  WorkspaceFinanceSnapshot,
+} from './repositories/financeRepository';
+import { LocalStorageRepository } from './repositories/localStorageRepository';
 import {
   AccountCategory,
   ApprovalStatus,
   FamilyWorkspace,
   FinanceAccount,
+  GuestDataSummary,
   LedgerEntry,
   UserProfile,
   UserRole,
@@ -56,6 +77,29 @@ type ActiveSection = 'overview' | 'ledger' | 'family' | 'profile' | 'admin';
 function MainFinanceTracker() {
   const [authReady, setAuthReady] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+
+  // Storage repositories (LocalStorage for Guest Mode, PostgreSQL API for approved users)
+  const localRepository = useMemo(() => new LocalStorageRepository(), []);
+  const apiRepository = useMemo(() => new ApiRepository(), []);
+  const isApprovedUser = userProfile?.status === 'approved';
+  const isGuestMode = !userProfile;
+  const activeRepository: FinanceRepository = isApprovedUser ? apiRepository : localRepository;
+  const activeRepositoryRef = useRef<FinanceRepository>(activeRepository);
+  activeRepositoryRef.current = activeRepository;
+
+  // Guest storage & post-auth sync state
+  const [guestSummary, setGuestSummary] = useState<GuestDataSummary>(() =>
+    localRepository.getGuestSummary()
+  );
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'error'>('idle');
+  const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
+  const syncInFlightRef = useRef(false);
+
+  // Auth modal & Clear local guest data confirmation state
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
+  const [authModalInitialError, setAuthModalInitialError] = useState<string | undefined>(undefined);
+  const [clearGuestConfirmOpen, setClearGuestConfirmOpen] = useState(false);
 
   // Navigation & Workspace view state
   const [activeSection, setActiveSection] = useState<ActiveSection>('overview');
@@ -121,6 +165,24 @@ function MainFinanceTracker() {
     }, 3500);
   }, []);
 
+  const refreshGuestSummary = useCallback(() => {
+    setGuestSummary(localRepository.getGuestSummary());
+  }, [localRepository]);
+
+  const surfaceCorruptedStorageWarningIfNeeded = useCallback(() => {
+    if (localRepository.consumeCorruptedDataWarning()) {
+      setErrorBanner(
+        'Local guest data in this browser appeared corrupted and was safely reset to an empty workspace.'
+      );
+    }
+  }, [localRepository]);
+
+  const openAuthModal = useCallback((mode: 'signin' | 'signup', initialError?: string) => {
+    setAuthModalMode(mode);
+    setAuthModalInitialError(initialError);
+    setAuthModalOpen(true);
+  }, []);
+
   const resetCollections = useCallback(() => {
     setPersonalAccounts([]);
     setFamilyAccounts([]);
@@ -130,6 +192,46 @@ function MainFinanceTracker() {
     setSharedPersonalEntries([]);
     setFamilyWorkspace(null);
     setAllUsers([]);
+  }, []);
+
+  const resetTransientUiState = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setActiveSection('overview');
+    setWorkspaceView('personal');
+    setSearchQuery('');
+    setFilterAccountId('ALL');
+    setFilterEntryKind('ALL');
+    setAccountModalOpen(false);
+    setEditingAccount(null);
+    setEntryModalOpen(false);
+    setEditingEntry(null);
+    setTransferModalOpen(false);
+    setTransferDefaultFromId(undefined);
+    setDeleteTarget(null);
+    setClearGuestConfirmOpen(false);
+    setAuthModalOpen(false);
+    setAuthModalInitialError(undefined);
+    setSyncStatus('idle');
+    setSyncErrorMessage(null);
+    setErrorBanner(null);
+    setToastMessage(null);
+  }, []);
+
+  const applyWorkspaceSnapshot = useCallback((snapshot: WorkspaceFinanceSnapshot) => {
+    if (snapshot.profile) {
+      setUserProfile(snapshot.profile);
+    }
+    setFamilyWorkspace(snapshot.family);
+    setPersonalAccounts(snapshot.personalAccounts);
+    setFamilyAccounts(snapshot.familyAccounts);
+    setSharedPersonalAccounts(snapshot.sharedPersonalAccounts);
+    setPersonalEntries(snapshot.personalEntries);
+    setFamilyEntries(snapshot.familyEntries);
+    setSharedPersonalEntries(snapshot.sharedPersonalEntries);
+    setAllUsers(snapshot.allUsers);
   }, []);
 
   // Capture ?invite=CODE from URL query string
@@ -143,53 +245,166 @@ function MainFinanceTracker() {
     return sessionStorage.getItem('patrimoine_invite_code');
   });
 
-  const refreshWorkspaceState = useCallback(async () => {
-    try {
-      const state = await api.getState();
-      setUserProfile(state.profile);
-      setFamilyWorkspace(state.family);
-      setPersonalAccounts(state.personalAccounts);
-      setFamilyAccounts(state.familyAccounts);
-      setSharedPersonalAccounts(state.sharedPersonalAccounts);
-      setPersonalEntries(state.personalEntries);
-      setFamilyEntries(state.familyEntries);
-      setSharedPersonalEntries(state.sharedPersonalEntries);
-      setAllUsers(state.allUsers);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 401) {
-        setUserProfile(null);
-        resetCollections();
-        return;
-      }
-      if (error instanceof ApiError && error.status === 403) {
-        const me = await api.getMe().catch(() => ({ user: null }));
-        setUserProfile(me.user);
-        resetCollections();
-        return;
-      }
-      setErrorBanner(
-        error instanceof Error ? error.message : 'Failed to refresh ledger state.'
+  // Parse ?auth_error=... from URL query string on mount, strip it, and open AuthModal
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const authErrorCode = params.get('auth_error');
+    if (authErrorCode) {
+      params.delete('auth_error');
+      const nextSearch = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
       );
+      openAuthModal('signin', getAuthErrorMessage(authErrorCode));
     }
-  }, [resetCollections]);
+  }, [openAuthModal]);
+
+  const refreshWorkspaceState = useCallback(
+    async (repoOverride?: FinanceRepository) => {
+      const targetRepo = repoOverride ?? activeRepositoryRef.current;
+      try {
+        const snapshot = await targetRepo.getWorkspaceData();
+        applyWorkspaceSnapshot(snapshot);
+        if (targetRepo.mode === 'guest') {
+          refreshGuestSummary();
+        }
+      } catch (error) {
+        if (
+          targetRepo.mode === 'authenticated' &&
+          error instanceof ApiError &&
+          error.status === 401
+        ) {
+          setUserProfile(null);
+          setSyncStatus('idle');
+          setSyncErrorMessage(null);
+          resetCollections();
+          localRepository.reloadFromStorage();
+          const guestSnapshot = await localRepository.getWorkspaceData();
+          applyWorkspaceSnapshot(guestSnapshot);
+          refreshGuestSummary();
+          return;
+        }
+        if (
+          targetRepo.mode === 'authenticated' &&
+          error instanceof ApiError &&
+          error.status === 403
+        ) {
+          const me = await api.getMe().catch(() => ({ user: null }));
+          setUserProfile(me.user);
+          setSyncStatus('idle');
+          setSyncErrorMessage(null);
+          resetCollections();
+          if (!me.user) {
+            localRepository.reloadFromStorage();
+            const guestSnapshot = await localRepository.getWorkspaceData();
+            applyWorkspaceSnapshot(guestSnapshot);
+            refreshGuestSummary();
+          }
+          return;
+        }
+        setErrorBanner(
+          error instanceof Error ? error.message : 'Failed to refresh ledger state.'
+        );
+      }
+    },
+    [
+      applyWorkspaceSnapshot,
+      localRepository,
+      refreshGuestSummary,
+      resetCollections,
+    ]
+  );
+
+  // Unified post-auth sync flow for all transitions into an approved session
+  const syncGuestDataIfPresent = useCallback(async () => {
+    if (syncInFlightRef.current) return;
+
+    localRepository.reloadFromStorage();
+    const payload = localRepository.getSyncPayload();
+    refreshGuestSummary();
+
+    if (!payload || !localRepository.hasGuestData()) {
+      setSyncStatus('idle');
+      setSyncErrorMessage(null);
+      await refreshWorkspaceState(apiRepository);
+      return;
+    }
+
+    syncInFlightRef.current = true;
+    setSyncStatus('syncing');
+    setSyncErrorMessage(null);
+
+    try {
+      const result = await api.syncGuestData(payload);
+      localRepository.clearGuestData();
+      refreshGuestSummary();
+      setSyncStatus('idle');
+      setSyncErrorMessage(null);
+      await refreshWorkspaceState(apiRepository);
+
+      if (result.alreadySynced) {
+        showToast('Local guest data was already synced.');
+      } else if (result.accountsImported > 0 || result.entriesImported > 0) {
+        showToast(
+          `Synced ${result.accountsImported} account${
+            result.accountsImported === 1 ? '' : 's'
+          } and ${result.entriesImported} entr${
+            result.entriesImported === 1 ? 'y' : 'ies'
+          } to your account.`
+        );
+      }
+    } catch (error) {
+      // Preserve localStorage completely on failure so user can retry or explicitly discard
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Could not sync local guest data to your account.';
+      setSyncStatus('error');
+      setSyncErrorMessage(message);
+      refreshGuestSummary();
+      await refreshWorkspaceState(apiRepository);
+    } finally {
+      syncInFlightRef.current = false;
+    }
+  }, [apiRepository, localRepository, refreshGuestSummary, refreshWorkspaceState, showToast]);
 
   const bootstrapSession = useCallback(async () => {
     try {
       const { user } = await api.getMe();
       setUserProfile(user);
       if (user && user.status === 'approved') {
-        await refreshWorkspaceState();
-      } else {
+        await syncGuestDataIfPresent();
+      } else if (user) {
+        // Pending or rejected: block financial data, preserve local guest data untouched
         resetCollections();
+        refreshGuestSummary();
+      } else {
+        // Guest Mode: load local browser ledger
+        localRepository.reloadFromStorage();
+        surfaceCorruptedStorageWarningIfNeeded();
+        await refreshWorkspaceState(localRepository);
       }
     } catch (error) {
+      setUserProfile(null);
+      localRepository.reloadFromStorage();
+      surfaceCorruptedStorageWarningIfNeeded();
+      await refreshWorkspaceState(localRepository);
       setErrorBanner(
         error instanceof Error ? error.message : 'Could not reach the backend server.'
       );
     } finally {
       setAuthReady(true);
     }
-  }, [refreshWorkspaceState, resetCollections]);
+  }, [
+    localRepository,
+    refreshGuestSummary,
+    refreshWorkspaceState,
+    resetCollections,
+    surfaceCorruptedStorageWarningIfNeeded,
+    syncGuestDataIfPresent,
+  ]);
 
   useEffect(() => {
     void bootstrapSession();
@@ -203,6 +418,32 @@ function MainFinanceTracker() {
     }, 10_000);
     return () => window.clearInterval(interval);
   }, [authReady, userProfile, bootstrapSession]);
+
+  // Cross-tab localStorage sync in Guest Mode (does not reset open modals)
+  useEffect(() => {
+    if (!authReady || !isGuestMode) return;
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== GUEST_STORAGE_KEY) return;
+      localRepository.reloadFromStorage();
+      surfaceCorruptedStorageWarningIfNeeded();
+      void refreshWorkspaceState(localRepository);
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, [
+    authReady,
+    isGuestMode,
+    localRepository,
+    refreshWorkspaceState,
+    surfaceCorruptedStorageWarningIfNeeded,
+  ]);
+
+  // Guard admin tab if user is not an admin
+  useEffect(() => {
+    if (activeSection === 'admin' && userProfile?.role !== 'admin') {
+      setActiveSection('overview');
+    }
+  }, [activeSection, userProfile?.role]);
 
   // Synchronize active workspace view with Family membership status
   useEffect(() => {
@@ -229,16 +470,61 @@ function MainFinanceTracker() {
     }
   }, [userProfile?.status, userProfile?.familyId, pendingInviteCode]);
 
+  const handleAuthSuccess = useCallback(
+    (user: UserProfile) => {
+      setAuthModalOpen(false);
+      setAuthModalInitialError(undefined);
+      setUserProfile(user);
+      if (user.status === 'approved') {
+        void syncGuestDataIfPresent();
+      } else {
+        resetCollections();
+        refreshGuestSummary();
+      }
+    },
+    [refreshGuestSummary, resetCollections, syncGuestDataIfPresent]
+  );
+
+  const handleDiscardLocalGuestData = useCallback(() => {
+    localRepository.clearGuestData();
+    refreshGuestSummary();
+    setSyncStatus('idle');
+    setSyncErrorMessage(null);
+    showToast('Local guest data was discarded from this browser.');
+  }, [localRepository, refreshGuestSummary, showToast]);
+
+  const handleClearGuestData = useCallback(async () => {
+    localRepository.clearGuestData();
+    resetCollections();
+    refreshGuestSummary();
+    setSearchQuery('');
+    setFilterAccountId('ALL');
+    setFilterEntryKind('ALL');
+    showToast('Cleared all local guest accounts and ledger entries from this browser.');
+  }, [localRepository, refreshGuestSummary, resetCollections, showToast]);
+
   const handleSignOut = useCallback(async () => {
     try {
       await api.logout();
     } finally {
       setUserProfile(null);
       resetCollections();
-      setErrorBanner(null);
-      setToastMessage(null);
+      resetTransientUiState();
+      // Never leak authenticated user data into localStorage.
+      // For approved users whose data synced, localStorage is already empty;
+      // for pending/rejected users, unsynced pre-registration guest records remain preserved.
+      localRepository.reloadFromStorage();
+      const guestSnapshot = await localRepository.getWorkspaceData();
+      applyWorkspaceSnapshot(guestSnapshot);
+      refreshGuestSummary();
     }
-  }, [resetCollections]);
+  }, [
+    resetCollections,
+    resetTransientUiState,
+    localRepository,
+    applyWorkspaceSnapshot,
+    refreshGuestSummary,
+  ]);
 
   // Derived combined, mutable, and view-filtered accounts & entries (deduplicated by ID)
   const mutableAccounts = useMemo(
@@ -318,14 +604,21 @@ function MainFinanceTracker() {
     }
   }, [filterAccountId, visibleAccounts]);
 
+  const activeOwnerId = userProfile?.uid ?? GUEST_OWNER_ID;
+
   const canMutateAccount = useCallback(
     (acc: FinanceAccount) =>
-      acc.scope === 'family' || acc.ownerId === userProfile?.uid,
-    [userProfile?.uid]
+      isGuestMode
+        ? acc.scope === 'personal' && acc.ownerId === GUEST_OWNER_ID
+        : acc.scope === 'family' || acc.ownerId === userProfile?.uid,
+    [isGuestMode, userProfile?.uid]
   );
 
   const canMutateEntry = useCallback(
     (entry: LedgerEntry) => {
+      if (isGuestMode) {
+        return entry.scope === 'personal' && entry.ownerId === GUEST_OWNER_ID;
+      }
       const ownsPrimary = entry.scope === 'family' || entry.ownerId === userProfile?.uid;
       if (!ownsPrimary) return false;
       // Prevent family collaborators from mutating one leg of another member's Personal<->Family transfer
@@ -339,7 +632,7 @@ function MainFinanceTracker() {
       }
       return true;
     },
-    [userProfile?.uid, mutableAccountIds]
+    [isGuestMode, userProfile?.uid, mutableAccountIds]
   );
 
   // Filtered ledger table rows
@@ -402,7 +695,7 @@ function MainFinanceTracker() {
   // =========================================================================
 
   const handleToggleAccountFamilyVisibility = async (account: FinanceAccount) => {
-    if (!userProfile) return;
+    if (!isApprovedUser || !userProfile) return;
     if (account.scope !== 'personal' || account.ownerId !== userProfile.uid) return;
     if (!userProfile.familyId) {
       showToast('Join or create a Family workspace first to share a personal account.');
@@ -412,8 +705,8 @@ function MainFinanceTracker() {
     const nextVisible = !Boolean(account.visibleToFamily);
     setTogglingAccountId(account.id);
     try {
-      await api.updateAccount(account.id, { visibleToFamily: nextVisible });
-      await refreshWorkspaceState();
+      await apiRepository.updateAccount(account.id, { visibleToFamily: nextVisible });
+      await refreshWorkspaceState(apiRepository);
       showToast(
         nextVisible
           ? `"${account.name}" is now visible to your Family (view-only).`
@@ -436,30 +729,33 @@ function MainFinanceTracker() {
     initialBalance: number;
     visibleToFamily: boolean;
   }) => {
+    const resolvedScope: WorkspaceScope = isApprovedUser ? data.scope : 'personal';
+    const resolvedVisibility = isApprovedUser ? data.visibleToFamily : false;
+
     if (data.id) {
-      await api.updateAccount(data.id, {
+      await activeRepository.updateAccount(data.id, {
         name: data.name,
         category: data.category,
-        visibleToFamily: data.visibleToFamily,
+        visibleToFamily: resolvedVisibility,
       });
       await refreshWorkspaceState();
       showToast(`Updated account "${data.name}".`);
       return;
     }
 
-    await api.createAccount({
+    await activeRepository.createAccount({
       name: data.name,
       category: data.category,
-      scope: data.scope,
+      scope: resolvedScope,
       initialBalance: data.initialBalance,
-      visibleToFamily: data.visibleToFamily,
+      visibleToFamily: resolvedVisibility,
     });
     await refreshWorkspaceState();
     showToast(`Created EUR account "${data.name}".`);
   };
 
   const handleDeleteAccount = async (account: FinanceAccount) => {
-    await api.deleteAccount(account.id);
+    await activeRepository.deleteAccount(account.id);
     await refreshWorkspaceState();
     showToast(`Deleted account "${account.name}" and its ledger entries.`);
   };
@@ -474,7 +770,7 @@ function MainFinanceTracker() {
     targetBalance?: number;
   }) => {
     if (data.entryId) {
-      await api.updateEntry(data.entryId, {
+      await activeRepository.updateEntry(data.entryId, {
         type: data.type,
         amount: data.amount,
         date: data.date,
@@ -485,7 +781,7 @@ function MainFinanceTracker() {
       return;
     }
 
-    const result = await api.createEntry({
+    const result = await activeRepository.createEntry({
       accountId: data.accountId,
       type: data.type,
       amount: data.amount,
@@ -512,7 +808,7 @@ function MainFinanceTracker() {
   };
 
   const handleDeleteEntry = async (entry: LedgerEntry) => {
-    await api.deleteEntry(entry.id);
+    await activeRepository.deleteEntry(entry.id);
     await refreshWorkspaceState();
     showToast('Deleted entry and restored account balance.');
   };
@@ -524,7 +820,7 @@ function MainFinanceTracker() {
     date: string;
     note: string;
   }) => {
-    const result = await api.createTransfer(data);
+    const result = await activeRepository.createTransfer(data);
     await refreshWorkspaceState();
     showToast(
       `Transferred ${formatEUR(result.amount)} from ${result.fromName} to ${result.toName}.`
@@ -532,8 +828,9 @@ function MainFinanceTracker() {
   };
 
   const handleCreateFamily = async (familyName: string) => {
+    if (!isApprovedUser) return;
     const res = await api.createFamily(familyName);
-    await refreshWorkspaceState();
+    await refreshWorkspaceState(apiRepository);
     sessionStorage.removeItem('patrimoine_invite_code');
     setPendingInviteCode(null);
     showToast(
@@ -542,8 +839,9 @@ function MainFinanceTracker() {
   };
 
   const handleJoinFamily = async (inviteCode: string) => {
+    if (!isApprovedUser) return;
     const res = await api.joinFamily(inviteCode);
-    await refreshWorkspaceState();
+    await refreshWorkspaceState(apiRepository);
     sessionStorage.removeItem('patrimoine_invite_code');
     setPendingInviteCode(null);
     if (window.location.search.includes('invite=')) {
@@ -553,9 +851,10 @@ function MainFinanceTracker() {
   };
 
   const handleLeaveFamily = async () => {
+    if (!isApprovedUser) return;
     try {
       const res = await api.leaveFamily();
-      await refreshWorkspaceState();
+      await refreshWorkspaceState(apiRepository);
       setWorkspaceView('personal');
       showToast(
         res.familyName
@@ -574,9 +873,10 @@ function MainFinanceTracker() {
     status: ApprovalStatus,
     role: UserRole
   ) => {
+    if (!isApprovedUser) return;
     try {
       await api.adminUpdateUser(targetUid, status, role);
-      await refreshWorkspaceState();
+      await refreshWorkspaceState(apiRepository);
       showToast(`Updated user access (${status.toUpperCase()} · ${role.toUpperCase()}).`);
     } catch (error) {
       setErrorBanner(
@@ -586,43 +886,43 @@ function MainFinanceTracker() {
   };
 
   const handleUpdateDisplayName = async (displayName: string) => {
+    if (!isApprovedUser) return;
     const res = await api.updateProfile({ displayName });
     setUserProfile(res.user);
-    await refreshWorkspaceState();
+    await refreshWorkspaceState(apiRepository);
     showToast('Display name updated.');
   };
 
   const handleUpdateEmail = async (email: string, currentPassword?: string) => {
+    if (!isApprovedUser) return;
     const res = await api.updateEmail({
       email,
       ...(currentPassword !== undefined ? { currentPassword } : {}),
     });
     setUserProfile(res.user);
-    await refreshWorkspaceState();
+    await refreshWorkspaceState(apiRepository);
     showToast('Email address updated.');
   };
 
   const handleUpdatePassword = async (newPassword: string, currentPassword?: string) => {
+    if (!isApprovedUser) return;
     const res = await api.updatePassword({
       newPassword,
       ...(currentPassword !== undefined ? { currentPassword } : {}),
     });
     setUserProfile(res.user);
-    await refreshWorkspaceState();
+    await refreshWorkspaceState(apiRepository);
     showToast('Password updated. Other active sessions were signed out.');
   };
 
   const handleDeleteUserAccount = async () => {
+    if (!isApprovedUser) return;
     await api.deleteUserAccount();
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = null;
-    }
+    localRepository.clearGuestData();
     setUserProfile(null);
     resetCollections();
-    setActiveSection('overview');
-    setErrorBanner(null);
-    setToastMessage(null);
+    resetTransientUiState();
+    refreshGuestSummary();
   };
 
   // =========================================================================
@@ -642,24 +942,11 @@ function MainFinanceTracker() {
     );
   }
 
-  if (!userProfile) {
-    return (
-      <AuthScreen
-        pendingInviteCode={pendingInviteCode}
-        onAuthSuccess={(user) => {
-          setUserProfile(user);
-          if (user.status === 'approved') {
-            void refreshWorkspaceState();
-          }
-        }}
-      />
-    );
-  }
-
-  if (userProfile.status !== 'approved') {
+  if (userProfile && userProfile.status !== 'approved') {
     return (
       <ApprovalGateScreen
         profile={userProfile}
+        guestSummary={guestSummary}
         onRefreshProfile={bootstrapSession}
         onSignOut={handleSignOut}
       />
@@ -668,7 +955,7 @@ function MainFinanceTracker() {
 
   const pendingApprovalsCount = allUsers.filter((u) => u.status === 'pending').length;
   const isSoleAdminWithOtherUsers =
-    userProfile.role === 'admin' &&
+    userProfile?.role === 'admin' &&
     allUsers.length > 1 &&
     allUsers.filter((u) => u.role === 'admin' && u.status === 'approved').length <= 1;
 
@@ -734,7 +1021,7 @@ function MainFinanceTracker() {
           >
             User Panel
           </button>
-          {userProfile.role === 'admin' && (
+          {userProfile?.role === 'admin' && (
             <button
               type="button"
               onClick={() => setActiveSection('admin')}
@@ -759,7 +1046,7 @@ function MainFinanceTracker() {
               if (mutableAccounts.length === 0) {
                 setEditingAccount(null);
                 setAccountModalDefaultScope(
-                  effectiveWorkspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
+                  effectiveWorkspaceView === 'family' && hasFamily ? 'family' : 'personal'
                 );
                 setAccountModalOpen(true);
               } else {
@@ -816,7 +1103,7 @@ function MainFinanceTracker() {
         >
           User Panel
         </button>
-        {userProfile.role === 'admin' && (
+        {userProfile?.role === 'admin' && (
           <button
             type="button"
             onClick={() => setActiveSection('admin')}
@@ -828,6 +1115,23 @@ function MainFinanceTracker() {
           </button>
         )}
       </div>
+
+      {/* Guest Mode Banner (unauthenticated) or Sync Status Banner (approved user) */}
+      {isGuestMode && (
+        <GuestModeBanner
+          guestSummary={guestSummary}
+          onOpenAuth={(mode) => openAuthModal(mode)}
+        />
+      )}
+      {isApprovedUser && (
+        <SyncStatusBanner
+          status={syncStatus}
+          errorMessage={syncErrorMessage}
+          guestSummary={guestSummary}
+          onRetrySync={syncGuestDataIfPresent}
+          onDiscardLocalData={handleDiscardLocalGuestData}
+        />
+      )}
 
       {/* Toast Feedback Banner */}
       {toastMessage && (
@@ -900,27 +1204,32 @@ function MainFinanceTracker() {
             <div className="hidden sm:block h-8 w-px bg-[#E5E0D8] mx-1" />
 
             <div className="text-xs text-[#57534E] space-y-0.5">
-              <div>
-                Signed in as{' '}
-                <button
-                  type="button"
-                  onClick={() => setActiveSection('profile')}
-                  title="Open User Panel"
-                  className="font-medium text-[#18181B] hover:underline cursor-pointer"
-                >
-                  {userProfile.displayName}
-                </button>
-                <span> · </span>
-                <span className="font-mono">{userProfile.email}</span>
-              </div>
+              {isGuestMode ? (
+                <div>
+                  <span className="font-medium text-[#18181B]">Guest Mode</span>
+                  <span> · Saved locally in this browser</span>
+                </div>
+              ) : (
+                <div>
+                  Signed in as{' '}
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('profile')}
+                    title="Open User Panel"
+                    className="font-medium text-[#18181B] hover:underline cursor-pointer"
+                  >
+                    {userProfile.displayName}
+                  </button>
+                  <span> · </span>
+                  <span className="font-mono">{userProfile.email}</span>
+                </div>
+              )}
               <div>
                 <span>Personal: {formatEUR(metrics.personalTotal)}</span>
                 {hasFamily && (
                   <>
                     <span> · </span>
-                    <span>
-                      Family: {formatEUR(metrics.familyTotal)}
-                    </span>
+                    <span>Family: {formatEUR(metrics.familyTotal)}</span>
                   </>
                 )}
               </div>
@@ -933,7 +1242,7 @@ function MainFinanceTracker() {
               onClick={() => {
                 setEditingAccount(null);
                 setAccountModalDefaultScope(
-                  effectiveWorkspaceView === 'family' && userProfile.familyId ? 'family' : 'personal'
+                  effectiveWorkspaceView === 'family' && hasFamily ? 'family' : 'personal'
                 );
                 setAccountModalOpen(true);
               }}
@@ -958,45 +1267,68 @@ function MainFinanceTracker() {
               <span>Transfer EUR</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                void handleSignOut();
-              }}
-              className="px-3 py-2 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#57534E] hover:text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
-            </button>
+            {isGuestMode ? (
+              <button
+                type="button"
+                onClick={() => openAuthModal('signin')}
+                className="px-3.5 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In / Sync</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  void handleSignOut();
+                }}
+                className="px-3 py-2 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#57534E] hover:text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign Out</span>
+              </button>
+            )}
           </div>
         </section>
 
         {/* Pending Invite Banner if user opened an invite link */}
-        {pendingInviteCode && !userProfile.familyId && (
+        {pendingInviteCode && !hasFamily && (
           <section className="bg-[#F3F0EA] border border-[#0F5338] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="text-xs text-[#18181B]">
               You opened a Family invitation link for code{' '}
               <span className="font-mono font-semibold text-[#0F5338]">{pendingInviteCode}</span>.
-              Join now to access shared family accounts.
+              {isGuestMode
+                ? ' Sign in or create an account to join this shared Family workspace.'
+                : ' Join now to access shared family accounts.'}
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await handleJoinFamily(pendingInviteCode);
-                  } catch (error) {
-                    setErrorBanner(
-                      error instanceof Error
-                        ? error.message
-                        : 'Could not join Family workspace.'
-                    );
-                  }
-                }}
-                className="px-3 py-1.5 bg-[#0F5338] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
-              >
-                Join Family {pendingInviteCode}
-              </button>
+              {isGuestMode ? (
+                <button
+                  type="button"
+                  onClick={() => openAuthModal('signup')}
+                  className="px-3 py-1.5 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  Sign In / Create Account
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await handleJoinFamily(pendingInviteCode);
+                    } catch (error) {
+                      setErrorBanner(
+                        error instanceof Error
+                          ? error.message
+                          : 'Could not join Family workspace.'
+                      );
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-[#0F5338] text-white text-xs font-medium cursor-pointer whitespace-nowrap"
+                >
+                  Join Family {pendingInviteCode}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -1102,7 +1434,7 @@ function MainFinanceTracker() {
                       onClick={() => {
                         setEditingAccount(null);
                         setAccountModalDefaultScope(
-                          effectiveWorkspaceView === 'family' && userProfile.familyId
+                          effectiveWorkspaceView === 'family' && hasFamily
                             ? 'family'
                             : 'personal'
                         );
@@ -1118,11 +1450,11 @@ function MainFinanceTracker() {
                   {visibleAccounts.length === 0 ? (
                     <div className="py-10 text-center">
                       <p className="text-sm text-[#57534E] mb-4">
-                        {effectiveWorkspaceView === 'family' && !userProfile.familyId
+                        {effectiveWorkspaceView === 'family' && !hasFamily
                           ? 'You have not joined a Family workspace yet.'
                           : 'No EUR accounts exist in this view yet.'}
                       </p>
-                      {effectiveWorkspaceView === 'family' && !userProfile.familyId ? (
+                      {effectiveWorkspaceView === 'family' && !hasFamily ? (
                         <button
                           type="button"
                           onClick={() => setActiveSection('family')}
@@ -1136,7 +1468,7 @@ function MainFinanceTracker() {
                           onClick={() => {
                             setEditingAccount(null);
                             setAccountModalDefaultScope(
-                              effectiveWorkspaceView === 'family' && userProfile.familyId
+                              effectiveWorkspaceView === 'family' && hasFamily
                                 ? 'family'
                                 : 'personal'
                             );
@@ -1152,7 +1484,10 @@ function MainFinanceTracker() {
                     <div className="divide-y divide-[#E5E0D8]">
                       {visibleAccounts.map((acc) => {
                         const isMutable = canMutateAccount(acc);
-                        const isOwnPersonal = acc.scope === 'personal' && acc.ownerId === userProfile.uid;
+                        const isOwnPersonal =
+                          isApprovedUser &&
+                          acc.scope === 'personal' &&
+                          acc.ownerId === userProfile?.uid;
                         const isSharedPersonal = acc.scope === 'personal' && Boolean(acc.visibleToFamily);
                         const sharePct =
                           metrics.totalBalance > 0 && acc.balance > 0
@@ -1202,10 +1537,10 @@ function MainFinanceTracker() {
                                       type="button"
                                       role="switch"
                                       aria-checked={isSharedPersonal}
-                                      disabled={!userProfile.familyId || togglingAccountId === acc.id}
+                                      disabled={!hasFamily || togglingAccountId === acc.id}
                                       onClick={() => handleToggleAccountFamilyVisibility(acc)}
                                       title={
-                                        userProfile.familyId
+                                        hasFamily
                                           ? 'Toggle view-only visibility in your Family workspace'
                                           : 'Join or create a Family workspace first'
                                       }
@@ -1223,7 +1558,7 @@ function MainFinanceTracker() {
                                     <span className="text-xs text-[#57534E]">
                                       {togglingAccountId === acc.id
                                         ? 'Updating...'
-                                        : !userProfile.familyId
+                                        : !hasFamily
                                         ? 'Private (Join Family to share)'
                                         : isSharedPersonal
                                         ? 'Visible to Family'
@@ -1391,7 +1726,7 @@ function MainFinanceTracker() {
                                 <span>{entry.accountName}</span>
                                 <span> · </span>
                                 <span className="capitalize">
-                                  {entry.scope === 'personal' && entry.ownerId !== userProfile.uid
+                                  {entry.scope === 'personal' && entry.ownerId !== activeOwnerId
                                     ? `Shared by ${entry.createdByName} · View-Only`
                                     : !isEditable
                                     ? `${entry.scope} · Managed by ${entry.createdByName}`
@@ -1493,7 +1828,7 @@ function MainFinanceTracker() {
                     onClick={() => {
                       setEditingAccount(null);
                       setAccountModalDefaultScope(
-                        effectiveWorkspaceView === 'family' && userProfile.familyId
+                        effectiveWorkspaceView === 'family' && hasFamily
                           ? 'family'
                           : 'personal'
                       );
@@ -1527,7 +1862,10 @@ function MainFinanceTracker() {
                     <tbody className="divide-y divide-[#E5E0D8] text-sm">
                       {visibleAccounts.map((acc) => {
                         const isMutable = canMutateAccount(acc);
-                        const isOwnPersonal = acc.scope === 'personal' && acc.ownerId === userProfile.uid;
+                        const isOwnPersonal =
+                          isApprovedUser &&
+                          acc.scope === 'personal' &&
+                          acc.ownerId === userProfile?.uid;
                         const isSharedPersonal = acc.scope === 'personal' && Boolean(acc.visibleToFamily);
                         return (
                           <tr key={acc.id} className="hover:bg-[#FAF8F5] transition-colors">
@@ -1548,16 +1886,18 @@ function MainFinanceTracker() {
                               </span>
                             </td>
                             <td className="py-3.5 px-4 text-xs">
-                              {isOwnPersonal ? (
+                              {isGuestMode ? (
+                                <span className="text-[#57534E]">Local Only (Guest)</span>
+                              ) : isOwnPersonal ? (
                                 <div className="inline-flex items-center gap-2.5">
                                   <button
                                     type="button"
                                     role="switch"
                                     aria-checked={isSharedPersonal}
-                                    disabled={!userProfile.familyId || togglingAccountId === acc.id}
+                                    disabled={!hasFamily || togglingAccountId === acc.id}
                                     onClick={() => handleToggleAccountFamilyVisibility(acc)}
                                     title={
-                                      userProfile.familyId
+                                      hasFamily
                                         ? 'Toggle view-only visibility in your Family workspace'
                                         : 'Join or create a Family workspace first'
                                     }
@@ -1581,7 +1921,7 @@ function MainFinanceTracker() {
                                   >
                                     {togglingAccountId === acc.id
                                       ? 'Updating...'
-                                      : !userProfile.familyId
+                                      : !hasFamily
                                       ? 'Private (No Family)'
                                       : isSharedPersonal
                                       ? 'Visible to Family'
@@ -1772,7 +2112,7 @@ function MainFinanceTracker() {
                               </span>
                               <span className="text-[#57534E]"> · </span>
                               <span className="text-[#57534E] capitalize">
-                                {entry.scope === 'personal' && entry.ownerId !== userProfile.uid
+                                {entry.scope === 'personal' && entry.ownerId !== activeOwnerId
                                   ? 'Shared Personal (View-Only)'
                                   : !isEditable
                                   ? `${entry.scope} (Owner-Managed Transfer)`
@@ -1845,38 +2185,52 @@ function MainFinanceTracker() {
         )}
 
         {/* SECTION 3: FAMILY WORKSPACE */}
-        {activeSection === 'family' && (
-          <FamilyWorkspaceSection
-            profile={userProfile}
-            family={familyWorkspace}
-            familyAccounts={familyVisibleAccounts}
-            pendingInviteCode={pendingInviteCode}
-            onCreateFamily={handleCreateFamily}
-            onJoinFamily={handleJoinFamily}
-            onLeaveFamily={handleLeaveFamily}
-            onOpenNewFamilyAccount={() => {
-              setEditingAccount(null);
-              setAccountModalDefaultScope('family');
-              setAccountModalOpen(true);
-            }}
-          />
-        )}
+        {activeSection === 'family' &&
+          (isApprovedUser && userProfile ? (
+            <FamilyWorkspaceSection
+              profile={userProfile}
+              family={familyWorkspace}
+              familyAccounts={familyVisibleAccounts}
+              pendingInviteCode={pendingInviteCode}
+              onCreateFamily={handleCreateFamily}
+              onJoinFamily={handleJoinFamily}
+              onLeaveFamily={handleLeaveFamily}
+              onOpenNewFamilyAccount={() => {
+                setEditingAccount(null);
+                setAccountModalDefaultScope('family');
+                setAccountModalOpen(true);
+              }}
+            />
+          ) : (
+            <GuestFamilyPromptSection
+              pendingInviteCode={pendingInviteCode}
+              guestSummary={guestSummary}
+              onOpenAuth={(mode) => openAuthModal(mode)}
+            />
+          ))}
 
         {/* SECTION 4: USER PANEL */}
-        {activeSection === 'profile' && (
-          <UserPanelSection
-            profile={userProfile}
-            family={familyWorkspace}
-            isSoleAdminWithOtherUsers={isSoleAdminWithOtherUsers}
-            onUpdateDisplayName={handleUpdateDisplayName}
-            onUpdateEmail={handleUpdateEmail}
-            onUpdatePassword={handleUpdatePassword}
-            onDeleteAccount={handleDeleteUserAccount}
-          />
-        )}
+        {activeSection === 'profile' &&
+          (isApprovedUser && userProfile ? (
+            <UserPanelSection
+              profile={userProfile}
+              family={familyWorkspace}
+              isSoleAdminWithOtherUsers={isSoleAdminWithOtherUsers}
+              onUpdateDisplayName={handleUpdateDisplayName}
+              onUpdateEmail={handleUpdateEmail}
+              onUpdatePassword={handleUpdatePassword}
+              onDeleteAccount={handleDeleteUserAccount}
+            />
+          ) : (
+            <GuestUserPanelSection
+              guestSummary={guestSummary}
+              onOpenAuth={(mode) => openAuthModal(mode)}
+              onRequestClearGuestData={() => setClearGuestConfirmOpen(true)}
+            />
+          ))}
 
         {/* SECTION 5: ADMIN APPROVAL PANEL */}
-        {activeSection === 'admin' && userProfile.role === 'admin' && (
+        {activeSection === 'admin' && userProfile?.role === 'admin' && (
           <AdminApprovalSection
             currentAdmin={userProfile}
             users={allUsers}
@@ -1889,13 +2243,23 @@ function MainFinanceTracker() {
       <footer className="w-full border-t border-[#E5E0D8] bg-white px-6 py-4 mt-12">
         <div className="max-w-[1360px] mx-auto flex flex-col sm:flex-row items-center justify-between text-xs text-[#57534E] gap-2">
           <span>Patrimoine EUR · Personal &amp; Family Wealth Ledger (EUR €)</span>
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#0F5338]" />
-            <span>
-              Role: <strong className="capitalize text-[#18181B]">{userProfile.role}</strong> ·
-              Status: <strong className="capitalize text-[#15803D]">{userProfile.status}</strong>
+          {isGuestMode ? (
+            <span className="inline-flex items-center gap-1.5">
+              <HardDrive className="w-3.5 h-3.5 text-[#0F5338]" />
+              <span>
+                Mode: <strong className="text-[#18181B]">Guest (Local Storage)</strong>
+              </span>
             </span>
-          </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#0F5338]" />
+              <span>
+                Role: <strong className="capitalize text-[#18181B]">{userProfile.role}</strong> ·
+                Status:{' '}
+                <strong className="capitalize text-[#15803D]">{userProfile.status}</strong>
+              </span>
+            </span>
+          )}
         </div>
       </footer>
 
@@ -1909,7 +2273,7 @@ function MainFinanceTracker() {
         onSave={handleSaveAccount}
         editingAccount={editingAccount}
         defaultScope={accountModalDefaultScope}
-        hasFamily={Boolean(userProfile.familyId)}
+        hasFamily={hasFamily}
       />
 
       <EntryModal
@@ -1965,6 +2329,34 @@ function MainFinanceTracker() {
           }
         }}
       />
+
+      <ConfirmDeleteModal
+        isOpen={clearGuestConfirmOpen}
+        title="Clear All Local Guest Data?"
+        description={`This will permanently remove all ${guestSummary.accountCount} local account${
+          guestSummary.accountCount === 1 ? '' : 's'
+        } and ${guestSummary.entryCount} ledger entr${
+          guestSummary.entryCount === 1 ? 'y' : 'ies'
+        } (${formatEUR(guestSummary.totalBalance)}) stored in this browser. This action cannot be undone.`}
+        confirmLabel="Clear Local Data"
+        onClose={() => setClearGuestConfirmOpen(false)}
+        onConfirm={handleClearGuestData}
+      />
+
+      {isGuestMode && (
+        <AuthModal
+          isOpen={authModalOpen}
+          initialMode={authModalMode}
+          pendingInviteCode={pendingInviteCode || undefined}
+          guestSummary={guestSummary}
+          initialError={authModalInitialError}
+          onClose={() => {
+            setAuthModalOpen(false);
+            setAuthModalInitialError(undefined);
+          }}
+          onAuthSuccess={handleAuthSuccess}
+        />
+      )}
     </div>
   );
 }
