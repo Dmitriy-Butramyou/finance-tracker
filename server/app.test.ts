@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import test from 'node:test';
 import { createApp } from '../dist-server/server/app.js';
+import { createSession, SESSION_COOKIE_NAME } from '../dist-server/server/auth.js';
 import { createPool, runMigrations } from '../dist-server/server/db.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -238,6 +241,619 @@ test(
       const bobAfterAliceLeaves = await apiCall(baseUrl, '/api/state', { cookie: memberCookie });
       assert.equal(bobAfterAliceLeaves.body.sharedPersonalAccounts.length, 0);
       assert.deepEqual(bobAfterAliceLeaves.body.family.memberIds, [memberUid]);
+    } finally {
+      server.close();
+      await pool.end();
+    }
+  }
+);
+
+test(
+  'User Panel profile/email/password updates, OAuth-only flow, session rotation, and account deletion invariants',
+  { skip: !DATABASE_URL && 'DATABASE_URL not set; skipping PostgreSQL integration test' },
+  async () => {
+    const pool = createPool(DATABASE_URL);
+    await runMigrations(pool);
+
+    // Verify 002_user_account_deletion.sql is idempotent if re-executed directly
+    const mig002Sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'server/migrations/002_user_account_deletion.sql'),
+      'utf8'
+    );
+    await pool.query(mig002Sql);
+
+    await pool.query(
+      'TRUNCATE entries, accounts, family_members, families, sessions, users RESTART IDENTITY CASCADE'
+    );
+
+    const app = createApp(pool);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. Tightened email validation on registration
+      const badEmailReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'not-a-valid-email@nodot', password: 'password123', displayName: 'Invalid' },
+      });
+      assert.equal(badEmailReg.status, 400);
+
+      // Register Alice (bootstrapped Admin) and Bob (pending -> approved)
+      const aliceReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'alice@family.eu', password: 'password123', displayName: 'Alice Original' },
+      });
+      assert.equal(aliceReg.status, 201);
+      assert.equal(aliceReg.body.user.hasPassword, true);
+      assert.equal(aliceReg.body.user.hasGoogle, false);
+      const aliceUid = aliceReg.body.user.uid as string;
+      let aliceCookie = aliceReg.cookie!;
+
+      const bobReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'bob@family.eu', password: 'bobpassword123', displayName: 'Bob Member' },
+      });
+      assert.equal(bobReg.status, 201);
+      const bobUid = bobReg.body.user.uid as string;
+      const bobCookie = bobReg.cookie!;
+
+      const approveBob = await apiCall(baseUrl, `/api/admin/users/${bobUid}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'approved', role: 'user' },
+      });
+      assert.equal(approveBob.status, 200);
+
+      // 2. CSRF & Auth checks on User Panel endpoints
+      const csrfProfile = await apiCall(baseUrl, '/api/user/profile', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        skipCsrf: true,
+        body: { displayName: 'Blocked' },
+      });
+      assert.equal(csrfProfile.status, 403);
+
+      const csrfDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: aliceCookie,
+        skipCsrf: true,
+      });
+      assert.equal(csrfDelete.status, 403);
+
+      const unauthProfile = await apiCall(baseUrl, '/api/user/profile', {
+        method: 'PATCH',
+        body: { displayName: 'No Cookie' },
+      });
+      assert.equal(unauthProfile.status, 401);
+
+      const unauthDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+      });
+      assert.equal(unauthDelete.status, 401);
+
+      // 3. Setup family, accounts, and entries to verify live display name updates & deletion survival
+      const famCreate = await apiCall(baseUrl, '/api/families', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'Beaumont Family' },
+      });
+      assert.equal(famCreate.status, 201);
+      const inviteCode = famCreate.body.family.inviteCode as string;
+
+      const bobJoin = await apiCall(baseUrl, '/api/families/join', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { inviteCode },
+      });
+      assert.equal(bobJoin.status, 200);
+
+      const alicePrivate = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'Alice Private', category: 'bank', scope: 'personal', initialBalance: 1000, visibleToFamily: false },
+      });
+      assert.equal(alicePrivate.status, 201);
+
+      const aliceShared = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'Alice Shared', category: 'savings', scope: 'personal', initialBalance: 500, visibleToFamily: true },
+      });
+      assert.equal(aliceShared.status, 201);
+
+      const famAcc = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'Family Vault', category: 'bank', scope: 'family', initialBalance: 200, visibleToFamily: false },
+      });
+      assert.equal(famAcc.status, 201);
+
+      const famDeposit = await apiCall(baseUrl, '/api/entries', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          accountId: famAcc.body.account.id,
+          type: 'deposit',
+          amount: 50,
+          date: '2026-12-09',
+          note: 'Groceries refund',
+        },
+      });
+      assert.equal(famDeposit.status, 201);
+
+      // Cross-workspace transfer: Alice Shared (€500 -> €350) -> Family Vault (€250 -> €400)
+      const crossTransfer = await apiCall(baseUrl, '/api/transfers', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          fromAccountId: aliceShared.body.account.id,
+          toAccountId: famAcc.body.account.id,
+          amount: 150,
+          date: '2026-12-10',
+          note: 'Monthly contribution',
+        },
+      });
+      assert.equal(crossTransfer.status, 201);
+
+      // 4. Display Name Update (PATCH /api/user/profile)
+      const emptyName = await apiCall(baseUrl, '/api/user/profile', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { displayName: '   ' },
+      });
+      assert.equal(emptyName.status, 400);
+
+      const longName = await apiCall(baseUrl, '/api/user/profile', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { displayName: 'A'.repeat(101) },
+      });
+      assert.equal(longName.status, 400);
+
+      const nameUpdate = await apiCall(baseUrl, '/api/user/profile', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { displayName: 'Alice Beaumont' },
+      });
+      assert.equal(nameUpdate.status, 200);
+      assert.equal(nameUpdate.body.user.displayName, 'Alice Beaumont');
+
+      const meAfterName = await apiCall(baseUrl, '/api/auth/me', { cookie: aliceCookie });
+      assert.equal(meAfterName.body.user.displayName, 'Alice Beaumont');
+
+      const stateAfterName = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+      assert.ok(stateAfterName.body.family.memberNames.includes('Alice Beaumont'));
+      assert.ok(
+        stateAfterName.body.familyEntries.every(
+          (e: Record<string, unknown>) => e.createdByName === 'Alice Beaumont'
+        )
+      );
+
+      // 5. Email Update (PATCH /api/user/email) + Session Rotation + Case-Insensitive Uniqueness
+      const aliceSecondLogin = await apiCall(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'alice@family.eu', password: 'password123' },
+      });
+      assert.equal(aliceSecondLogin.status, 200);
+      const aliceStaleCookie = aliceSecondLogin.cookie!;
+
+      const emailBadFormat = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { email: 'not-valid', currentPassword: 'password123' },
+      });
+      assert.equal(emailBadFormat.status, 400);
+
+      const emailSame = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { email: 'ALICE@FAMILY.EU', currentPassword: 'password123' },
+      });
+      assert.equal(emailSame.status, 400);
+
+      const emailMissingPw = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { email: 'alice.new@family.eu' },
+      });
+      assert.equal(emailMissingPw.status, 400);
+
+      const emailWrongPw = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { email: 'alice.new@family.eu', currentPassword: 'wrongpassword' },
+      });
+      assert.equal(emailWrongPw.status, 400);
+
+      const emailDup = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { email: 'BOB@FAMILY.EU', currentPassword: 'password123' },
+      });
+      assert.equal(emailDup.status, 409);
+
+      const emailOk = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { email: 'Alice.New@Family.EU', currentPassword: 'password123' },
+      });
+      assert.equal(emailOk.status, 200);
+      assert.equal(emailOk.body.user.email, 'alice.new@family.eu');
+      assert.ok(emailOk.cookie);
+      const alicePreEmailCookie = aliceCookie;
+      aliceCookie = emailOk.cookie;
+
+      // Old session cookies must be invalidated immediately
+      const oldEmailSessionCheck = await apiCall(baseUrl, '/api/state', {
+        cookie: alicePreEmailCookie,
+      });
+      assert.equal(oldEmailSessionCheck.status, 401);
+
+      const staleEmailSessionCheck = await apiCall(baseUrl, '/api/state', {
+        cookie: aliceStaleCookie,
+      });
+      assert.equal(staleEmailSessionCheck.status, 401);
+
+      // Login works with new email, fails with old email
+      const loginOldEmail = await apiCall(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'alice@family.eu', password: 'password123' },
+      });
+      assert.equal(loginOldEmail.status, 401);
+
+      const loginNewEmail = await apiCall(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'alice.new@family.eu', password: 'password123' },
+      });
+      assert.equal(loginNewEmail.status, 200);
+      const aliceOtherSession = loginNewEmail.cookie!;
+
+      // 6. Password Update (PATCH /api/user/password) + Session Rotation
+      const pwShort = await apiCall(baseUrl, '/api/user/password', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { currentPassword: 'password123', newPassword: 'short' },
+      });
+      assert.equal(pwShort.status, 400);
+
+      const pwWrongCurrent = await apiCall(baseUrl, '/api/user/password', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { currentPassword: 'wrongpassword', newPassword: 'newpassword456' },
+      });
+      assert.equal(pwWrongCurrent.status, 400);
+
+      const pwIdentical = await apiCall(baseUrl, '/api/user/password', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { currentPassword: 'password123', newPassword: 'password123' },
+      });
+      assert.equal(pwIdentical.status, 400);
+
+      const pwOk = await apiCall(baseUrl, '/api/user/password', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { currentPassword: 'password123', newPassword: 'newpassword456' },
+      });
+      assert.equal(pwOk.status, 200);
+      assert.equal(pwOk.body.ok, true);
+      assert.equal(pwOk.body.user.hasPassword, true);
+      assert.ok(pwOk.cookie);
+      const alicePrePwCookie = aliceCookie;
+      aliceCookie = pwOk.cookie;
+
+      // Prior sessions invalidated
+      assert.equal(
+        (await apiCall(baseUrl, '/api/state', { cookie: alicePrePwCookie })).status,
+        401
+      );
+      assert.equal(
+        (await apiCall(baseUrl, '/api/state', { cookie: aliceOtherSession })).status,
+        401
+      );
+
+      // Old password fails, new password succeeds
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { email: 'alice.new@family.eu', password: 'password123' },
+          })
+        ).status,
+        401
+      );
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/auth/login', {
+            method: 'POST',
+            body: { email: 'alice.new@family.eu', password: 'newpassword456' },
+          })
+        ).status,
+        200
+      );
+
+      // 7. Google OAuth-only user (password_hash = NULL, google_sub = 'g_123')
+      const oauthUid = 'usr_oauth_test_1';
+      await pool.query(
+        `INSERT INTO users (uid, email, password_hash, google_sub, display_name, role, status)
+         VALUES ($1, $2, NULL, $3, $4, 'user', 'approved')`,
+        [oauthUid, 'oauth@family.eu', 'g_123', 'OAuth User']
+      );
+      const oauthRawToken = await createSession(pool, oauthUid);
+      let oauthCookie = `${SESSION_COOKIE_NAME}=${oauthRawToken}`;
+
+      const oauthMe = await apiCall(baseUrl, '/api/auth/me', { cookie: oauthCookie });
+      assert.equal(oauthMe.status, 200);
+      assert.equal(oauthMe.body.user.hasPassword, false);
+      assert.equal(oauthMe.body.user.hasGoogle, true);
+
+      // Update email without currentPassword
+      const oauthEmailUpd = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: oauthCookie,
+        body: { email: 'oauth.updated@family.eu' },
+      });
+      assert.equal(oauthEmailUpd.status, 200);
+      assert.equal(oauthEmailUpd.body.user.email, 'oauth.updated@family.eu');
+      assert.ok(oauthEmailUpd.cookie);
+      oauthCookie = oauthEmailUpd.cookie;
+
+      // Set initial password without currentPassword
+      const oauthSetPw = await apiCall(baseUrl, '/api/user/password', {
+        method: 'PATCH',
+        cookie: oauthCookie,
+        body: { newPassword: 'oauthpassword99' },
+      });
+      assert.equal(oauthSetPw.status, 200);
+      assert.equal(oauthSetPw.body.user.hasPassword, true);
+      assert.equal(oauthSetPw.body.user.hasGoogle, true);
+      assert.ok(oauthSetPw.cookie);
+      oauthCookie = oauthSetPw.cookie;
+
+      // Now requires currentPassword for future changes
+      const oauthEmailNeedsPw = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: oauthCookie,
+        body: { email: 'oauth.third@family.eu' },
+      });
+      assert.equal(oauthEmailNeedsPw.status, 400);
+
+      // OAuth user can now also sign in with email+password
+      const oauthLogin = await apiCall(baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: { email: 'oauth.updated@family.eu', password: 'oauthpassword99' },
+      });
+      assert.equal(oauthLogin.status, 200);
+
+      // Delete OAuth user (not in any family) -> clean removal
+      const oauthDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: oauthCookie,
+      });
+      assert.equal(oauthDelete.status, 200);
+      assert.equal(oauthDelete.body.ok, true);
+      assert.equal(oauthDelete.body.deletedFamily, false);
+
+      // 8. Sole-Admin Guard: Alice cannot delete herself while Bob exists and is not an approved admin
+      const soleAdminBlocked = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: aliceCookie,
+      });
+      assert.equal(soleAdminBlocked.status, 409);
+
+      // Promote Bob to approved Admin
+      const promoteBob = await apiCall(baseUrl, `/api/admin/users/${bobUid}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'approved', role: 'admin' },
+      });
+      assert.equal(promoteBob.status, 200);
+
+      // 9. Multi-Member Family Preservation when Alice (creator + cross-workspace transfer owner) deletes account
+      const aliceDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: aliceCookie,
+      });
+      assert.equal(aliceDelete.status, 200);
+      assert.equal(aliceDelete.body.ok, true);
+      assert.equal(aliceDelete.body.deletedFamily, false);
+
+      // Alice's session is invalidated
+      const aliceMeAfterDelete = await apiCall(baseUrl, '/api/auth/me', { cookie: aliceCookie });
+      assert.equal(aliceMeAfterDelete.status, 200);
+      assert.equal(aliceMeAfterDelete.body.user, null);
+
+      // Alice's user row & personal accounts are gone
+      const aliceDbCheck = await pool.query('SELECT COUNT(*)::int AS cnt FROM users WHERE uid = $1', [
+        aliceUid,
+      ]);
+      assert.equal(aliceDbCheck.rows[0].cnt, 0);
+      const aliceAccCheck = await pool.query(
+        'SELECT COUNT(*)::int AS cnt FROM accounts WHERE owner_id = $1',
+        [aliceUid]
+      );
+      assert.equal(aliceAccCheck.rows[0].cnt, 0);
+
+      // Bob's state shows family intact with exact €400 balance, 'Former Member' attribution, and editable surviving transfer leg
+      const bobState = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobState.status, 200);
+      assert.ok(bobState.body.family);
+      assert.deepEqual(bobState.body.family.memberIds, [bobUid]);
+      assert.equal(bobState.body.family.createdBy, bobUid);
+      assert.equal(bobState.body.sharedPersonalAccounts.length, 0);
+      assert.equal(bobState.body.familyAccounts.length, 1);
+      assert.equal(bobState.body.familyAccounts[0].name, 'Family Vault');
+      assert.equal(bobState.body.familyAccounts[0].balance, 400);
+      assert.equal(bobState.body.familyAccounts[0].ownerId, bobUid);
+      assert.equal(bobState.body.familyEntries.length, 3);
+      assert.ok(
+        bobState.body.familyEntries.every(
+          (e: Record<string, unknown>) => e.createdByName === 'Former Member' && e.createdByUid === ''
+        )
+      );
+
+      const survivingTransfer = bobState.body.familyEntries.find(
+        (e: Record<string, unknown>) => e.isTransfer === true
+      );
+      assert.ok(survivingTransfer);
+      assert.equal(survivingTransfer.amount, 150);
+      assert.equal(survivingTransfer.counterpartyAccountId, '');
+      assert.equal(survivingTransfer.counterpartyAccountName, 'Alice Shared');
+
+      // Bob can now edit & delete the surviving cross-workspace transfer leg cleanly
+      const bobEditTransfer = await apiCall(baseUrl, `/api/entries/${survivingTransfer.id}`, {
+        method: 'PATCH',
+        cookie: bobCookie,
+        body: { amount: 175, date: '2026-12-10', note: 'Adjusted contribution' },
+      });
+      assert.equal(bobEditTransfer.status, 200);
+
+      const bobAfterEdit = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobAfterEdit.body.familyAccounts[0].balance, 425);
+
+      const bobDeleteTransfer = await apiCall(baseUrl, `/api/entries/${survivingTransfer.id}`, {
+        method: 'DELETE',
+        cookie: bobCookie,
+      });
+      assert.equal(bobDeleteTransfer.status, 200);
+
+      const bobAfterDeleteEntry = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobAfterDeleteEntry.body.familyAccounts[0].balance, 250);
+
+      // 10. Previously-left family creator deletes account -> surviving family still preserved cleanly
+      const claraReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'clara@family.eu', password: 'clarapassword123', displayName: 'Clara Creator' },
+      });
+      assert.equal(claraReg.status, 201);
+      const claraUid = claraReg.body.user.uid as string;
+      const claraCookie = claraReg.cookie!;
+
+      const daveReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'dave@family.eu', password: 'davepassword123', displayName: 'Dave Stayer' },
+      });
+      assert.equal(daveReg.status, 201);
+      const daveUid = daveReg.body.user.uid as string;
+      const daveCookie = daveReg.cookie!;
+
+      await apiCall(baseUrl, `/api/admin/users/${claraUid}`, {
+        method: 'PATCH',
+        cookie: bobCookie,
+        body: { status: 'approved', role: 'user' },
+      });
+      await apiCall(baseUrl, `/api/admin/users/${daveUid}`, {
+        method: 'PATCH',
+        cookie: bobCookie,
+        body: { status: 'approved', role: 'user' },
+      });
+
+      const fam2 = await apiCall(baseUrl, '/api/families', {
+        method: 'POST',
+        cookie: claraCookie,
+        body: { name: 'Second Household' },
+      });
+      assert.equal(fam2.status, 201);
+      const fam2Code = fam2.body.family.inviteCode as string;
+
+      await apiCall(baseUrl, '/api/families/join', {
+        method: 'POST',
+        cookie: daveCookie,
+        body: { inviteCode: fam2Code },
+      });
+
+      const fam2Acc = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: claraCookie,
+        body: { name: 'Second Joint', category: 'cash', scope: 'family', initialBalance: 300, visibleToFamily: false },
+      });
+      assert.equal(fam2Acc.status, 201);
+
+      // Clara leaves family first, then deletes her account later
+      const claraLeave = await apiCall(baseUrl, '/api/families/leave', {
+        method: 'POST',
+        cookie: claraCookie,
+      });
+      assert.equal(claraLeave.status, 200);
+
+      const claraDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: claraCookie,
+      });
+      assert.equal(claraDelete.status, 200);
+      assert.equal(claraDelete.body.deletedFamily, false);
+
+      const daveState = await apiCall(baseUrl, '/api/state', { cookie: daveCookie });
+      assert.equal(daveState.status, 200);
+      assert.equal(daveState.body.family.createdBy, daveUid);
+      assert.equal(daveState.body.familyAccounts.length, 1);
+      assert.equal(daveState.body.familyAccounts[0].balance, 300);
+      assert.equal(daveState.body.familyAccounts[0].ownerId, daveUid);
+      assert.equal(daveState.body.familyEntries[0].createdByName, 'Former Member');
+
+      // Dave (sole member of Second Household) deletes his account -> Second Household cascades cleanly
+      const daveDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: daveCookie,
+      });
+      assert.equal(daveDelete.status, 200);
+      assert.equal(daveDelete.body.deletedFamily, true);
+
+      // 11. Sole-member family deletion with visible_to_family = TRUE personal account (Bob is also sole remaining user in DB)
+      const bobSharedPersonal = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { name: 'Bob Shared Personal', category: 'savings', scope: 'personal', initialBalance: 750, visibleToFamily: true },
+      });
+      assert.equal(bobSharedPersonal.status, 201);
+
+      const bobDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: bobCookie,
+      });
+      assert.equal(bobDelete.status, 200);
+      assert.equal(bobDelete.body.ok, true);
+      assert.equal(bobDelete.body.deletedFamily, true);
+
+      // Verify all tables now have 0 rows
+      const tableCounts = await pool.query<{
+        users: number;
+        sessions: number;
+        families: number;
+        family_members: number;
+        accounts: number;
+        entries: number;
+      }>(`
+        SELECT
+          (SELECT COUNT(*)::int FROM users) AS users,
+          (SELECT COUNT(*)::int FROM sessions) AS sessions,
+          (SELECT COUNT(*)::int FROM families) AS families,
+          (SELECT COUNT(*)::int FROM family_members) AS family_members,
+          (SELECT COUNT(*)::int FROM accounts) AS accounts,
+          (SELECT COUNT(*)::int FROM entries) AS entries
+      `);
+      assert.deepEqual(tableCounts.rows[0], {
+        users: 0,
+        sessions: 0,
+        families: 0,
+        family_members: 0,
+        accounts: 0,
+        entries: 0,
+      });
+
+      // 12. Clean re-bootstrap: next registered user becomes approved Admin
+      const freshAdmin = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'fresh@family.eu', password: 'freshpassword123', displayName: 'Fresh Admin' },
+      });
+      assert.equal(freshAdmin.status, 201);
+      assert.equal(freshAdmin.body.user.role, 'admin');
+      assert.equal(freshAdmin.body.user.status, 'approved');
+      assert.equal(freshAdmin.body.user.hasPassword, true);
+      assert.equal(freshAdmin.body.user.hasGoogle, false);
     } finally {
       server.close();
       await pool.end();

@@ -80,6 +80,19 @@ export function generateInviteCode(): string {
     .join('');
 }
 
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function isValidEmail(email: string): boolean {
+  const normalized = normalizeEmail(email);
+  return (
+    normalized.length > 0 &&
+    normalized.length <= VALIDATION_LIMITS.EMAIL_MAX_LENGTH &&
+    VALIDATION_LIMITS.EMAIL_PATTERN.test(normalized)
+  );
+}
+
 export function getEntrySignedDelta(entry: Pick<LedgerEntry, 'type' | 'amount'>): number {
   if (entry.type === 'deposit' || entry.type === 'transfer_in') {
     return roundEUR(Math.abs(entry.amount));

@@ -193,4 +193,27 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ status, role }),
     }),
+
+  updateProfile: (data: { displayName: string }) =>
+    request<{ user: UserProfile }>('/api/user/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  updateEmail: (data: { email: string; currentPassword?: string }) =>
+    request<{ user: UserProfile }>('/api/user/email', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  updatePassword: (data: { currentPassword?: string; newPassword: string }) =>
+    request<{ ok: boolean; user: UserProfile }>('/api/user/password', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  deleteUserAccount: () =>
+    request<{ ok: boolean; deletedFamily: boolean }>('/api/user', {
+      method: 'DELETE',
+    }),
 };

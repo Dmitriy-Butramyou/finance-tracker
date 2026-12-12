@@ -16,6 +16,7 @@ import {
   mapUserRow,
   OAUTH_STATE_COOKIE_NAME,
   parseCookies,
+  rotateUserSessions,
   SESSION_COOKIE_NAME,
   setOAuthStateCookie,
   setSessionCookie,
@@ -80,7 +81,7 @@ interface EntryQueryRow {
   counterparty_account_id: string | null;
   counterparty_account_name: string;
   live_counterparty_name: string | null;
-  created_by_uid: string;
+  created_by_uid: string | null;
   created_by_name: string;
   visible_to_family: boolean;
   shared_family_id: string | null;
@@ -151,7 +152,7 @@ function mapEntryRow(row: EntryQueryRow): LedgerEntry {
     transferGroupId: row.transfer_group_id || '',
     counterpartyAccountId: row.counterparty_account_id || '',
     counterpartyAccountName: row.live_counterparty_name || row.counterparty_account_name || '',
-    createdByUid: row.created_by_uid,
+    createdByUid: row.created_by_uid || '',
     createdByName: row.created_by_name,
     visibleToFamily: Boolean(row.visible_to_family),
     sharedFamilyId: row.shared_family_id || '',
@@ -217,11 +218,11 @@ function canMutateAccountRow(
 
 const ACCOUNT_SELECT = `
   SELECT a.id, a.name, a.category, a.scope, a.owner_id,
-         u.display_name AS owner_name,
+         COALESCE(u.display_name, 'Former Member') AS owner_name,
          a.family_id, a.balance_cents, a.visible_to_family, a.shared_family_id,
          a.created_at, a.updated_at
     FROM accounts a
-    JOIN users u ON u.uid = a.owner_id
+    LEFT JOIN users u ON u.uid = a.owner_id
 `;
 
 const ENTRY_SELECT = `
@@ -232,12 +233,12 @@ const ENTRY_SELECT = `
          e.counterparty_account_name,
          ca.name AS live_counterparty_name,
          e.created_by_uid,
-         u.display_name AS created_by_name,
+         COALESCE(u.display_name, 'Former Member') AS created_by_name,
          a.visible_to_family, a.shared_family_id,
          e.created_at, e.updated_at
     FROM entries e
     JOIN accounts a ON a.id = e.account_id
-    JOIN users u ON u.uid = e.created_by_uid
+    LEFT JOIN users u ON u.uid = e.created_by_uid
     LEFT JOIN accounts ca ON ca.id = e.counterparty_account_id
 `;
 
@@ -333,13 +334,15 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
 
       if (
         !rawEmail ||
-        rawEmail.length < 3 ||
         rawEmail.length > VALIDATION_LIMITS.EMAIL_MAX_LENGTH ||
-        !rawEmail.includes('@')
+        !VALIDATION_LIMITS.EMAIL_PATTERN.test(rawEmail)
       ) {
         throw new HttpError(400, 'Please enter a valid email address.');
       }
-      if (password.length < 8 || password.length > 128) {
+      if (
+        password.length < VALIDATION_LIMITS.PASSWORD_MIN_LENGTH ||
+        password.length > VALIDATION_LIMITS.PASSWORD_MAX_LENGTH
+      ) {
         throw new HttpError(400, 'Password must be between 8 and 128 characters.');
       }
       if (!rawName || rawName.length > VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH) {
@@ -350,7 +353,9 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
       const uid = generateServerId('usr');
 
       const { profile, sessionToken } = await withTransaction(pool, async (client) => {
-        const existing = await client.query('SELECT 1 FROM users WHERE email = $1', [rawEmail]);
+        const existing = await client.query('SELECT 1 FROM users WHERE LOWER(email) = $1', [
+          rawEmail,
+        ]);
         if (existing.rowCount && existing.rowCount > 0) {
           throw new HttpError(409, 'An account with this email already exists. Switch to Sign In.');
         }
@@ -384,7 +389,9 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         throw new HttpError(400, 'Email and password are required.');
       }
 
-      const found = await pool.query<UserRow>('SELECT * FROM users WHERE email = $1', [rawEmail]);
+      const found = await pool.query<UserRow>('SELECT * FROM users WHERE LOWER(email) = $1', [
+        rawEmail,
+      ]);
       const user = found.rows[0];
       if (!user || !user.password_hash) {
         throw new HttpError(
@@ -539,7 +546,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           return createSession(client, bySub.rows[0].uid);
         }
 
-        const byEmail = await client.query<UserRow>('SELECT * FROM users WHERE email = $1', [
+        const byEmail = await client.query<UserRow>('SELECT * FROM users WHERE LOWER(email) = $1', [
           normalizedEmail,
         ]);
         if (byEmail.rows[0]) {
@@ -607,7 +614,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
                 id: string;
                 name: string;
                 invite_code: string;
-                created_by: string;
+                created_by: string | null;
                 created_at: Date | string;
                 updated_at: Date | string;
               }>('SELECT * FROM families WHERE id = $1', [activeFamilyId])
@@ -670,7 +677,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
             id: f.id,
             name: f.name,
             inviteCode: f.invite_code,
-            createdBy: f.created_by,
+            createdBy: f.created_by || '',
             memberIds: familyMembersRes.rows.map((m) => m.uid),
             memberNames: familyMembersRes.rows.map((m) => m.display_name),
             createdAt: toIso(f.created_at),
@@ -1541,6 +1548,301 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
       },
       { approved: true }
     )
+  );
+
+  // ===========================================================================
+  // SELF-SERVICE USER PANEL
+  // ===========================================================================
+  app.patch(
+    '/api/user/profile',
+    withAuth(async (req, res) => {
+      const user = req.authUser!;
+      const displayName =
+        typeof req.body?.displayName === 'string' ? req.body.displayName.trim() : '';
+
+      if (!displayName || displayName.length > VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH) {
+        throw new HttpError(400, 'Please provide your full name (1–100 characters).');
+      }
+
+      const updated = await pool.query<UserRow>(
+        'UPDATE users SET display_name = $1, updated_at = NOW() WHERE uid = $2 RETURNING *',
+        [displayName, user.uid]
+      );
+      if (!updated.rows[0]) {
+        throw new HttpError(404, 'User not found.');
+      }
+
+      res.json({ user: mapUserRow(updated.rows[0]) });
+    })
+  );
+
+  app.patch(
+    '/api/user/email',
+    withAuth(async (req, res) => {
+      const user = req.authUser!;
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+
+      if (
+        !email ||
+        email.length > VALIDATION_LIMITS.EMAIL_MAX_LENGTH ||
+        !VALIDATION_LIMITS.EMAIL_PATTERN.test(email)
+      ) {
+        throw new HttpError(400, 'Please enter a valid email address.');
+      }
+
+      if (email === user.email.toLowerCase()) {
+        throw new HttpError(400, 'New email address must be different from your current email.');
+      }
+
+      if (user.password_hash !== null) {
+        const currentPassword =
+          typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+        if (!currentPassword) {
+          throw new HttpError(400, 'Current password is incorrect.');
+        }
+        const valid = await verifyPassword(currentPassword, user.password_hash);
+        if (!valid) {
+          throw new HttpError(400, 'Current password is incorrect.');
+        }
+      }
+
+      const { profile, sessionToken } = await withTransaction(pool, async (client) => {
+        const locked = await client.query<UserRow>(
+          'SELECT * FROM users WHERE uid = $1 FOR UPDATE',
+          [user.uid]
+        );
+        const freshUser = locked.rows[0];
+        if (!freshUser) {
+          throw new HttpError(404, 'User not found.');
+        }
+        if (freshUser.password_hash !== user.password_hash) {
+          throw new HttpError(409, 'Account credentials changed concurrently. Please try again.');
+        }
+
+        const dup = await client.query(
+          'SELECT 1 FROM users WHERE LOWER(email) = $1 AND uid <> $2',
+          [email, user.uid]
+        );
+        if (dup.rowCount && dup.rowCount > 0) {
+          throw new HttpError(409, 'An account with this email address already exists.');
+        }
+
+        const updated = await client.query<UserRow>(
+          'UPDATE users SET email = $1, updated_at = NOW() WHERE uid = $2 RETURNING *',
+          [email, user.uid]
+        );
+        const newToken = await rotateUserSessions(client, user.uid);
+        return { profile: mapUserRow(updated.rows[0]), sessionToken: newToken };
+      });
+
+      setSessionCookie(req, res, sessionToken);
+      res.json({ user: profile });
+    })
+  );
+
+  app.patch(
+    '/api/user/password',
+    withAuth(async (req, res) => {
+      const user = req.authUser!;
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+      if (
+        newPassword.length < VALIDATION_LIMITS.PASSWORD_MIN_LENGTH ||
+        newPassword.length > VALIDATION_LIMITS.PASSWORD_MAX_LENGTH
+      ) {
+        throw new HttpError(400, 'Password must be between 8 and 128 characters.');
+      }
+
+      if (user.password_hash !== null) {
+        const currentPassword =
+          typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+        if (!currentPassword) {
+          throw new HttpError(400, 'Current password is incorrect.');
+        }
+        const valid = await verifyPassword(currentPassword, user.password_hash);
+        if (!valid) {
+          throw new HttpError(400, 'Current password is incorrect.');
+        }
+        if (newPassword === currentPassword) {
+          throw new HttpError(400, 'New password must be different from your current password.');
+        }
+      }
+
+      const nextHash = await hashPassword(newPassword);
+
+      const { profile, sessionToken } = await withTransaction(pool, async (client) => {
+        const locked = await client.query<UserRow>(
+          'SELECT * FROM users WHERE uid = $1 FOR UPDATE',
+          [user.uid]
+        );
+        const freshUser = locked.rows[0];
+        if (!freshUser) {
+          throw new HttpError(404, 'User not found.');
+        }
+        if (freshUser.password_hash !== user.password_hash) {
+          throw new HttpError(409, 'Account credentials changed concurrently. Please try again.');
+        }
+
+        const updated = await client.query<UserRow>(
+          'UPDATE users SET password_hash = $1, updated_at = NOW() WHERE uid = $2 RETURNING *',
+          [nextHash, user.uid]
+        );
+        const newToken = await rotateUserSessions(client, user.uid);
+        return { profile: mapUserRow(updated.rows[0]), sessionToken: newToken };
+      });
+
+      setSessionCookie(req, res, sessionToken);
+      res.json({ ok: true, user: profile });
+    })
+  );
+
+  app.delete(
+    '/api/user',
+    withAuth(async (req, res) => {
+      const user = req.authUser!;
+
+      const { deletedFamily } = await withTransaction(pool, async (client) => {
+        // 1. Serialize sole-admin checks and empty-DB admin bootstrap
+        await client.query('SELECT pg_advisory_xact_lock(72839104)');
+
+        // 2. Discover all family IDs referencing this user
+        const affectedRes = await client.query<{ fid: string }>(
+          `SELECT DISTINCT fid FROM (
+             SELECT family_id AS fid FROM family_members WHERE user_id = $1
+             UNION
+             SELECT id AS fid FROM families WHERE created_by = $1
+             UNION
+             SELECT family_id AS fid FROM accounts WHERE scope = 'family' AND owner_id = $1 AND family_id IS NOT NULL
+             UNION
+             SELECT family_id AS fid FROM entries WHERE scope = 'family' AND (owner_id = $1 OR created_by_uid = $1) AND family_id IS NOT NULL
+           ) AS affected
+           ORDER BY fid ASC`,
+          [user.uid]
+        );
+        const affectedFamilyIds = affectedRes.rows.map((r) => r.fid);
+
+        // 3. Lock all affected families in deterministic ascending ID order (matches families -> users order)
+        let lockedFamilyIds: string[] = [];
+        if (affectedFamilyIds.length > 0) {
+          const lockedFamRes = await client.query<{ id: string }>(
+            'SELECT id FROM families WHERE id = ANY($1) ORDER BY id FOR UPDATE',
+            [affectedFamilyIds]
+          );
+          lockedFamilyIds = lockedFamRes.rows.map((r) => r.id);
+        }
+
+        // 4. Lock the user row
+        const userRes = await client.query<UserRow>(
+          'SELECT * FROM users WHERE uid = $1 FOR UPDATE',
+          [user.uid]
+        );
+        const freshUser = userRes.rows[0];
+        if (!freshUser) {
+          throw new HttpError(404, 'User not found.');
+        }
+
+        // 5. Sole-Admin Protection Check
+        if (freshUser.role === 'admin' && freshUser.status === 'approved') {
+          const adminCheck = await client.query<{ total_others: string; other_admins: string }>(
+            `SELECT COUNT(*)::text AS total_others,
+                    COUNT(*) FILTER (WHERE role = 'admin' AND status = 'approved')::text AS other_admins
+               FROM users
+              WHERE uid <> $1`,
+            [user.uid]
+          );
+          const totalOthers = Number(adminCheck.rows[0]?.total_others || '0');
+          const otherAdmins = Number(adminCheck.rows[0]?.other_admins || '0');
+          if (totalOthers > 0 && otherAdmins === 0) {
+            throw new HttpError(
+              409,
+              'You are the only approved administrator while other users exist. Promote another approved user to Administrator before deleting your account.'
+            );
+          }
+        }
+
+        // 6. Personal Data Cleanup (clear family sharing first to uphold CHECK constraints)
+        await client.query(
+          `UPDATE accounts
+              SET visible_to_family = FALSE,
+                  shared_family_id = NULL,
+                  updated_at = NOW()
+            WHERE owner_id = $1 AND scope = 'personal' AND visible_to_family = TRUE`,
+          [user.uid]
+        );
+        await client.query(
+          `DELETE FROM accounts WHERE owner_id = $1 AND scope = 'personal'`,
+          [user.uid]
+        );
+
+        // 7. Family Membership & Conditional Family Deletion / Handover
+        await client.query('DELETE FROM family_members WHERE user_id = $1', [user.uid]);
+        await client.query(
+          'UPDATE users SET family_id = NULL, updated_at = NOW() WHERE uid = $1',
+          [user.uid]
+        );
+
+        let deletedAnyFamily = false;
+        for (const fid of lockedFamilyIds) {
+          const remainingRes = await client.query<{ user_id: string }>(
+            `SELECT user_id
+               FROM family_members
+              WHERE family_id = $1
+              ORDER BY joined_at ASC, user_id ASC
+              LIMIT 1`,
+            [fid]
+          );
+
+          if (remainingRes.rows.length === 0) {
+            // Branch A: No remaining participants -> clear any shared_family_id references and delete family
+            await client.query(
+              `UPDATE accounts
+                  SET visible_to_family = FALSE,
+                      shared_family_id = NULL,
+                      updated_at = NOW()
+                WHERE shared_family_id = $1`,
+              [fid]
+            );
+            await client.query('DELETE FROM families WHERE id = $1', [fid]);
+            deletedAnyFamily = true;
+          } else {
+            // Branch B: Preserve family workspace & reassign ownership to earliest remaining member
+            const successorUid = remainingRes.rows[0].user_id;
+            await client.query(
+              `UPDATE families
+                  SET created_by = $1, updated_at = NOW()
+                WHERE id = $2 AND created_by = $3`,
+              [successorUid, fid, user.uid]
+            );
+            await client.query(
+              `UPDATE accounts
+                  SET owner_id = $1, updated_at = NOW()
+                WHERE scope = 'family' AND family_id = $2 AND owner_id = $3`,
+              [successorUid, fid, user.uid]
+            );
+            await client.query(
+              `UPDATE entries
+                  SET owner_id = $1, updated_at = NOW()
+                WHERE scope = 'family' AND family_id = $2 AND owner_id = $3`,
+              [successorUid, fid, user.uid]
+            );
+            await client.query(
+              `UPDATE entries
+                  SET created_by_uid = NULL, updated_at = NOW()
+                WHERE scope = 'family' AND family_id = $1 AND created_by_uid = $2`,
+              [fid, user.uid]
+            );
+          }
+        }
+
+        // 8. Delete User Row (cascades sessions)
+        await client.query('DELETE FROM users WHERE uid = $1', [user.uid]);
+
+        return { deletedFamily: deletedAnyFamily };
+      });
+
+      clearSessionCookie(req, res);
+      res.json({ ok: true, deletedFamily });
+    })
   );
 
   // ===========================================================================

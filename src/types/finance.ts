@@ -13,6 +13,9 @@ export const VALIDATION_LIMITS = {
   ID_MAX_LENGTH: 128,
   ID_PATTERN: /^[a-zA-Z0-9_\-]+$/,
   EMAIL_MAX_LENGTH: 254,
+  EMAIL_PATTERN: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+  PASSWORD_MIN_LENGTH: 8,
+  PASSWORD_MAX_LENGTH: 128,
   DISPLAY_NAME_MAX_LENGTH: 100,
   FAMILY_ID_MAX_LENGTH: 64,
   FAMILY_NAME_MAX_LENGTH: 80,
@@ -30,6 +33,8 @@ export interface UserProfile {
   role: UserRole;
   status: ApprovalStatus;
   familyId: string;
+  hasPassword: boolean;
+  hasGoogle: boolean;
   createdAt: string;
   updatedAt: string;
 }

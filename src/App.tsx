@@ -32,6 +32,7 @@ import {
   AdminApprovalSection,
   FamilyWorkspaceSection,
 } from './components/FamilyAndAdminViews';
+import { UserPanelSection } from './components/UserPanelSection';
 import {
   AccountCategory,
   ApprovalStatus,
@@ -50,7 +51,7 @@ import {
   roundEUR,
 } from './utils/formatters';
 
-type ActiveSection = 'overview' | 'ledger' | 'family' | 'admin';
+type ActiveSection = 'overview' | 'ledger' | 'family' | 'profile' | 'admin';
 
 function MainFinanceTracker() {
   const [authReady, setAuthReady] = useState(false);
@@ -584,6 +585,46 @@ function MainFinanceTracker() {
     }
   };
 
+  const handleUpdateDisplayName = async (displayName: string) => {
+    const res = await api.updateProfile({ displayName });
+    setUserProfile(res.user);
+    await refreshWorkspaceState();
+    showToast('Display name updated.');
+  };
+
+  const handleUpdateEmail = async (email: string, currentPassword?: string) => {
+    const res = await api.updateEmail({
+      email,
+      ...(currentPassword !== undefined ? { currentPassword } : {}),
+    });
+    setUserProfile(res.user);
+    await refreshWorkspaceState();
+    showToast('Email address updated.');
+  };
+
+  const handleUpdatePassword = async (newPassword: string, currentPassword?: string) => {
+    const res = await api.updatePassword({
+      newPassword,
+      ...(currentPassword !== undefined ? { currentPassword } : {}),
+    });
+    setUserProfile(res.user);
+    await refreshWorkspaceState();
+    showToast('Password updated. Other active sessions were signed out.');
+  };
+
+  const handleDeleteUserAccount = async () => {
+    await api.deleteUserAccount();
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setUserProfile(null);
+    resetCollections();
+    setActiveSection('overview');
+    setErrorBanner(null);
+    setToastMessage(null);
+  };
+
   // =========================================================================
   // RENDER GATES (LOADING, UNAUTHENTICATED, PENDING APPROVAL)
   // =========================================================================
@@ -626,6 +667,10 @@ function MainFinanceTracker() {
   }
 
   const pendingApprovalsCount = allUsers.filter((u) => u.status === 'pending').length;
+  const isSoleAdminWithOtherUsers =
+    userProfile.role === 'admin' &&
+    allUsers.length > 1 &&
+    allUsers.filter((u) => u.role === 'admin' && u.status === 'approved').length <= 1;
 
   return (
     <div className="min-h-screen bg-[#FAF8F5] text-[#18181B] flex flex-col">
@@ -677,6 +722,17 @@ function MainFinanceTracker() {
             }`}
           >
             Family Space
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('profile')}
+            className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
+              activeSection === 'profile'
+                ? 'text-[#18181B] border-b-2 border-[#0F5338]'
+                : ''
+            }`}
+          >
+            User Panel
           </button>
           {userProfile.role === 'admin' && (
             <button
@@ -750,6 +806,15 @@ function MainFinanceTracker() {
           }`}
         >
           Family Space
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('profile')}
+          className={`py-1 whitespace-nowrap shrink-0 ${
+            activeSection === 'profile' ? 'text-[#0F5338] font-semibold' : ''
+          }`}
+        >
+          User Panel
         </button>
         {userProfile.role === 'admin' && (
           <button
@@ -837,7 +902,14 @@ function MainFinanceTracker() {
             <div className="text-xs text-[#57534E] space-y-0.5">
               <div>
                 Signed in as{' '}
-                <span className="font-medium text-[#18181B]">{userProfile.displayName}</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('profile')}
+                  title="Open User Panel"
+                  className="font-medium text-[#18181B] hover:underline cursor-pointer"
+                >
+                  {userProfile.displayName}
+                </button>
                 <span> · </span>
                 <span className="font-mono">{userProfile.email}</span>
               </div>
@@ -1790,7 +1862,20 @@ function MainFinanceTracker() {
           />
         )}
 
-        {/* SECTION 4: ADMIN APPROVAL PANEL */}
+        {/* SECTION 4: USER PANEL */}
+        {activeSection === 'profile' && (
+          <UserPanelSection
+            profile={userProfile}
+            family={familyWorkspace}
+            isSoleAdminWithOtherUsers={isSoleAdminWithOtherUsers}
+            onUpdateDisplayName={handleUpdateDisplayName}
+            onUpdateEmail={handleUpdateEmail}
+            onUpdatePassword={handleUpdatePassword}
+            onDeleteAccount={handleDeleteUserAccount}
+          />
+        )}
+
+        {/* SECTION 5: ADMIN APPROVAL PANEL */}
         {activeSection === 'admin' && userProfile.role === 'admin' && (
           <AdminApprovalSection
             currentAdmin={userProfile}
