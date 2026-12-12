@@ -1,566 +1,334 @@
-# Feature Specification: Guest Mode with Local Storage & Account Sync
+# Feature Specification: First-Visit Welcome / Start Mode Selection Page
 
 ## 1. Goal & Scope
 
 ### Goal
-Enable unauthenticated visitors to use Patrimoine EUR immediately in **Guest Mode** with full core personal ledger functionality persisted in browser `localStorage`, while keeping PostgreSQL strictly reserved for authenticated, administrator-approved accounts. When a guest signs in or registers (via email/password or Google OAuth) and holds an approved session, their local guest dataset migrates cleanly, atomically, and idempotently into their PostgreSQL account.
+Provide first-time unauthenticated visitors (who have no active session and no locally stored Guest Mode data in `localStorage`) with a calm, warm-editorial split-card **Welcome / Start Mode Selection** screen (`WelcomeEntryScreen`) modeled directly on the attached reference design (`1797082327769.jpg`). Visitors can either:
+1. Enter **Guest Mode** immediately with one click (`Continue in Guest Mode →`), or
+2. **Sign In** / **Create Account** directly on the same page (via email/password, or Google OAuth when configured on the server).
+
+Returning visitors who already have an authenticated session or existing local Guest Mode records bypass this screen seamlessly with zero layout flash.
 
 ### Explicit Non-Goals
-- Multi-device or cloud sync for unauthenticated guests (Guest Mode is strictly local to the current browser origin).
-- Offline-first / PWA conflict resolution or background sync queue for already-authenticated users (authenticated users always read/write directly to PostgreSQL via `ApiRepository`).
-- Guest access to Family workspaces, Admin Gate, or server-side User Panel settings (all require an authenticated, approved account).
-- Relaxing any server-side security invariant in `security_spec.md` (unapproved users remain strictly blocked from all financial endpoints, including guest sync).
-- Adding new production runtime `dependencies` to `package.json` (runtime remains strictly `express` + `pg`).
+- No backend API changes, new endpoints, or PostgreSQL schema migrations (all authentication, approval-gate, Google OAuth, and guest-sync endpoints in `server/app.ts` are reused verbatim).
+- No password-reset / `"Forgot password?"` email delivery flow (inspected `server/app.ts` and `server/auth.ts`: no reset token table, SMTP sender, or `/api/auth/forgot-password` endpoint exists; therefore the dead `"Forgot password?"` link shown in the mockup is intentionally omitted).
+- No changes to existing `AuthModal` (still used when a Guest Mode Dashboard user clicks `Sign In` / `Create Account`), `ApprovalGateScreen`, `GuestModeViews`, or `LocalStorageRepository` storage schema.
+- No new runtime or dev dependencies in `package.json`.
 
 ---
 
-## 2. Current Architecture Analysis
+## 2. Current Codebase Analysis
 
-Inspection of the current repository establishes the exact integration points and constraints:
-
-| File | Current Behavior & Relevant Details | Impact of Guest Mode |
+| File | Current State | Impact of This Feature |
 | --- | --- | --- |
-| `src/App.tsx` (1,979 lines) | Calls `api.getMe()` on mount (`bootstrapSession`, L176). When `!userProfile` (L645), renders a full-page login wall (`AuthScreen`). When `userProfile.status !== 'approved'` (L659), renders `ApprovalGateScreen` with 10s polling (L199). All financial mutations call `api.*` directly (L404–L532). `handleSignOut` (L232) and `handleDeleteUserAccount` (L615) call `resetCollections()`. | Remove `!userProfile` login wall; route account/entry/transfer reads & writes through active `FinanceRepository`; orchestrate post-auth sync across login, registration, Google OAuth callback, and pending->approved transitions; add Guest Banner, Sync Banner, `AuthModal`, and guest-friendly Family/User Panel views. |
-| `src/components/AuthAndApprovalGate.tsx` (510 lines) | Exports full-page `AuthScreen` (L31) with `?auth_error=` URL parsing (L41), `api.getAuthProviders()` check, Google OAuth redirect (`/api/auth/google`), and email/password forms; plus `ApprovalGateScreen` (L390). | Refactor auth form into reusable dismissible `AuthModal` (`role="dialog"`, `aria-modal="true"`) with local-data sync preview notice; keep `ApprovalGateScreen` and add preserved-guest-data callout when local guest records exist. |
-| `src/components/AccountAndEntryModals.tsx` (1,143 lines) | `AccountModal`, `EntryModal`, `TransferModal`, `ConfirmDeleteModal` are already pure prop-driven components using `VALIDATION_LIMITS` and `roundEUR`. `AccountModal` already disables Family scope and sharing when `hasFamily={false}`. | Zero breaking changes needed! Modals remain storage-agnostic. |
-| `src/components/UserPanelSection.tsx` (764 lines) | Authenticated self-service profile, email, password, and irreversible `DeleteAccountModal` calling `DELETE /api/user` (`api.deleteUserAccount`). | Authenticated-only; in Guest Mode, `profile` section renders `GuestUserPanelSection` instead. On `DELETE /api/user`, `App.tsx` resets cleanly to empty Guest Mode. |
-| `src/components/FamilyAndAdminViews.tsx` (596 lines) | `FamilyWorkspaceSection` and `AdminApprovalSection` require `profile: UserProfile`. | Authenticated-only; in Guest Mode, `family` section renders `GuestFamilyPromptSection` (including detected `?invite=CODE` prompt), and `admin` nav tab is hidden. |
-| `src/api.ts` (220 lines) | Typed `fetch('/api/...')` client setting `X-Requested-With: fetch` on all non-GET/HEAD requests and throwing `ApiError(status, message)`. | Add `api.syncGuestData(payload: GuestSyncRequest)`. |
-| `src/types/finance.ts` (104 lines) | Shared by client (`tsconfig.json`) and server (`tsconfig.server.json`). Defines `VALIDATION_LIMITS`, `FinanceAccount`, `LedgerEntry`, `UserProfile`, etc. | Add guest sync batch limits (`SYNC_MAX_ACCOUNTS`, `SYNC_MAX_ENTRIES`, `SYNC_MAX_PAYLOAD_BYTES`) and sync payload/response interfaces. |
-| `src/utils/formatters.ts` (254 lines) | Pure EUR math/formatting (`roundEUR`, `getTodayDateString`, `getEntrySignedDelta`, `computeBalanceHistory`, `computeMonthlyGrowth`) using `.ts` relative imports for Node native test runner. | Reused directly by `LocalStorageRepository` (no duplication of rounding/delta logic). |
-| `server/app.ts` (1,937 lines) | Global `app.use(express.json({ limit: '100kb' }))` (L261) and global CSRF guard on `/api` (L264). `withAuth(handler, { approved: true })` (L289) enforces `401`/`403`. All mutations run inside `withTransaction` with exact integer `BIGINT` cents and deterministic lock ordering. | Add route-scoped `2mb` JSON body parser for `/api/sync/guest-data` (and `413` JSON handler), plus `POST /api/sync/guest-data` with full validation, idempotency, and single-transaction ACID import. |
-| `server/migrations/` | Contains `001_init.sql` and `002_user_account_deletion.sql`. Applied sequentially & idempotently by `runMigrations()` in `server/db.ts`. | Add `server/migrations/003_guest_sync_idempotency.sql`. |
-| `security_spec.md` (26 lines) | Authoritative invariants: approval gate, CSRF, family membership, personal/family boundaries, exact cent ACID integrity. | Document `/api/sync/guest-data` under Invariant #1 and add Guest Mode local-only / server-enforced ownership invariants. |
-| `package.json` (42 lines) | `"test:unit"` runs only `src/utils/formatters.test.ts` (L17). | Add `src/repositories/localStorageRepository.test.ts` to `"test:unit"`. |
+| `src/App.tsx` | Bootstraps via `api.getMe()` (`authReady` gate at L932). If `userProfile` is `pending`/`rejected`, renders `ApprovalGateScreen` (L945). Otherwise renders the full dashboard immediately (even for first-time guests with empty `localStorage`). Parses `?auth_error=` on mount (L249) and unconditionally calls `openAuthModal(...)`. Subscribes to cross-tab `storage` events (L423). | Introduce `guestModeEntered` session flag + `resolveAppEntryGate()` gate check; render `WelcomeEntryScreen` when `entryGate === 'welcome'`; route `?auth_error=` inline into `WelcomeEntryScreen` when on the welcome screen vs. `AuthModal` when on the Guest Dashboard; preserve smooth transitions across sign-out, 401 expiry, account deletion, cross-tab storage writes, and clearing/deleting local records. |
+| `src/components/AuthAndApprovalGate.tsx` | Exports `getAuthErrorMessage`, `AuthModal`, `ApprovalGateScreen`, and legacy unused `AuthScreen`. `ApprovalGateScreen` already adjusts its sign-out button copy (`Sign Out to Guest Mode` vs. `Sign Out`) based on `guestSummary`. | No breaking edits needed (reuses exported `getAuthErrorMessage` directly). |
+| `src/components/GuestModeViews.tsx` | Exports `GuestModeBanner`, `SyncStatusBanner`, `GuestFamilyPromptSection`, `GuestUserPanelSection`. | Unchanged. |
+| `src/repositories/localStorageRepository.ts` | Provides `hasGuestData()`, `getGuestSummary()` (including `isStorageDegraded`), `consumeCorruptedDataWarning()`, `reloadFromStorage()`, `clearGuestData()`. | Unchanged; already exposes every signal required by the Welcome Screen gate. |
+| `src/types/finance.ts` | Defines `VALIDATION_LIMITS`, `UserProfile`, `GuestDataSummary`, `ApprovalStatus`. | Unchanged. |
+| `src/api.ts` | Exposes `api.getAuthProviders()`, `api.login()`, `api.register()`, `api.getMe()`, `api.logout()`. | Unchanged. |
+| `server/app.ts` & `server/auth.ts` | Handles `/api/auth/providers`, `/api/auth/register`, `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `/api/auth/google*`. Confirmed **no** password-reset route exists. | Unchanged. |
 
 ---
 
 ## 3. Target File Plan & Strictly Non-Overlapping Engineer Slices
 
-Files are partitioned into **three strictly disjoint ownership slices** so parallel `engineer` subagents never modify the same file.
+Files are partitioned into **two strictly disjoint ownership slices** so parallel `engineer` subagents never touch the same file:
 
-### Slice 1 — Shared Types, PostgreSQL Migration, Backend Sync API & Integration Tests
+### Slice 1 — Entry Gate Helper, Validation Utility, Unit Tests & `WelcomeEntryScreen` UI
 | File | Action | Responsibility |
 | --- | --- | --- |
-| `src/types/finance.ts` | Modify | Add `SYNC_MAX_ACCOUNTS`, `SYNC_MAX_ENTRIES`, `SYNC_MAX_PAYLOAD_BYTES` to `VALIDATION_LIMITS`; export `GuestAccountSyncInput`, `GuestEntrySyncInput`, `GuestSyncRequest`, `GuestSyncResponse`, `GuestStorageEnvelope`, and `GuestDataSummary`. |
-| `server/migrations/003_guest_sync_idempotency.sql` | Create | Create `guest_sync_batches` table with composite PK `(user_id, sync_id)`, `ON DELETE CASCADE` to `users(uid)`, imported counts, and `account_id_map JSONB`. |
-| `server/app.ts` | Modify | Replace unconditional `express.json({ limit: '100kb' })` with path-aware JSON parsing (`2mb` for `POST /api/sync/guest-data`, `100kb` for all other routes); return `413` JSON on `entity.too.large`; implement `POST /api/sync/guest-data` inside `withAuth(..., { approved: true })` and `withTransaction`. |
-| `security_spec.md` | Modify | Add `/api/sync/guest-data` to Invariant #1 route list and document Guest Mode local-only isolation & server-side sync validation invariants. |
-| `server/app.test.ts` | Modify | Add end-to-end PostgreSQL integration tests for `POST /api/sync/guest-data` (auth/approval/CSRF gates, happy path with transfers & orphaned transfer leg, additive merge with existing server data, retry & concurrent idempotency, balance mismatch & tampering rejection, rollback atomicity, batch/size bounds, and user-deletion cascade). |
+| `src/utils/welcomeGate.ts` | Create | Export pure `resolveAppEntryGate(state)` state-gate resolver (`'loading' \| 'approval_gate' \| 'welcome' \| 'workspace'`) and `validateEmailAuthInput(input)` enforcing `VALIDATION_LIMITS` parity. Uses `.ts` relative import (`../types/finance.ts`) so both Vite and `node --experimental-strip-types --test` resolve it cleanly. |
+| `src/utils/welcomeGate.test.ts` | Create | Node native unit tests covering every branch of `resolveAppEntryGate` and `validateEmailAuthInput` boundary cases. |
+| `src/components/WelcomeEntryScreen.tsx` | Create | Implement the warm-editorial split-card Welcome Screen matching mockup `1797082327769.jpg` (top minimal header, Left Guest Mode card, Right Sign In / Create Account card, Google OAuth when enabled, `?invite=` callout, inline `role="alert"` error display, degraded-storage amber notice, optional dismissible top notice banner). |
+| `package.json` | Modify | Update `"test:unit"` script to include `src/utils/welcomeGate.test.ts` alongside `src/utils/formatters.test.ts` and `src/repositories/localStorageRepository.test.ts`. |
 
-### Slice 2 — Frontend Repository Adapter Layer, API Client & Unit Tests
+### Slice 2 — `App.tsx` Entry Gate Integration & Session Transitions
 | File | Action | Responsibility |
 | --- | --- | --- |
-| `src/api.ts` | Modify | Add `syncGuestData: (payload: GuestSyncRequest) => request<GuestSyncResponse>('/api/sync/guest-data', { method: 'POST', body: JSON.stringify(payload) })`. |
-| `src/repositories/financeRepository.ts` | Create | Define `FinanceRepository` interface, `WorkspaceFinanceSnapshot`, input/result types, `GUEST_STORAGE_KEY`, `GUEST_OWNER_ID`, `GUEST_DISPLAY_NAME`. (Uses `.ts` relative import to `../types/finance.ts`.) |
-| `src/repositories/localStorageRepository.ts` | Create | Implement `LocalStorageRepository` (injectable `Storage` for Node tests, `crypto.randomUUID()`, exact integer-cent math, `VALIDATION_LIMITS` checks, single-key atomic v1 envelope, `QuotaExceededError` & `SecurityError` in-memory fallback, corrupted JSON recovery, `hasGuestData`, `getGuestSummary`, `getSyncPayload`, `clearGuestData`). (Uses `.ts` relative imports so Node `--experimental-strip-types` runs it natively.) |
-| `src/repositories/apiRepository.ts` | Create | Implement `ApiRepository` delegating `FinanceRepository` methods to `src/api.ts`. |
-| `src/repositories/localStorageRepository.test.ts` | Create | Comprehensive Node unit tests for `LocalStorageRepository` (CRUD, opening balance entry, targetBalance reconciliation, transfer create/edit/delete, rename & delete cascades, cent precision, validation limits, quota/disabled/corrupted storage resilience, sync payload extraction & clear). |
-| `package.json` | Modify | Update `"test:unit"` script to run both `src/utils/formatters.test.ts` and `src/repositories/localStorageRepository.test.ts`. |
+| `src/App.tsx` | Modify | Add `guestModeEntered` and `oauthAuthError` state; evaluate `resolveAppEntryGate()`; render `<WelcomeEntryScreen />` for `'welcome'`; handle `handleEnterGuestMode`, boot-time returning-guest flag, cross-tab `storage` transition, `?auth_error=` routing (inline on Welcome Screen vs. `AuthModal` on Guest Dashboard), and clean resets on `handleSignOut`, `handleDeleteUserAccount`, and `401`/`403` session invalidation. |
 
-### Slice 3 — Frontend Guest UI, Auth Modal, Sync Orchestration & Session Reset
-| File | Action | Responsibility |
-| --- | --- | --- |
-| `src/components/AuthAndApprovalGate.tsx` | Modify | Export dismissible `AuthModal` (supporting `isOpen`, `initialMode`, `pendingInviteCode`, `guestSummary`, `initialError`, `onClose`, `onAuthSuccess`) reusing email/password + Google OAuth form; enhance `ApprovalGateScreen` with optional `guestSummary` callout showing preserved local data pending approval. |
-| `src/components/GuestModeViews.tsx` | Create | Create warm-editorial components: `GuestModeBanner`, `SyncStatusBanner` (syncing state + non-destructive retry & confirmed discard controls on error), `GuestFamilyPromptSection` (explaining Family Space requires sign-in + invite code support), and `GuestUserPanelSection` (local storage status, Safari 7-day notice, Sign In/Register CTAs, confirmed Clear Local Guest Data). |
-| `src/App.tsx` | Modify | Remove `!userProfile` login wall; wire `LocalStorageRepository` vs `ApiRepository` via `FinanceRepository`; implement unified `syncGuestDataIfPresent()` flow across email login, first-user registration, Google OAuth redirect return, and pending->approved unlock; add cross-tab `storage` event listener; wire `AuthModal`, `GuestModeBanner`, `SyncStatusBanner`, guest Family/User Panel views, and clean logout / account deletion resets. |
-
-> **Parallel Execution Note:** `src/types/finance.ts` is owned exclusively by Slice 1. To avoid transient type errors during parallel execution, either commit `src/types/finance.ts` first before launching Slices 1–3, or have Slices 2 and 3 implement strictly against the exact TypeScript definitions in Section 5.1 below and run `npm run lint && npm test && npm run build` once all three slices complete.
+> **Parallel Execution Contract:** Slice 2 imports `resolveAppEntryGate` from `./utils/welcomeGate` and `WelcomeEntryScreen` from `./components/WelcomeEntryScreen` using the exact TypeScript signatures specified in Section 5. Once both slices finish, run `npm run lint && npm test && npm run build`.
 
 ---
 
-## 4. Data Model & PostgreSQL Migration
+## 4. Data Model & Migrations
 
-### Why a Migration Is Required
-Guest-to-user sync must be **strictly idempotent** across network timeouts, client retries, double-clicks, and concurrent multi-tab logins. Tracking completed sync batches in PostgreSQL keyed by `(user_id, sync_id)` guarantees that retrying the same guest batch returns `200 OK` without inserting duplicate accounts or ledger entries.
-
-### New Sequential Migration: `server/migrations/003_guest_sync_idempotency.sql`
-```sql
--- Idempotency tracking for guest localStorage-to-account data migration
-
-CREATE TABLE IF NOT EXISTS guest_sync_batches (
-  user_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
-  sync_id TEXT NOT NULL CHECK (char_length(sync_id) BETWEEN 8 AND 128),
-  accounts_imported INTEGER NOT NULL CHECK (accounts_imported >= 0),
-  entries_imported INTEGER NOT NULL CHECK (entries_imported >= 0),
-  account_id_map JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (user_id, sync_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_guest_sync_batches_created_at
-  ON guest_sync_batches(created_at);
-```
-
-### Schema & Integrity Properties
-- **Cascade on user deletion:** `user_id REFERENCES users(uid) ON DELETE CASCADE` ensures `DELETE /api/user` automatically removes all sync batch records for a deleted user without extra FK cleanup.
-- **No changes to existing financial tables:** `accounts` and `entries` retain all existing `BIGINT` cent columns (`balance_cents`, `amount_cents`) and `CHECK` constraints untouched.
-- **User-scoped idempotency:** Primary key `(user_id, sync_id)` prevents cross-user sync ID collisions or probing.
-- **Stored mapping:** `account_id_map JSONB` stores `{ "<clientAccountUuid>": "<serverAccId>" }` so idempotent replay responses match the original response payload exactly.
+**None.** This is a strictly client-side presentation and entry-flow feature. No PostgreSQL migrations, schema changes, or `localStorage` schema version bumps are required (`patrimoine_eur_guest_v1` remains unchanged).
 
 ---
 
-## 5. Interfaces & API Contracts
+## 5. Interfaces & Component Contracts
 
-### 5.1 Shared TypeScript Types (`src/types/finance.ts`)
+### 5.1 Pure Gate & Validation Helpers (`src/utils/welcomeGate.ts`)
 
-Extend `VALIDATION_LIMITS`:
 ```ts
-export const VALIDATION_LIMITS = {
-  // ...existing constants unchanged...
-  SYNC_MAX_ACCOUNTS: 100,
-  SYNC_MAX_ENTRIES: 5_000,
-  SYNC_MAX_PAYLOAD_BYTES: 2 * 1024 * 1024, // 2 MiB
-} as const;
-```
+import { VALIDATION_LIMITS, type ApprovalStatus } from '../types/finance.ts';
 
-Add shared guest sync & storage types:
-```ts
-export interface GuestAccountSyncInput {
-  clientId: string;
-  name: string;
-  category: AccountCategory;
-  balance: number;
-  createdAt?: string;
-  updatedAt?: string;
+export type AppEntryGate = 'loading' | 'approval_gate' | 'welcome' | 'workspace';
+
+export interface EntryGateInput {
+  authReady: boolean;
+  userStatus: ApprovalStatus | null;
+  hasGuestData: boolean;
+  guestModeEntered: boolean;
 }
 
-export interface GuestEntrySyncInput {
-  clientId: string;
-  accountClientId: string;
-  type: EntryType;
-  amount: number;
-  date: string;
-  note: string;
-  isTransfer: boolean;
-  transferGroupClientId: string;
-  counterpartyAccountClientId: string;
-  counterpartyAccountName: string;
-  createdAt?: string;
-  updatedAt?: string;
+/**
+ * Pure deterministic resolver for the top-level screen rendered by App.tsx.
+ * - Loading always wins until initial /api/auth/me bootstrap finishes (prevents welcome flash).
+ * - Authenticated users never see the welcome screen ('approved' -> workspace, else approval_gate).
+ * - Unauthenticated users with no local guest data who have not yet entered Guest Mode see 'welcome'.
+ * - Returning guests with local data or guests who clicked "Continue in Guest Mode" enter 'workspace'.
+ */
+export function resolveAppEntryGate(input: EntryGateInput): AppEntryGate {
+  if (!input.authReady) {
+    return 'loading';
+  }
+  if (input.userStatus !== null) {
+    return input.userStatus === 'approved' ? 'workspace' : 'approval_gate';
+  }
+  if (!input.hasGuestData && !input.guestModeEntered) {
+    return 'welcome';
+  }
+  return 'workspace';
 }
 
-export interface GuestSyncRequest {
-  syncId: string;
-  accounts: GuestAccountSyncInput[];
-  entries: GuestEntrySyncInput[];
+export interface EmailAuthValidationInput {
+  mode: 'signin' | 'signup';
+  email: string;
+  password: string;
+  displayName: string;
 }
 
-export interface GuestSyncResponse {
-  ok: true;
-  alreadySynced: boolean;
-  accountsImported: number;
-  entriesImported: number;
-  accountIdMap: Record<string, string>;
-}
+/**
+ * Validates email/password auth fields against VALIDATION_LIMITS.
+ * Returns a user-facing error message or null when valid.
+ */
+export function validateEmailAuthInput(input: EmailAuthValidationInput): string | null {
+  const trimmedEmail = input.email.trim();
+  const trimmedName = input.displayName.trim();
 
-export interface GuestStorageEnvelope {
-  schemaVersion: 1;
-  syncId: string;
-  updatedAt: string;
-  accounts: FinanceAccount[];
-  entries: LedgerEntry[];
-}
+  if (
+    !trimmedEmail ||
+    trimmedEmail.length > VALIDATION_LIMITS.EMAIL_MAX_LENGTH ||
+    !VALIDATION_LIMITS.EMAIL_PATTERN.test(trimmedEmail)
+  ) {
+    return 'Please enter a valid email address.';
+  }
 
-export interface GuestDataSummary {
-  accountCount: number;
-  entryCount: number;
-  totalBalance: number;
-  isStorageDegraded: boolean;
-}
-```
-
-### 5.2 Backend REST Endpoint: `POST /api/sync/guest-data` (`server/app.ts`)
-
-#### Security & Middleware
-- **Body Parser:** Replace global `app.use(express.json({ limit: '100kb' }))` with path-aware JSON parsing:
-  ```ts
-  const defaultJsonParser = express.json({ limit: '100kb' });
-  const syncJsonParser = express.json({ limit: VALIDATION_LIMITS.SYNC_MAX_PAYLOAD_BYTES });
-  app.use((req, res, next) => {
-    if (req.method === 'POST' && req.path === '/api/sync/guest-data') {
-      syncJsonParser(req, res, next);
-      return;
+  if (input.mode === 'signup') {
+    if (
+      !trimmedName ||
+      trimmedName.length > VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH
+    ) {
+      return 'Please provide your full name (1–100 characters).';
     }
-    defaultJsonParser(req, res, next);
+    if (
+      input.password.length < VALIDATION_LIMITS.PASSWORD_MIN_LENGTH ||
+      input.password.length > VALIDATION_LIMITS.PASSWORD_MAX_LENGTH
+    ) {
+      return `Password must be between ${VALIDATION_LIMITS.PASSWORD_MIN_LENGTH} and ${VALIDATION_LIMITS.PASSWORD_MAX_LENGTH} characters.`;
+    }
+  } else {
+    if (input.password.length < 1) {
+      return 'Please enter your password.';
+    }
+    if (input.password.length > VALIDATION_LIMITS.PASSWORD_MAX_LENGTH) {
+      return `Password cannot exceed ${VALIDATION_LIMITS.PASSWORD_MAX_LENGTH} characters.`;
+    }
+  }
+
+  return null;
+}
+```
+
+### 5.2 `WelcomeEntryScreen` Component Contract (`src/components/WelcomeEntryScreen.tsx`)
+
+```ts
+export interface WelcomeEntryScreenProps {
+  guestSummary: GuestDataSummary;
+  pendingInviteCode: string | null;
+  initialError?: string;
+  noticeMessage?: string | null;
+  onDismissNotice?: () => void;
+  onClearInitialError?: () => void;
+  onContinueAsGuest: () => void;
+  onAuthSuccess: (user: UserProfile) => void;
+}
+```
+
+#### Visual & Structural Specification (Faithful to Mockup `1797082327769.jpg`)
+
+1. **Page Shell & Top Header Bar:**
+   - Outer container: `min-h-screen bg-[#FAF8F5] text-[#18181B] flex flex-col`.
+   - Top header: `<header className="w-full bg-white border-b border-[#E5E0D8] px-6 py-4 flex items-center">`.
+     - Single brand wordmark: `<span className="font-display text-lg font-semibold tracking-tight text-[#18181B]">Patrimoine EUR</span>`.
+     - No extra header links or buttons (clean minimal bar matching mockup).
+   - Optional top notice banner (rendered directly beneath `<header>` ONLY when `noticeMessage` is truthy — e.g., corrupted `localStorage` JSON recovery or backend connectivity issue):
+     - `<div role="alert" className="bg-[#FEE2E2] border-b border-[#B91C1C]/30 text-[#B91C1C] px-6 py-2.5 text-xs flex items-center justify-between">` with `Dismiss` button calling `onDismissNotice`.
+
+2. **Main Split-Card Grid:**
+   - `<main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8 flex">`.
+   - Grid wrapper: `<div className="w-full grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">`.
+   - Both panels are equal-height white cards:
+     - `bg-white border border-[#E5E0D8] rounded-xl px-6 py-10 sm:px-10 sm:py-14 lg:px-14 lg:py-16 flex flex-col items-center justify-center`.
+   - Each card centers an inner column `w-full max-w-sm` with left-aligned typography (matching the serene whitespace and proportions of `1797082327769.jpg`).
+
+3. **Left Card — Guest Mode (`<section aria-labelledby="welcome-guest-heading">`):**
+   - Eyebrow row: `<div className="inline-flex items-center gap-2 text-[11px] font-medium uppercase tracking-[0.08em] text-[#57534E]">` with `<HardDrive className="w-3.5 h-3.5 text-[#57534E] shrink-0" aria-hidden="true" />` + `<span>LOCAL SESSION</span>`.
+   - Heading: `<h1 id="welcome-guest-heading" className="font-display text-3xl sm:text-[34px] font-semibold tracking-tight text-[#18181B] mt-3 leading-tight">Guest Mode</h1>`.
+   - Subtitle: `<p className="text-sm text-[#57534E] leading-relaxed mt-3">Your data is saved locally in this browser. Sign in or create an account to back up and sync your ledger.</p>`.
+   - 3-item checkmark list (`<ul className="mt-7 space-y-3 text-sm text-[#18181B]">`), each `<li>` with `<Check className="w-4 h-4 text-[#57534E] shrink-0 mt-0.5" aria-hidden="true" />`:
+     1. `Immediate access — no account required`
+     2. `Data saved 100% locally on your browser`
+     3. `Back up or sync to the cloud anytime later`
+   - Conditional Degraded-Storage Warning (rendered only when `guestSummary.isStorageDegraded === true`):
+     - `<div role="status" className="mt-6 rounded-lg bg-[#FEF3C7]/60 border border-[#B45309]/30 p-3 text-xs text-[#92400E] flex items-start gap-2 leading-relaxed">` with `AlertTriangle` icon:
+       `"Browser local storage is blocked — records will exist only for this tab session and will not survive reload."`
+   - Primary CTA Button (`mt-7`):
+     - `type="button"`, disabled while Right Card auth request is in flight (`disabled={loading}`).
+     - Classes: `w-full py-3 px-4 rounded-lg bg-[#0F5338] hover:bg-[#0A3D28] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`.
+     - Content: `<span>Continue in Guest Mode</span>` + `<ArrowRight className="w-4 h-4" aria-hidden="true" />`.
+     - Clicking invokes `onContinueAsGuest()`.
+   - Muted Caption underneath (`mt-3 text-center text-xs text-[#78716C]`):
+     - `Your ledger remains confidential on this device.`
+
+4. **Right Card — Sign In / Create Account (`<section aria-labelledby="welcome-auth-heading">`):**
+   - Local state:
+     - `mode`: `'signin' | 'signup'` (default `'signin'`)
+     - `email`, `password`, `displayName` (`string`)
+     - `loading` (`boolean`)
+     - `googleEnabled` (`boolean`, fetched once on mount via `api.getAuthProviders()`, defaulting cleanly to `false` on failure with `mounted` cleanup)
+     - `errorMsg` (`string | null`, initialized from `initialError ?? null` and synced whenever `initialError` becomes a new non-empty string)
+   - Heading: `<h2 id="welcome-auth-heading" className="font-display text-3xl sm:text-[34px] font-semibold tracking-tight text-[#18181B] leading-tight">{mode === 'signin' ? 'Sign In' : 'Create Account'}</h2>`.
+   - Subtitle (`mt-3 text-sm text-[#57534E] leading-relaxed`):
+     - `signin`: `Access your account to sync your ledger and portfolio across devices.`
+     - `signup`: `Create an account to back up and sync your ledger. New accounts require administrator approval.`
+   - Conditional Family Invite Callout (rendered when `pendingInviteCode` is truthy):
+     - `<div className="mt-5 rounded-lg bg-[#F3F0EA] border border-[#E5E0D8] p-3 text-xs text-[#18181B] leading-relaxed">` showing `Family invitation detected:` + `<span className="font-mono font-semibold text-[#0F5338]">{pendingInviteCode}</span>` + ` — sign in or create an account to join this Family workspace.`
+   - Conditional Inline Error Alert (rendered when `errorMsg` is truthy):
+     - `<div role="alert" className="mt-5 rounded-lg bg-[#FEE2E2] border border-[#B91C1C]/30 text-[#B91C1C] p-3 text-xs leading-relaxed">{errorMsg}</div>`.
+   - Form (`<form onSubmit={handleSubmit} noValidate className="mt-6 space-y-4">`):
+     - `Full Name` (only when `mode === 'signup'`):
+       - Label `htmlFor="welcome-display-name"`: `Full Name`
+       - Input: `id="welcome-display-name"`, `type="text"`, `required`, `autoComplete="name"`, `maxLength={VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH}`, `placeholder="e.g. Clara Beaumont"`, classes `w-full px-3.5 py-2.5 bg-white border border-[#E5E0D8] rounded-lg text-sm text-[#18181B] placeholder:text-[#A8A29E] focus:outline-none focus:border-[#0F5338]`.
+     - `Email Address`:
+       - Label `htmlFor="welcome-email"`: `Email Address`
+       - Input: `id="welcome-email"`, `type="email"`, `required`, `autoComplete="email"`, `maxLength={VALIDATION_LIMITS.EMAIL_MAX_LENGTH}`, `placeholder="name@example.com"`, same crisp input styling.
+     - `Password`:
+       - Label `htmlFor="welcome-password"`: `Password` (no dead `"Forgot password?"` link).
+       - Input: `id="welcome-password"`, `type="password"`, `required`, `autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}`, `minLength={mode === 'signup' ? VALIDATION_LIMITS.PASSWORD_MIN_LENGTH : 1}`, `maxLength={VALIDATION_LIMITS.PASSWORD_MAX_LENGTH}`, `placeholder={mode === 'signup' ? 'Minimum 8 characters' : '••••••••'}`, same crisp input styling.
+     - Primary Submit Button (`type="submit"`, `disabled={loading}`):
+       - Classes: `w-full py-3 px-4 rounded-lg bg-[#0F5338] hover:bg-[#0A3D28] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`.
+       - Label:
+         - Loading: `mode === 'signin' ? 'Signing In...' : 'Creating Account...'`
+         - Idle: `mode === 'signin' ? 'Sign In' : 'Create Account'` + `<ArrowRight className="w-4 h-4" aria-hidden="true" />`.
+     - Submission behavior:
+       1. Validates via `validateEmailAuthInput({ mode, email, password, displayName })`. On error, sets `errorMsg` and aborts without network call.
+       2. Calls `api.login({ email: trimmedEmail, password })` or `api.register({ email: trimmedEmail, password, displayName: trimmedName })`.
+       3. On success: invokes `onAuthSuccess(res.user)`.
+       4. On error: sets `errorMsg(err instanceof Error ? err.message : 'Authentication failed.')` without wiping user inputs.
+   - Conditional Google OAuth Section (rendered ONLY when `googleEnabled === true`):
+     - Subtle divider: `<div className="relative flex py-1 items-center my-5">` with `or` centered between `border-t border-[#E5E0D8]` rules.
+     - Button: `w-full py-2.5 px-4 rounded-lg bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium inline-flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-50` with Google `G` SVG + `Continue with Google`.
+     - Clicking navigates to `/api/auth/google${pendingInviteCode ? `?invite=${encodeURIComponent(pendingInviteCode)}` : ''}`.
+   - Bottom Mode Toggle (`mt-5 text-center text-xs text-[#57534E]`):
+     - `mode === 'signin'`: `Don't have an account?` + `<button type="button" disabled={loading} onClick={...} className="ml-1 font-semibold text-[#0F5338] hover:underline cursor-pointer disabled:opacity-50">Create Account</button>`.
+     - `mode === 'signup'`: `Already have an account?` + `<button type="button" disabled={loading} onClick={...} className="ml-1 font-semibold text-[#0F5338] hover:underline cursor-pointer disabled:opacity-50">Sign In</button>`.
+     - Switching modes clears `errorMsg` and invokes `onClearInitialError?.()`, while keeping any typed `email` intact for convenience.
+
+---
+
+## 6. Exact Display Conditions & State Transition Matrix (`src/App.tsx`)
+
+### 6.1 State Variables in `MainFinanceTracker`
+- Existing: `authReady`, `userProfile`, `guestSummary`, `errorBanner`, `pendingInviteCode`, `authModalOpen`, `authModalMode`, `authModalInitialError`.
+- Derived: `const hasGuestData = guestSummary.accountCount > 0 || guestSummary.entryCount > 0;`
+- Added:
+  - `const [guestModeEntered, setGuestModeEntered] = useState(false);`
+  - `const [oauthAuthError, setOauthAuthError] = useState<string | null>(null);`
+- Derived gate:
+  ```ts
+  const entryGate = resolveAppEntryGate({
+    authReady,
+    userStatus: userProfile ? userProfile.status : null,
+    hasGuestData,
+    guestModeEntered,
   });
   ```
-  In the centralized error handler, detect `(err as { type?: string })?.type === 'entity.too.large'` and respond with `413 { error: 'Request payload exceeds the maximum permitted size.' }`.
-- **CSRF Protection:** Enforced by existing global `/api` middleware (`X-Requested-With: fetch` required; missing -> `403`).
-- **Auth & Approval Gate:** Wrapped in `withAuth(..., { approved: true })`:
-  - Unauthenticated -> `401 { "error": "Authentication required." }`
-  - `pending` or `rejected` -> `403 { "error": "Account is awaiting administrator approval." }`
 
-#### Request JSON (`GuestSyncRequest`)
-```json
-{
-  "syncId": "550e8400-e29b-41d4-a716-446655440000",
-  "accounts": [
-    {
-      "clientId": "11111111-1111-4111-8111-111111111111",
-      "name": "BNP Paribas",
-      "category": "bank",
-      "balance": 1250.50,
-      "createdAt": "2026-12-01T10:00:00.000Z",
-      "updatedAt": "2026-12-05T14:20:00.000Z"
-    }
-  ],
-  "entries": [
-    {
-      "clientId": "22222222-2222-4222-8222-222222222222",
-      "accountClientId": "11111111-1111-4111-8111-111111111111",
-      "type": "deposit",
-      "amount": 1250.50,
-      "date": "2026-12-01",
-      "note": "Opening account balance",
-      "isTransfer": false,
-      "transferGroupClientId": "",
-      "counterpartyAccountClientId": "",
-      "counterpartyAccountName": "",
-      "createdAt": "2026-12-01T10:00:00.000Z",
-      "updatedAt": "2026-12-01T10:00:00.000Z"
-    }
-  ]
-}
-```
+### 6.2 Complete State Transition Table
 
-#### Complete Server-Side Validation Rules (Executed Before Opening DB Transaction)
-All failures throw `HttpError(400, <clear message>)` and perform zero DB writes:
-1. **Batch Envelope:**
-   - `syncId` must be a non-empty string, length `8..VALIDATION_LIMITS.ID_MAX_LENGTH (128)`, matching `VALIDATION_LIMITS.ID_PATTERN`.
-   - `accounts` must be an array with `length <= VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS (100)`.
-   - `entries` must be an array with `length <= VALIDATION_LIMITS.SYNC_MAX_ENTRIES (5000)`.
-   - **Empty payload no-op:** If `accounts.length === 0 && entries.length === 0`, return `200 OK` immediately with `{ ok: true, alreadySynced: false, accountsImported: 0, entriesImported: 0, accountIdMap: {} }` without creating a batch row.
-   - If `accounts.length === 0 && entries.length > 0`, reject with `400` (`"Entries cannot reference missing accounts."`).
-2. **Accounts Validation:**
-   - Each account `clientId`: non-empty string (`1..128`, matching `ID_PATTERN`), unique within `accounts` (duplicate -> `400`).
-   - `name`: trimmed string, `1..VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH (80)`.
-   - `category`: `'bank' | 'cash' | 'savings'`.
-   - `balance`: valid EUR amount via `eurToCents(acc.balance, true, true)` (within `±MAX_EUR_AMOUNT`).
-   - `createdAt` / `updatedAt`: optional ISO-8601 parseable timestamp (`!Number.isNaN(Date.parse(ts))`), defaulting to current server time if omitted/invalid.
-   - Ignore any client-sent `scope`, `ownerId`, `familyId`, `visibleToFamily`, `sharedFamilyId`; server unconditionally assigns `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `visible_to_family = FALSE`, `shared_family_id = NULL`.
-3. **Entries Validation:**
-   - Each entry `clientId`: non-empty string (`1..128`, matching `ID_PATTERN`), unique within `entries` (duplicate -> `400`).
-   - `accountClientId`: must exist in the payload's `accounts` map (orphan entry -> `400`).
-   - `amount`: positive EUR amount via `eurToCents(ent.amount, false, false)` (`> 0` and `<= MAX_EUR_AMOUNT`).
-   - `date`: validated via `validateDate(ent.date)` (`YYYY-MM-DD`).
-   - `note`: validated via `validateNote(ent.note)` (`<= 280` chars).
-   - `isTransfer` & `type` consistency (matching `001_init.sql` CHECK constraint):
-     - If `isTransfer === false`: `type` must be `'deposit' | 'withdrawal'`; `transferGroupClientId` must be `''`; `counterpartyAccountClientId` must be `''`.
-     - If `isTransfer === true`: `type` must be `'transfer_in' | 'transfer_out'`; `transferGroupClientId` must be non-empty (`1..128`, matching `ID_PATTERN`); `counterpartyAccountName` must be `<= VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH (80)`; if `counterpartyAccountClientId` is non-empty, it MUST exist in payload `accounts` and MUST NOT equal `accountClientId`.
-4. **Transfer Group Pair Integrity:**
-   - Group all `isTransfer === true` entries by `transferGroupClientId`:
-     - **1 leg (orphaned leg from a previously deleted local account):** Valid ONLY if `counterpartyAccountClientId === ''` (or does not reference a live account; if non-empty and missing, rejected above). Preserves `counterpartyAccountName` and stores `counterparty_account_id = NULL`.
-     - **2 legs (paired transfer):** Must contain exactly one `'transfer_out'` and one `'transfer_in'`, with identical `amountCents`, identical `date`, and reciprocal account links (`out.accountClientId === in.counterpartyAccountClientId` and `in.accountClientId === out.counterpartyAccountClientId`, with distinct accounts).
-     - **> 2 legs or malformed pair:** Reject with `400` (`"Invalid transfer pair in guest sync payload."`).
-5. **Exact Cent Balance Verification (Accounting Integrity):**
-   - For every account in `accounts`, compute:
-     `computedBalanceCents = SUM(entrySignedCents(e.type, e.amountCents))` across all entries targeting `account.clientId`.
-   - Verify `Math.abs(computedBalanceCents) <= VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100`.
-   - Verify `computedBalanceCents === claimedBalanceCents` (mismatch -> `400 { "error": "Account balance does not match the sum of its ledger entries." }`).
-   - Store `computedBalanceCents` in `accounts.balance_cents`.
-
-#### Single PostgreSQL ACID Transaction & Lock Ordering
-Inside `withTransaction(pool, async (client) => { ... })`:
-1. **Serialize concurrent syncs for this user:**
-   ```sql
-   SELECT uid FROM users WHERE uid = $1 FOR UPDATE
-   ```
-   *(Lock hierarchy check: `DELETE /api/user` locks `families -> users`; `/api/sync/guest-data` never locks `families` and only inserts new `accounts`/`entries` after locking `users`. Zero deadlock risk.)*
-2. **Idempotency check:**
-   ```sql
-   SELECT accounts_imported, entries_imported, account_id_map
-     FROM guest_sync_batches
-    WHERE user_id = $1 AND sync_id = $2
-   ```
-   If a row exists -> commit/return `200 OK`:
-   ```json
-   {
-     "ok": true,
-     "alreadySynced": true,
-     "accountsImported": 2,
-     "entriesImported": 5,
-     "accountIdMap": { "<clientId>": "<serverId>" }
-   }
-   ```
-3. **Generate fresh server IDs & build deterministic maps:**
-   - For each account: `serverAccId = generateServerId('acc')`; record `accountIdMap[acc.clientId] = serverAccId`.
-   - For each distinct `transferGroupClientId`: `serverTrfId = generateServerId('trf')`.
-4. **Insert all `accounts` rows** (with `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `visible_to_family = FALSE`, `shared_family_id = NULL`, `balance_cents = computedBalanceCents`, preserving validated `created_at` / `updated_at`).
-5. **Insert all `entries` rows** (with fresh `generateServerId('ent')`, mapped `account_id`, mapped `transfer_group_id` or `NULL`, mapped `counterparty_account_id` or `NULL`, `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `created_by_uid = user.uid`, preserving validated `created_at` / `updated_at`).
-6. **Record idempotency ledger row:**
-   ```sql
-   INSERT INTO guest_sync_batches (user_id, sync_id, accounts_imported, entries_imported, account_id_map)
-   VALUES ($1, $2, $3, $4, $5::jsonb)
-   ```
-7. **Commit & respond `200 OK`:**
-   ```json
-   {
-     "ok": true,
-     "alreadySynced": false,
-     "accountsImported": 2,
-     "entriesImported": 5,
-     "accountIdMap": { "1111...": "acc_..." }
-   }
-   ```
-   *(If any statement throws, `withTransaction` issues `ROLLBACK` — zero partial inserts.)*
-
-### 5.3 Frontend Repository Interface (`src/repositories/financeRepository.ts`)
-
-```ts
-export const GUEST_STORAGE_KEY = 'patrimoine_eur_guest_v1';
-export const GUEST_OWNER_ID = 'guest_local';
-export const GUEST_DISPLAY_NAME = 'Guest (Local)';
-
-export interface WorkspaceFinanceSnapshot {
-  profile: UserProfile | null;
-  family: FamilyWorkspace | null;
-  personalAccounts: FinanceAccount[];
-  familyAccounts: FinanceAccount[];
-  sharedPersonalAccounts: FinanceAccount[];
-  personalEntries: LedgerEntry[];
-  familyEntries: LedgerEntry[];
-  sharedPersonalEntries: LedgerEntry[];
-  allUsers: UserProfile[];
-}
-
-export interface CreateAccountInput {
-  name: string;
-  category: AccountCategory;
-  scope: WorkspaceScope;
-  initialBalance: number;
-  visibleToFamily: boolean;
-}
-
-export interface UpdateAccountInput {
-  name?: string;
-  category?: AccountCategory;
-  visibleToFamily?: boolean;
-}
-
-export interface CreateEntryInput {
-  accountId: string;
-  type: 'deposit' | 'withdrawal';
-  amount: number;
-  date: string;
-  note: string;
-  targetBalance?: number;
-}
-
-export interface CreateEntryResult {
-  entry: LedgerEntry;
-  accountName: string;
-  nextBalance: number;
-  signedDelta: number;
-  resolvedType: 'deposit' | 'withdrawal';
-  resolvedAmount: number;
-}
-
-export interface UpdateEntryInput {
-  type: 'deposit' | 'withdrawal';
-  amount: number;
-  date: string;
-  note: string;
-}
-
-export interface CreateTransferInput {
-  fromAccountId: string;
-  toAccountId: string;
-  amount: number;
-  date: string;
-  note: string;
-}
-
-export interface CreateTransferResult {
-  fromName: string;
-  toName: string;
-  amount: number;
-}
-
-export interface FinanceRepository {
-  readonly mode: 'guest' | 'authenticated';
-  getWorkspaceData(): Promise<WorkspaceFinanceSnapshot>;
-  createAccount(input: CreateAccountInput): Promise<{ account: FinanceAccount }>;
-  updateAccount(accountId: string, input: UpdateAccountInput): Promise<{ account: FinanceAccount }>;
-  deleteAccount(accountId: string): Promise<{ ok: boolean }>;
-  createEntry(input: CreateEntryInput): Promise<CreateEntryResult>;
-  updateEntry(entryId: string, input: UpdateEntryInput): Promise<{ ok: boolean }>;
-  deleteEntry(entryId: string): Promise<{ ok: boolean }>;
-  createTransfer(input: CreateTransferInput): Promise<CreateTransferResult>;
-}
-```
-
-### 5.4 `LocalStorageRepository` Accounting & Persistence Contract (`src/repositories/localStorageRepository.ts`)
-
-1. **Constructor:** `new LocalStorageRepository(storage?: Storage)` — defaults to `globalThis.localStorage` guarded in `try/catch` (handles Safari/Firefox private/restricted mode throwing `SecurityError`). If storage is unavailable, sets `isStorageDegraded = true` and falls back to an in-memory `GuestStorageEnvelope`.
-2. **ID Generation:** Uses `crypto.randomUUID()` for `syncId`, account IDs, entry IDs, and `transferGroupId`.
-3. **Single-Key Atomic Writes:** Every mutation clones the current envelope, validates all inputs against `VALIDATION_LIMITS`, executes integer-cent math (`Math.round(val * 100)`), enforces `SYNC_MAX_ACCOUNTS` / `SYNC_MAX_ENTRIES`, updates `updatedAt`, and writes once via `storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(nextEnvelope))`.
-   - If `setItem` throws `QuotaExceededError` (or any storage write error), the in-memory state is NOT mutated and an Error with user-friendly message (`"Browser local storage is full. Delete old entries or sign in to save your ledger to the server."`) is thrown so the calling modal displays it inline.
-4. **Backend Parity Rules:**
-   - `createAccount`: enforces `scope === 'personal'` (rejects `'family'`), `visibleToFamily = false`, `ownerId = GUEST_OWNER_ID`, `ownerName = GUEST_DISPLAY_NAME`. If `initialCents !== 0`, creates an `"Opening account balance"` entry on `getTodayDateString()`.
-   - `updateAccount`: updates `name`, `category`, `updatedAt`; if `name` changed, updates `accountName` on all entries with `entry.accountId === accountId` AND `counterpartyAccountName` on all entries with `entry.counterpartyAccountId === accountId`.
-   - `deleteAccount`: removes the account, cascades removal of all entries where `entry.accountId === accountId`, and clears `counterpartyAccountId = ''` (preserving `counterpartyAccountName`) on surviving entries where `entry.counterpartyAccountId === accountId`.
-   - `createEntry`: supports both explicit `deposit`/`withdrawal` and `targetBalance` reconciliation (`deltaCents = targetCents - currentCents`; rejects zero delta or out-of-bounds delta/balance), updates account balance in cents, returns exact `CreateEntryResult`.
-   - `updateEntry`: for non-transfers, updates `type`/`amount`/`date`/`note` and adjusts account balance by exact cent diff; for transfers (`isTransfer && transferGroupId`), updates `amount`/`date`/`note` on BOTH entry and sibling (if sibling still exists) and adjusts BOTH account balances atomically.
-   - `deleteEntry`: deletes entry (and sibling if transfer) and reverses signed cent delta(s) on the affected account(s).
-   - `createTransfer`: requires two distinct existing accounts, creates `transfer_out` + `transfer_in` legs sharing a `crypto.randomUUID()` `transferGroupId` with default notes (`Transfer to ${to.name}` / `Transfer from ${from.name}`), deducts from source and adds to destination in exact cents.
-5. **Sync Helper Methods (on `LocalStorageRepository`):**
-   - `hasGuestData(): boolean` — true iff `accounts.length > 0 || entries.length > 0`.
-   - `getGuestSummary(): GuestDataSummary` — returns `{ accountCount, entryCount, totalBalance, isStorageDegraded }`.
-   - `getSyncPayload(): GuestSyncRequest | null` — returns `null` when empty, or normalized `GuestSyncRequest` mapping `FinanceAccount` -> `GuestAccountSyncInput` and `LedgerEntry` -> `GuestEntrySyncInput`.
-   - `clearGuestData(): void` — removes `GUEST_STORAGE_KEY` from storage and resets in-memory fallback (so any subsequent guest activity mints a fresh `syncId`).
-   - `reloadFromStorage(): void` — re-reads and validates `GUEST_STORAGE_KEY` (used by cross-tab `storage` listener); if JSON is corrupted or wrong schema, resets cleanly to an empty envelope and sets a recoverable warning flag (`hadCorruptedData`).
+| Scenario / Trigger | `authReady` | `userProfile` | `hasGuestData` | `guestModeEntered` | Resulting Screen & Behavior |
+| --- | --- | --- | --- | --- | --- |
+| **1. Initial bootstrap in flight** | `false` | `null` | any | `false` | `'loading'` — existing loading card (`Verifying security credentials & ledger state...`). Zero welcome-screen flash for logged-in users or returning guests. |
+| **2. First-time visitor (no session, empty `localStorage`)** | `true` | `null` | `false` | `false` | `'welcome'` — renders `<WelcomeEntryScreen />`. |
+| **3. Returning guest (no session, existing `localStorage` data)** | `true` | `null` | `true` | set `true` on boot | `'workspace'` — skips `WelcomeEntryScreen` directly into Guest Mode Dashboard. Setting `guestModeEntered = true` on boot guarantees deleting their last account during this session won't abruptly kick them back to `WelcomeEntryScreen`. |
+| **4. First-time visitor clicks `Continue in Guest Mode →`** | `true` | `null` | `false` | `true` | `'workspace'` — enters empty Guest Mode Dashboard (`GuestModeBanner` visible, `oauthAuthError` cleared). Once they create an account/entry, `hasGuestData` becomes `true`, so subsequent page reloads also skip `WelcomeEntryScreen`. |
+| **5. Visitor signs in / registers on `WelcomeEntryScreen`** | `true` | `UserProfile` | `false` | unchanged (`false`) | `handleAuthSuccess(user)` clears `oauthAuthError`/`errorBanner`. First-user Admin or existing approved user -> `'workspace'` (authenticated dashboard). 2nd+ new user (`pending`) or `rejected` -> `'approval_gate'` (`ApprovalGateScreen`). |
+| **6. Approved user signs out (`handleSignOut`)** | `true` | `null` | `false` (normally) | reset `false` | `resetTransientUiState()` sets `guestModeEntered(false)`. Returns cleanly to `'welcome'` (`WelcomeEntryScreen`) with Sign In + Guest Mode ready and zero leaked user data. *(If an approved user had unsynced local guest data from a failed sync and signed out without discarding it, `hasGuestData` is `true` so they land on `'workspace'` with their preserved local data.)* |
+| **7. Pending / rejected user signs out from `ApprovalGateScreen`** | `true` | `null` | `true` or `false` | reset `false` | If `hasGuestData === true` (pre-registration local data preserved) -> `'workspace'` (Guest Mode Dashboard, setting `guestModeEntered(true)`). If `hasGuestData === false` (registered from Welcome Screen) -> `'welcome'` (`WelcomeEntryScreen`). |
+| **8. Approved user session expires (`401`) or revoked (`403` -> `!me.user`)** | `true` | `null` | `false` (normally) | reset `false` | In `refreshWorkspaceState`, reset `guestModeEntered(false)` so an expired session with empty local storage returns to `'welcome'` (Sign In form immediately accessible). |
+| **9. Approved user deletes account (`handleDeleteUserAccount`)** | `true` | `null` | `false` (cleared) | reset `false` | Clears `localRepository.clearGuestData()` and resets `guestModeEntered(false)` -> returns cleanly to `'welcome'` (`WelcomeEntryScreen`). |
+| **10. Guest clicks `Clear Local Guest Data` (`handleClearGuestData`)** | `true` | `null` | `false` (cleared) | remains `true` | Stays on the empty Guest Mode Dashboard so the confirmation toast and zeroed counters are clearly visible. On next full page reload (if still empty), `WelcomeEntryScreen` is shown. *(Flagged as Open Design Decision #2.)* |
+| **11. Guest deletes their last local account (`handleDeleteAccount`)** | `true` | `null` | `false` | remains `true` | Stays smoothly on Guest Mode Dashboard (`guestModeEntered` is `true` both for visitors who clicked Continue and returning guests). No jarring jump back to Welcome Screen. |
+| **12. OAuth `?auth_error=...` on initial mount** | `false -> true` | `null` | `false` vs. `true` | `false` vs. `true` | Mount effect parses and strips `?auth_error=` into `oauthAuthError` (never calling `openAuthModal` prematurely). Once `authReady === true`: if `entryGate === 'welcome'`, passes `initialError={oauthAuthError}` directly to `WelcomeEntryScreen` (zero duplicate `AuthModal`!). If `entryGate === 'workspace'` and `isGuestMode`, opens `AuthModal('signin', oauthAuthError)` and clears `oauthAuthError`. If authenticated, clears `oauthAuthError`. |
+| **13. Cross-tab `storage` event while on `WelcomeEntryScreen`** | `true` | `null` | `false -> true` | `false -> true` | Existing `storage` listener in `App.tsx` (active whenever `authReady && isGuestMode`) reloads `localRepository` and refreshes workspace + `guestSummary`. If `localRepository.hasGuestData()` becomes `true`, call `setGuestModeEntered(true)` -> Tab A transitions smoothly from `WelcomeEntryScreen` into Guest Mode Dashboard displaying Tab B's data. |
+| **14. Corrupted `localStorage` JSON on boot** | `true` | `null` | `false` (reset) | `false` | `localRepository.reloadFromStorage()` safely resets corrupted JSON to empty envelope and flags `hadCorruptedData`. `surfaceCorruptedStorageWarningIfNeeded()` sets `errorBanner`, which renders as a dismissible notice bar directly below the `WelcomeEntryScreen` header. |
 
 ---
 
-## 6. Frontend State Machine & UX Design
+## 7. Security & Concurrency Rules
 
-### 6.1 Application Lifecycle State Machine
-
-```text
-[bootstrapping] (GET /api/auth/me)
-  ├── user === null ──────────────────────────► [guest] (LocalStorageRepository)
-  │                                               │
-  │                                               ├─ User opens AuthModal & logs in / registers / Google OAuth
-  │                                               │
-  ├── user.status !== 'approved' ─────────────► [approval_gate] (ApprovalGateScreen)
-  │     ▲                                         │   • localStorage guest data PRESERVED untouched
-  │     │                                         │   • Polls /api/auth/me every 10s
-  │     │                                         ├─ Admin approves user ──────────────────────┐
-  │     │                                         └─ User clicks Sign Out ──► [guest]          │
-  │     │                                            (unsynced local guest data preserved)     │
-  │                                                                                            ▼
-  └── user.status === 'approved' ─────────────► [approved] (ApiRepository) ◄───────────────────┘
-                                                  │
-                                                  ├─ On transition into approved (login / 1st-user register /
-                                                  │  OAuth return / pending->approved):
-                                                  │    if localRepo.hasGuestData():
-                                                  │      syncStatus = 'syncing'
-                                                  │      POST /api/sync/guest-data
-                                                  │        ├─ 200 OK ──► localRepo.clearGuestData()
-                                                  │        │             refreshWorkspaceState()
-                                                  │        │             toast("Synced X accounts & Y entries")
-                                                  │        └─ Error  ──► KEEP localStorage intact!
-                                                  │                      refreshWorkspaceState()
-                                                  │                      syncStatus = 'error' (Retry / Discard banner)
-                                                  │
-                                                  ├─ User clicks Sign Out (POST /api/auth/logout)
-                                                  │    ──► clear all React state, modals, filters, banners
-                                                  │        return to [guest] (empty if synced)
-                                                  │
-                                                  └─ User deletes account (DELETE /api/user)
-                                                       ──► clear all React state + localRepo.clearGuestData()
-                                                           return to [guest] (completely empty)
-```
-
-### 6.2 UI & Visual Design (Warm Editorial System Preserved)
-
-All new UI elements strictly use `#FAF8F5` canvas, `#FFFFFF` cards, `#E5E0D8` 1px borders, `#0F5338` forest primary accent, `#18181B` ink, `#57534E` secondary text, `#15803D` gain, `#B91C1C` loss, `Fraunces` headings, and `JetBrains Mono` / `tabular-nums` figures:
-
-1. **Guest Mode Banner (`GuestModeBanner` in `src/components/GuestModeViews.tsx`):**
-   - Placed directly below the sticky `<header>` (above `<main>`) when `!userProfile`.
-   - Subtle `#F3F0EA` background with `border-b border-[#E5E0D8]`, small local-storage icon (`HardDrive`), concise copy:
-     `"Guest Mode — Your data is saved locally in this browser. Sign in or create an account to back up and sync your ledger."`
-   - If `guestSummary.accountCount > 0 || guestSummary.entryCount > 0`: shows compact mono count (`2 accounts · 5 entries local`).
-   - If `guestSummary.isStorageDegraded`: shows amber inline note that browser storage is blocked and records exist only for this tab session.
-   - Right-aligned CTAs: `"Sign In"` (secondary white/border button) and `"Create Account"` (primary `#0F5338` button) — opening `AuthModal` in `'signin'` or `'signup'` mode.
-2. **Workspace Toolbar in Guest Mode (`src/App.tsx`):**
-   - Left: `Personal` scope pill + `"Guest Mode · Saved locally in this browser"` + `Personal: €X.XX`.
-   - Right: `New Account`, `Transfer EUR`, and `"Sign In / Sync"` button (replacing `"Sign Out"`).
-3. **Auth Modal (`AuthModal` in `src/components/AuthAndApprovalGate.tsx`):**
-   - `role="dialog"`, `aria-modal="true"`, `aria-labelledby="auth-modal-title"`, `Escape` & backdrop dismissal when `!loading`.
-   - Segmented switch: `Sign In` / `Create Account`.
-   - Google OAuth button (`Continue with Google`) when `googleEnabled === true` (navigates to `/api/auth/google`, carrying `?invite=...` if present; `localStorage` automatically survives the full-page redirect).
-   - If `guestSummary.accountCount > 0 || guestSummary.entryCount > 0`, displays a reassuring `#FAF8F5` callout:
-     `"Sync ready: Your ${accountCount} local account(s) and ${entryCount} ledger entry(ies) will migrate automatically once your account is approved."`
-   - If URL has `?auth_error=...` on initial load, `App.tsx` parses/strips the query param and opens `AuthModal` with the decoded error message immediately.
-4. **Sync Status Banner (`SyncStatusBanner` in `src/components/GuestModeViews.tsx`):**
-   - Shown for approved authenticated users while `syncStatus === 'syncing'` (`"Syncing your local guest data to your account..."` with spinner) or `syncStatus === 'error'`:
-     - Shows the exact failure reason + count of preserved local records.
-     - `"Retry Sync"` button (`#0F5338`) — retries `POST /api/sync/guest-data` with the exact same `syncId`.
-     - `"Discard Local Data"` secondary button — opens inline confirmation (`"Permanently delete local browser copy?"`) so users are never trapped by corrupted local data, while never silently discarding anything.
-5. **Restricted Views in Guest Mode:**
-   - **Family Space (`GuestFamilyPromptSection`):** Editorial card explaining collaborative Family workspaces require an approved account, highlighting `pendingInviteCode` if present, with `"Sign In"` and `"Create Account"` buttons.
-   - **User Panel (`GuestUserPanelSection`):** Displays local storage summary (accounts, entries, total EUR, storage health), Safari ITP 7-day browser eviction notice, `"Sign In to Sync"` / `"Create Account to Sync"` CTAs, and a Danger Zone `"Clear Local Guest Data"` button guarded by `ConfirmDeleteModal`.
-   - **Admin Gate:** Hidden from navigation when `!userProfile` (only shown when `userProfile?.role === 'admin'`).
-6. **Footer in Guest Mode:**
-   - Displays `Mode: Guest (Local Storage)` instead of `Role / Status`.
-
----
-
-## 7. Security, Concurrency & Comprehensive Edge-Case Checklist
-
-| # | Edge Case / Scenario | Required Behavior & Safeguard |
-| --- | --- | --- |
-| 1 | **Safari ITP 7-day `localStorage` eviction** | Safari's Intelligent Tracking Prevention evicts script-writable `localStorage` after 7 days of no user interaction on the origin. Mitigated via: (a) clear persistent Guest Mode Banner urging sign-up/backup, (b) explicit 7-day browser-eviction notice in `GuestUserPanelSection`, and (c) graceful boot into an empty guest workspace if Safari evicted the key (no crash). |
-| 2 | **Duplicate prevention & retry idempotency** | `LocalStorageRepository` generates a stable `syncId = crypto.randomUUID()` per guest dataset and preserves it across failed attempts. `POST /api/sync/guest-data` locks `users WHERE uid = $1 FOR UPDATE`, checks `guest_sync_batches(user_id, sync_id)`, and returns `200 { alreadySynced: true }` on retries, double-clicks, or post-commit network timeouts without inserting duplicates. |
-| 3 | **Partial sync failures & ACID rollback** | All inserts (`accounts`, `entries`, `guest_sync_batches`) execute inside a single `withTransaction(pool, ...)`. Any SQL error, constraint violation, or validation error triggers `ROLLBACK` — zero partial records in PostgreSQL. Frontend keeps `localStorage` untouched on non-200 responses and shows the non-destructive `SyncStatusBanner` with `"Retry Sync"`. |
-| 4 | **`localStorage` quota exceeded / disabled / private browsing / corrupted JSON** | • `QuotaExceededError` on `setItem`: mutation aborts cleanly without mutating in-memory state and surfaces a clear error message inside the modal.<br>• `SecurityError` (cookies/storage blocked): `LocalStorageRepository` degrades gracefully to an in-memory store, sets `isStorageDegraded = true`, and displays a banner warning that data will not survive reload.<br>• Corrupted JSON or invalid schema in `localStorage`: caught inside `try/catch`, resets safely to an empty v1 envelope (avoiding white-screen crash) and surfaces a non-fatal notice. |
-| 5 | **Cross-tab storage sync & concurrent tab login conflicts** | • In Guest Mode, `App.tsx` subscribes to `window.addEventListener('storage', ...)` on `GUEST_STORAGE_KEY` and refreshes local collections whenever another tab mutates guest data (existing modal `initializedKeyRef` guards prevent wiping open forms).<br>• If Tab A and Tab B both log in and trigger `POST /api/sync/guest-data` simultaneously with the same `syncId`, the `SELECT uid FROM users FOR UPDATE` row lock serializes them: Tab A imports & commits, Tab B sees the committed `guest_sync_batches` row and returns `alreadySynced: true` with zero duplicates. |
-| 6 | **Google OAuth full-page redirect flow** | Clicking `Continue with Google` navigates away to `/api/auth/google` -> Google -> `/api/auth/google/callback` -> redirects to `/` (or `/?invite=CODE` / `/?auth_error=...`). Browser `localStorage` is origin-scoped and survives the full-page redirect intact. On return, `bootstrapSession()` fetches `/api/auth/me`: if approved, automatically runs `syncGuestDataIfPresent()`; if pending, renders `ApprovalGateScreen` while preserving `localStorage`; if `?auth_error=` is present, opens `AuthModal` with the error while keeping guest data intact. |
-| 7 | **Pending-approval & rejected user registration** | Per `security_spec.md` Invariant #1, the 2nd+ registered user starts `pending` and receives `403` on `/api/state` and `/api/sync/guest-data`. Frontend MUST NOT call `/api/sync/guest-data` or clear `localStorage` while `status !== 'approved'`. `ApprovalGateScreen` informs the user their local data is safely preserved. As soon as an Admin approves them (detected by 10s poll or manual refresh), `bootstrapSession()` sees `status === 'approved'` and immediately migrates their preserved `localStorage` data! |
-| 8 | **Logout & account deletion (`DELETE /api/user`) cleanup** | • **Approved user logout (`handleSignOut`):** Calls `POST /api/auth/logout`, clears `userProfile`, all collections, `familyWorkspace`, `allUsers`, `activeSection` -> `'overview'`, `workspaceView` -> `'personal'`, all open modals (`accountModalOpen`, `entryModalOpen`, `transferModalOpen`, `deleteTarget`), search/filters, error/toast banners, and `syncState`. Never writes any authenticated user data to `localStorage`.<br>• **Pending user logout:** Signs out the pending session cookie and returns to Guest Mode while preserving their unsynced pre-registration `localStorage` data.<br>• **Account deletion (`handleDeleteUserAccount`):** Calls `DELETE /api/user` (PostgreSQL `ON DELETE CASCADE` also cleans up `guest_sync_batches`), clears all React state AND calls `localRepository.clearGuestData()` to guarantee a clean empty Guest Mode workspace. |
-| 9 | **Existing user logging in with both server data and local guest data** | Additive merge: `POST /api/sync/guest-data` assigns fresh server IDs (`acc_*`, `ent_*`, `trf_*`) and inserts guest personal accounts/entries alongside the user's pre-existing PostgreSQL accounts/entries. Existing balances and histories are never overwritten or merged by name. After `200 OK`, `localStorage` is cleared and `refreshWorkspaceState()` displays the full combined personal + family portfolio. |
-| 10 | **Empty guest payload no-op** | Frontend skips calling `POST /api/sync/guest-data` when `!localRepository.hasGuestData()`. Server also treats `{ syncId, accounts: [], entries: [] }` as a `200 OK` no-op (`accountsImported: 0, entriesImported: 0`) without writing to `guest_sync_batches`. |
-| 11 | **Invalid or tampered local payload rejection** | Server validates every field strictly: rejects forged `scope = 'family'`, ignores client `ownerId`/`familyId`/`visibleToFamily`, rejects missing/duplicate `clientId`, rejects out-of-range EUR amounts (`> MAX_EUR_AMOUNT` or `<= 0` on entries), rejects malformed dates/notes/categories, rejects broken transfer pairs (mismatched amounts/dates, same-direction legs, self-transfers, >2 legs), rejects `balance !== SUM(entries)` discrepancies (`400`), rejects batches exceeding `SYNC_MAX_ACCOUNTS`/`SYNC_MAX_ENTRIES` (`400`), rejects bodies > 2 MiB (`413`), and rejects missing CSRF header (`403`). |
+- **Auth & Approval Gate Invariants Preserved:** `WelcomeEntryScreen` calls only public auth endpoints (`GET /api/auth/providers`, `POST /api/auth/login`, `POST /api/auth/register`, and `GET /api/auth/google`). All financial endpoints remain gated by `withAuth(..., { approved: true })` and PostgreSQL `family_members` checks.
+- **CSRF Protection:** `api.login` and `api.register` in `src/api.ts` automatically attach `X-Requested-With: fetch` on `POST` requests.
+- **No Sensitive Data Leakage:** `handleSignOut` and `handleDeleteUserAccount` clear all React state collections and reset `guestModeEntered = false` before showing `WelcomeEntryScreen`. No server-side user data is ever written to `localStorage`.
+- **In-Flight Auth Lockout:** While `loading === true` inside `WelcomeEntryScreen`, the `"Continue in Guest Mode →"` button, Google OAuth button, mode toggle, and submit button are all disabled to prevent double-submits or racing into Guest Mode while a login/registration session cookie is being established.
 
 ---
 
 ## 8. Testing & Acceptance Criteria
 
-### 8.1 Unit Tests (`src/repositories/localStorageRepository.test.ts`, run via `npm run test:unit`)
-1. **Account CRUD & Opening Balance:** Creating a `€500.25` personal account produces an `"Opening account balance"` deposit entry and exact balance `500.25`; creating a `€0` account creates 0 entries; rejecting `scope: 'family'` and invalid names/categories/amounts.
-2. **Rename & Delete Cascades:** Renaming an account updates `accountName` on its entries and `counterpartyAccountName` on counterparty transfer legs; deleting an account removes its entries and clears `counterpartyAccountId` (preserving `counterpartyAccountName`) on surviving transfer legs.
-3. **Entry CRUD & Set-Balance Reconciliation:** Deposits, withdrawals, floating-point cent precision (`0.1 + 0.2 === 0.3`), `targetBalance` gain/loss calculation, zero-delta rejection, editing entry type/amount updates balance accurately, deleting entry reverses balance.
-4. **Transfer Lifecycle:** Creating a transfer generates paired `transfer_out`/`transfer_in` legs with shared UUID `transferGroupId`; editing one leg synchronizes amount/date/note and balances on both accounts; deleting one leg removes both legs and restores both balances; self-transfer rejected.
-5. **Storage Resilience:**
-   - Simulated `QuotaExceededError` on `setItem` throws a clear error without corrupting prior state.
-   - Simulated `SecurityError` (unavailable storage) activates in-memory fallback with `isStorageDegraded: true` and full CRUD still works.
-   - Corrupted JSON in `localStorage` recovers cleanly to empty v1 envelope without throwing.
-6. **Sync Payload & Clear:** `hasGuestData()`, `getGuestSummary()`, `getSyncPayload()` return exact normalized payloads with stable `syncId`; `clearGuestData()` wipes `GUEST_STORAGE_KEY` and generates a new `syncId` for subsequent guest records.
+### 8.1 Unit Tests (`src/utils/welcomeGate.test.ts`, run via `npm run test:unit`)
+1. **`resolveAppEntryGate` matrix:**
+   - Returns `'loading'` whenever `authReady === false` (even if `userStatus` is `'approved'` or `hasGuestData` is `true`).
+   - Returns `'workspace'` for `authReady: true, userStatus: 'approved'` regardless of `hasGuestData` / `guestModeEntered`.
+   - Returns `'approval_gate'` for `authReady: true, userStatus: 'pending'` and `'rejected'` regardless of `hasGuestData` / `guestModeEntered`.
+   - Returns `'welcome'` for `authReady: true, userStatus: null, hasGuestData: false, guestModeEntered: false`.
+   - Returns `'workspace'` for `authReady: true, userStatus: null, hasGuestData: true, guestModeEntered: false` (returning guest bypass).
+   - Returns `'workspace'` for `authReady: true, userStatus: null, hasGuestData: false, guestModeEntered: true` (post-click guest session).
+2. **`validateEmailAuthInput` boundary checks:**
+   - Rejects empty / malformed / >254-char email in both modes.
+   - In `signup` mode: rejects empty or >100-char `displayName`, rejects passwords <8 chars or >128 chars, accepts valid 8-char password.
+   - In `signin` mode: rejects empty password, accepts valid non-empty password even without `displayName`.
 
-### 8.2 PostgreSQL API Integration Tests (`server/app.test.ts`, run via `npm run test:api`)
-1. **Security Gates:**
-   - Unauthenticated `POST /api/sync/guest-data` -> `401`.
-   - Missing `X-Requested-With: fetch` -> `403`.
-   - `pending` user `POST /api/sync/guest-data` -> `403` (zero rows inserted).
-   - `rejected` user `POST /api/sync/guest-data` -> `403`.
-2. **Happy Path & Transfer Integrity:**
-   - Approved user imports 2 personal accounts (Bank + Cash), deposits, withdrawals, a paired internal transfer, and an orphaned single-leg transfer (where counterparty account was deleted locally):
-     - Returns `200 { ok: true, alreadySynced: false, accountsImported: 2, entriesImported: N, accountIdMap }`.
-     - `GET /api/state` returns exact balances, preserved dates/notes, linked server `transferGroupId` on paired legs, `counterpartyAccountId: ''` with preserved `counterpartyAccountName` on orphaned leg, and all rows owned by `user.uid` with `scope: 'personal'`, `visibleToFamily: false`.
-     - Editing/deleting an imported transfer leg via `PATCH`/`DELETE /api/entries/:id` adjusts both imported accounts atomically.
-3. **Additive Merge with Existing Data:**
-   - Existing user with pre-existing PostgreSQL account `Main Bank (€1000)` syncs guest batch containing `Main Bank (€250)` + `Cash (€50)` -> all 3 accounts exist independently with exact total `€1300`.
-4. **Idempotency (Sequential Retry & Concurrent Double-Submit):**
-   - Re-submitting the same `syncId` returns `200 { ok: true, alreadySynced: true }` with identical `accountIdMap` and zero duplicate rows in `accounts`/`entries`.
-   - Sending two parallel `Promise.all` requests with the same `syncId` results in exactly one import (`alreadySynced: false` on one, `alreadySynced: true` on the other) and exact row counts.
-5. **Validation, Tampering & Atomic Rollback:**
-   - Balance mismatch (`account.balance = 999` when entries sum to `100`) -> `400`, zero rows inserted.
-   - Malformed transfer pair (mismatched amounts / duplicate `transfer_out` / self-transfer) -> `400`, zero rows inserted.
-   - Entry referencing nonexistent `accountClientId` -> `400`, zero rows inserted.
-   - Batch exceeding `SYNC_MAX_ACCOUNTS` -> `400`.
-   - Empty batch `{ syncId, accounts: [], entries: [] }` -> `200` no-op, zero `guest_sync_batches` rows created.
-6. **Account Deletion Cascade:**
-   - After syncing guest data, user calls `DELETE /api/user` -> `guest_sync_batches` rows for that user are automatically removed (`0` rows remaining).
+### 8.2 Existing Test Suites (Regression Gate)
+- `npm run lint` (`tsc --noEmit && tsc -p tsconfig.server.json --noEmit`) passes with 0 errors.
+- `npm run test:unit` passes all tests in `formatters.test.ts`, `localStorageRepository.test.ts`, and `welcomeGate.test.ts`.
+- `npm run test:api` passes all PostgreSQL API integration tests in `server/app.test.ts`.
+- `npm run build` succeeds cleanly.
 
-### 8.3 Acceptance Criteria
-- [ ] `npm run lint` passes with zero TypeScript errors across client and server (`strict: true`).
-- [ ] `npm run test:unit` passes all tests in `formatters.test.ts` and `localStorageRepository.test.ts`.
-- [ ] `npm run test:api` passes all existing and new PostgreSQL integration tests (with `003_guest_sync_idempotency.sql` applied idempotently).
-- [ ] `npm run build` succeeds cleanly with zero additions to production `dependencies` in `package.json`.
-- [ ] **Browser E2E Verification:**
-  - Unauthenticated visitor lands directly on the Dashboard (no login wall), sees the subtle Guest Mode banner, creates 2 accounts, logs deposits/withdrawals/`= Set Balance`, executes a transfer, views updated Recharts charts and filterable Ledger, and reloads the page with all data persisted via `localStorage`.
-  - Clicking `Family Space` or `User Panel` in Guest Mode displays helpful sign-in/sync prompts without errors; `Clear Local Guest Data` works with confirmation.
-  - Registering as the first user (auto-approved Admin) immediately syncs guest data via `POST /api/sync/guest-data`, clears `patrimoine_eur_guest_v1` from `localStorage`, shows sync confirmation toast, and displays all migrated accounts/entries from PostgreSQL.
-  - Registering as a second user (`pending`) keeps guest data in `localStorage` while on `ApprovalGateScreen`; once approved by Admin, auto-syncs cleanly on approval unlock and clears `localStorage`.
-  - Logging out clears all user state in memory and returns cleanly to an empty Guest Mode workspace with zero leaked records in UI or `localStorage`.
-  - Deleting an account via `User Panel` returns cleanly to an empty Guest Mode workspace.
-
----
-
-## 9. Open Design Decisions Requiring User Confirmation
-
-1. **Additive Merge on Existing-User Login:** When an existing user with PostgreSQL accounts logs in while holding local guest data, this spec performs an automatic **additive merge** (appending guest accounts as new personal accounts rather than overwriting or merging by name). Confirm if automatic additive sync is preferred over a confirmation dialog asking "Merge vs. Discard".
-2. **Pending User Sign-Out Behavior:** When a `pending` user signs out from `ApprovalGateScreen` before being approved, this spec preserves their unsynced guest `localStorage` so they can continue budgeting locally until approved (while an approved user signing out always enters an empty Guest Mode). Confirm this distinction matches expectations.
-3. **Sync Batch Caps:** Confirm `SYNC_MAX_ACCOUNTS = 100`, `SYNC_MAX_ENTRIES = 5000`, and `SYNC_MAX_PAYLOAD_BYTES = 2 MiB` are appropriate limits for guest migration payloads.
+### 8.3 Browser E2E Verification & Acceptance Criteria
+1. **Visual & Responsive Fidelity (Desktop `1440x900` + Mobile `390x844`):**
+   - Fresh browser context (no cookies, empty `localStorage`) loads directly into `WelcomeEntryScreen` after bootstrap without flashing the dashboard.
+   - Top header displays only `Patrimoine EUR` in `Fraunces` on `#FFFFFF` with `#E5E0D8` bottom border.
+   - Desktop renders a balanced 2-column equal-height split card layout on `#FAF8F5`; mobile stacks cleanly in 1 column with zero horizontal overflow.
+   - Left Card matches mockup copy (`LOCAL SESSION`, `Guest Mode`, subtitle, 3 checkmark bullets, `Continue in Guest Mode →`, confidentiality caption).
+   - Right Card matches mockup copy (`Sign In`, subtitle, `Email Address`, `Password` with no broken `"Forgot password?"` link, `Sign In →`, `"Don't have an account? Create Account"`).
+2. **Guest Mode Entry & Returning Guest Persistence:**
+   - Clicking `Continue in Guest Mode →` transitions immediately into the empty Guest Mode Dashboard (`GuestModeBanner` visible).
+   - Reloading while still empty returns to `WelcomeEntryScreen`.
+   - Entering Guest Mode, creating an EUR account, and reloading skips `WelcomeEntryScreen` and opens the Guest Mode Dashboard directly with the saved account.
+   - Deleting that sole local account during the session keeps the user smoothly on the Guest Mode Dashboard (no jarring jump to Welcome Screen); reloading afterward shows `WelcomeEntryScreen`.
+3. **Inline Sign Up, Sign In, Approval Gate & Sign Out:**
+   - Toggling `Create Account` reveals `Full Name`, switches heading/copy/button cleanly, and toggles back via `Already have an account? Sign In`.
+   - Submitting invalid input shows inline `role="alert"` error without wiping form fields.
+   - Registering the 1st user directly from `WelcomeEntryScreen` bootstraps Admin (`approved`) and enters the authenticated dashboard.
+   - Clicking `Sign Out` as an approved user returns cleanly to `WelcomeEntryScreen`.
+   - Registering a 2nd user from `WelcomeEntryScreen` lands on `ApprovalGateScreen`; signing out from `ApprovalGateScreen` with no local guest data returns to `WelcomeEntryScreen` (and with local guest data returns to Guest Mode Dashboard).
+4. **Edge Cases:**
+   - Navigating to `/?auth_error=invalid_oauth_state` with empty `localStorage` strips the query parameter and displays the decoded error inline inside the Right Card of `WelcomeEntryScreen` (no `AuthModal` popup).
+   - Navigating to `/?invite=ABCD1234` with empty `localStorage` displays the Family invitation callout inside the Right Card of `WelcomeEntryScreen`.
+   - Corrupted JSON in `localStorage['patrimoine_eur_guest_v1']` recovers gracefully to `WelcomeEntryScreen` with a visible dismissible warning banner (no crash).
+   - Creating a guest account in Tab B while Tab A sits on `WelcomeEntryScreen` transitions Tab A smoothly into the Guest Mode Dashboard via the `storage` event.

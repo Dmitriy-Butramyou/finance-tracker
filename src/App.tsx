@@ -45,6 +45,7 @@ import {
   SyncStatusBanner,
 } from './components/GuestModeViews';
 import { UserPanelSection } from './components/UserPanelSection';
+import { WelcomeEntryScreen } from './components/WelcomeEntryScreen';
 import { ApiRepository } from './repositories/apiRepository';
 import {
   FinanceRepository,
@@ -71,6 +72,7 @@ import {
   getEntrySignedDelta,
   roundEUR,
 } from './utils/formatters';
+import { resolveAppEntryGate } from './utils/welcomeGate';
 
 type ActiveSection = 'overview' | 'ledger' | 'family' | 'profile' | 'admin';
 
@@ -91,9 +93,19 @@ function MainFinanceTracker() {
   const [guestSummary, setGuestSummary] = useState<GuestDataSummary>(() =>
     localRepository.getGuestSummary()
   );
+  const [guestModeEntered, setGuestModeEntered] = useState(false);
+  const [oauthAuthError, setOauthAuthError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'error'>('idle');
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const syncInFlightRef = useRef(false);
+
+  const hasGuestData = guestSummary.accountCount > 0 || guestSummary.entryCount > 0;
+  const entryGate = resolveAppEntryGate({
+    authReady,
+    userStatus: userProfile ? userProfile.status : null,
+    hasGuestData,
+    guestModeEntered,
+  });
 
   // Auth modal & Clear local guest data confirmation state
   const [authModalOpen, setAuthModalOpen] = useState(false);
@@ -183,6 +195,11 @@ function MainFinanceTracker() {
     setAuthModalOpen(true);
   }, []);
 
+  const handleEnterGuestMode = useCallback(() => {
+    setGuestModeEntered(true);
+    setOauthAuthError(null);
+  }, []);
+
   const resetCollections = useCallback(() => {
     setPersonalAccounts([]);
     setFamilyAccounts([]);
@@ -214,6 +231,8 @@ function MainFinanceTracker() {
     setClearGuestConfirmOpen(false);
     setAuthModalOpen(false);
     setAuthModalInitialError(undefined);
+    setGuestModeEntered(false);
+    setOauthAuthError(null);
     setSyncStatus('idle');
     setSyncErrorMessage(null);
     setErrorBanner(null);
@@ -245,7 +264,7 @@ function MainFinanceTracker() {
     return sessionStorage.getItem('patrimoine_invite_code');
   });
 
-  // Parse ?auth_error=... from URL query string on mount, strip it, and open AuthModal
+  // Parse ?auth_error=... from URL query string on mount and strip it from the address bar
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const authErrorCode = params.get('auth_error');
@@ -257,9 +276,24 @@ function MainFinanceTracker() {
         '',
         `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
       );
-      openAuthModal('signin', getAuthErrorMessage(authErrorCode));
+      setOauthAuthError(getAuthErrorMessage(authErrorCode));
     }
-  }, [openAuthModal]);
+  }, []);
+
+  // Route parsed OAuth errors inline on WelcomeEntryScreen vs. AuthModal on Guest Dashboard
+  useEffect(() => {
+    if (!authReady || !oauthAuthError) return;
+    if (entryGate === 'welcome') {
+      // Rendered inline inside WelcomeEntryScreen's Right Card (no duplicate AuthModal)
+      return;
+    }
+    if (entryGate === 'workspace' && isGuestMode) {
+      openAuthModal('signin', oauthAuthError);
+      setOauthAuthError(null);
+      return;
+    }
+    setOauthAuthError(null);
+  }, [authReady, entryGate, isGuestMode, oauthAuthError, openAuthModal]);
 
   const refreshWorkspaceState = useCallback(
     async (repoOverride?: FinanceRepository) => {
@@ -281,6 +315,7 @@ function MainFinanceTracker() {
           setSyncErrorMessage(null);
           resetCollections();
           localRepository.reloadFromStorage();
+          setGuestModeEntered(localRepository.hasGuestData());
           const guestSnapshot = await localRepository.getWorkspaceData();
           applyWorkspaceSnapshot(guestSnapshot);
           refreshGuestSummary();
@@ -298,6 +333,7 @@ function MainFinanceTracker() {
           resetCollections();
           if (!me.user) {
             localRepository.reloadFromStorage();
+            setGuestModeEntered(localRepository.hasGuestData());
             const guestSnapshot = await localRepository.getWorkspaceData();
             applyWorkspaceSnapshot(guestSnapshot);
             refreshGuestSummary();
@@ -384,12 +420,14 @@ function MainFinanceTracker() {
         // Guest Mode: load local browser ledger
         localRepository.reloadFromStorage();
         surfaceCorruptedStorageWarningIfNeeded();
+        setGuestModeEntered(localRepository.hasGuestData());
         await refreshWorkspaceState(localRepository);
       }
     } catch (error) {
       setUserProfile(null);
       localRepository.reloadFromStorage();
       surfaceCorruptedStorageWarningIfNeeded();
+      setGuestModeEntered(localRepository.hasGuestData());
       await refreshWorkspaceState(localRepository);
       setErrorBanner(
         error instanceof Error ? error.message : 'Could not reach the backend server.'
@@ -426,6 +464,9 @@ function MainFinanceTracker() {
       if (event.key !== null && event.key !== GUEST_STORAGE_KEY) return;
       localRepository.reloadFromStorage();
       surfaceCorruptedStorageWarningIfNeeded();
+      if (localRepository.hasGuestData()) {
+        setGuestModeEntered(true);
+      }
       void refreshWorkspaceState(localRepository);
     };
     window.addEventListener('storage', handleStorage);
@@ -474,6 +515,8 @@ function MainFinanceTracker() {
     (user: UserProfile) => {
       setAuthModalOpen(false);
       setAuthModalInitialError(undefined);
+      setOauthAuthError(null);
+      setErrorBanner(null);
       setUserProfile(user);
       if (user.status === 'approved') {
         void syncGuestDataIfPresent();
@@ -497,6 +540,7 @@ function MainFinanceTracker() {
     localRepository.clearGuestData();
     resetCollections();
     refreshGuestSummary();
+    setGuestModeEntered(true);
     setSearchQuery('');
     setFilterAccountId('ALL');
     setFilterEntryKind('ALL');
@@ -514,6 +558,9 @@ function MainFinanceTracker() {
       // For approved users whose data synced, localStorage is already empty;
       // for pending/rejected users, unsynced pre-registration guest records remain preserved.
       localRepository.reloadFromStorage();
+      if (localRepository.hasGuestData()) {
+        setGuestModeEntered(true);
+      }
       const guestSnapshot = await localRepository.getWorkspaceData();
       applyWorkspaceSnapshot(guestSnapshot);
       refreshGuestSummary();
@@ -926,10 +973,10 @@ function MainFinanceTracker() {
   };
 
   // =========================================================================
-  // RENDER GATES (LOADING, UNAUTHENTICATED, PENDING APPROVAL)
+  // RENDER GATES (LOADING, PENDING APPROVAL, FIRST-VISIT WELCOME)
   // =========================================================================
 
-  if (!authReady) {
+  if (entryGate === 'loading') {
     return (
       <div className="min-h-screen bg-[#FAF8F5] text-[#18181B] flex items-center justify-center p-6">
         <div className="bg-white border border-[#E5E0D8] px-8 py-6 text-center">
@@ -942,13 +989,28 @@ function MainFinanceTracker() {
     );
   }
 
-  if (userProfile && userProfile.status !== 'approved') {
+  if (entryGate === 'approval_gate' && userProfile) {
     return (
       <ApprovalGateScreen
         profile={userProfile}
         guestSummary={guestSummary}
         onRefreshProfile={bootstrapSession}
         onSignOut={handleSignOut}
+      />
+    );
+  }
+
+  if (entryGate === 'welcome') {
+    return (
+      <WelcomeEntryScreen
+        guestSummary={guestSummary}
+        pendingInviteCode={pendingInviteCode}
+        initialError={oauthAuthError ?? undefined}
+        noticeMessage={errorBanner}
+        onDismissNotice={() => setErrorBanner(null)}
+        onClearInitialError={() => setOauthAuthError(null)}
+        onContinueAsGuest={handleEnterGuestMode}
+        onAuthSuccess={handleAuthSuccess}
       />
     );
   }
