@@ -6,9 +6,15 @@ import {
   formatEUR,
   getEntrySignedDelta,
   getTodayDateString,
+  isValidEmail,
+  normalizeEmail,
   roundEUR,
 } from './formatters.ts';
-import type { FinanceAccount, LedgerEntry } from '../types/finance.ts';
+import {
+  type FinanceAccount,
+  type LedgerEntry,
+  VALIDATION_LIMITS,
+} from '../types/finance.ts';
 
 function makeAccount(overrides: Partial<FinanceAccount> = {}): FinanceAccount {
   return {
@@ -106,4 +112,38 @@ test('computeMonthlyGrowth excludes transfers and ignores future months outside 
   assert.equal(lastBucket.deposits, 400);
   assert.equal(lastBucket.withdrawals, 150);
   assert.equal(lastBucket.net, 250);
+});
+
+test('normalizeEmail trims surrounding whitespace and lowercases email addresses', () => {
+  assert.equal(normalizeEmail('  Alice.Beaumont@Family.EU  '), 'alice.beaumont@family.eu');
+  assert.equal(normalizeEmail('\tClara+Ledger@Sub.Domain.ORG\n'), 'clara+ledger@sub.domain.org');
+  assert.equal(normalizeEmail('   '), '');
+  assert.equal(normalizeEmail(''), '');
+});
+
+test('isValidEmail accepts valid formats and rejects malformed or oversized addresses', () => {
+  assert.equal(isValidEmail('alice@domain.eu'), true);
+  assert.equal(isValidEmail('  Alice+vault@mail.sub.domain.co.uk  '), true);
+  assert.equal(isValidEmail('user_123-test@example.org'), true);
+
+  // Exact upper boundary length (VALIDATION_LIMITS.EMAIL_MAX_LENGTH = 254)
+  const suffix = '@domain.eu';
+  const maxValid = `${'a'.repeat(VALIDATION_LIMITS.EMAIL_MAX_LENGTH - suffix.length)}${suffix}`;
+  const tooLong = `${'a'.repeat(VALIDATION_LIMITS.EMAIL_MAX_LENGTH - suffix.length + 1)}${suffix}`;
+  assert.equal(maxValid.length, VALIDATION_LIMITS.EMAIL_MAX_LENGTH);
+  assert.equal(isValidEmail(maxValid), true);
+  assert.equal(isValidEmail(tooLong), false);
+
+  // Malformed addresses
+  assert.equal(isValidEmail(''), false);
+  assert.equal(isValidEmail('   '), false);
+  assert.equal(isValidEmail('alice.domain.eu'), false);
+  assert.equal(isValidEmail('alice@localhost'), false);
+  assert.equal(isValidEmail('alice @domain.eu'), false);
+  assert.equal(isValidEmail('alice@do main.eu'), false);
+  assert.equal(isValidEmail('alice@@domain.eu'), false);
+  assert.equal(isValidEmail('@domain.eu'), false);
+  assert.equal(isValidEmail('alice@'), false);
+  assert.equal(isValidEmail('alice@.eu'), false);
+  assert.equal(isValidEmail('alice@domain.'), false);
 });

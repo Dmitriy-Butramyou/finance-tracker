@@ -29,6 +29,8 @@ export function mapUserRow(row: UserRow): UserProfile {
     role: row.role,
     status: row.status,
     familyId: row.family_id || '',
+    hasPassword: Boolean(row.password_hash),
+    hasGoogle: Boolean(row.google_sub),
     createdAt:
       row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
     updatedAt:
@@ -154,6 +156,11 @@ export async function createSession(
     [tokenHash, userId, expiresAt]
   );
   return rawToken;
+}
+
+export async function rotateUserSessions(client: DbClient, userId: string): Promise<string> {
+  await client.query('DELETE FROM sessions WHERE user_id = $1', [userId]);
+  return createSession(client, userId);
 }
 
 export async function deleteSessionByRawToken(pool: DbPool, rawToken: string): Promise<void> {
