@@ -1,6 +1,6 @@
 ---
 name: feature
-description: Run the end-to-end 4-stage multi-agent feature pipeline (architect -> engineer -> tester -> reviewer) with user spec approval and bounded 3-iteration fix loops. Invoke via /feature <task description> or when implementing any multi-file feature.
+description: Run the end-to-end 4-stage multi-agent feature pipeline (architect -> engineer -> tester -> reviewer) with user spec approval, bounded 3-iteration fix loops, and automatic PR creation to main upon reviewer approval. Invoke via /feature <task description> or when implementing any multi-file feature.
 ---
 
 # `/feature <task description>` — Multi-Agent Feature Pipeline
@@ -47,13 +47,20 @@ Execute the following 5-stage orchestration loop for the requested `<task descri
    - Increment `fix_iterations`.
    - If `fix_iterations > 3`, **escalate to the user** immediately with the remaining review findings and stop.
    - Otherwise, delegate the requested fixes to **`engineer`** (with explicit file assignments), then re-run **Stage 3 (`tester`)** followed by **Stage 4 (`reviewer`)**.
-3. Proceed to Stage 5 only when `reviewer` outputs **`APPROVED`**.
+3. Proceed immediately to Stage 5 once `reviewer` outputs **`APPROVED`**.
 
 ---
 
-## Stage 5 — Final Summary & Delivery
-1. Present a concise summary to the user covering:
+## Stage 5 — Pull Request Creation & Final Summary
+Once `reviewer` outputs **`APPROVED`**:
+1. **Commit and push** all verified changes on the current feature branch (never commit or push directly to `main`).
+2. **Create a Pull Request targeting `main`** (the repository's default branch) via `gh pr create --base main ...` (falling back to `gh api -X POST repos/<owner>/<repo>/pulls` if GraphQL fails). Include in the PR description:
+   - Summary of implemented changes and key files/symbols
+   - Verification results from `tester` (`lint`, `test`, `build`, runtime checks)
+   - Review verdict (`APPROVED`) and fix iterations used
+3. **Do NOT auto-merge the PR** — leave it open for GitHub Actions CI verification and explicit user approval/merge (per `AGENTS.md`).
+4. Present a concise summary to the user including the **PR link**, covering:
    - What was implemented (key files and symbols)
    - Verification results from `tester` (`lint`, `test`, `build`, runtime checks)
    - Review verdict (`APPROVED`) and number of fix iterations used
-2. Offer to (or, if requested, proceed to) commit, push the feature branch, and open a Pull Request targeting `main`.
+   - CI check status (wait for and report the CI result when feasible)
