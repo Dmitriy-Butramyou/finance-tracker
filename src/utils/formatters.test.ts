@@ -3,14 +3,19 @@ import test from 'node:test';
 import {
   computeBalanceHistory,
   computeMonthlyGrowth,
-  formatEUR,
+  formatCompactCurrency,
+  formatCurrency,
   getEntrySignedDelta,
   getTodayDateString,
+  isValidCurrencySymbol,
   isValidEmail,
+  normalizeCurrencySymbol,
   normalizeEmail,
-  roundEUR,
+  roundAmount,
 } from './formatters.ts';
 import {
+  CURRENCY_PRESETS,
+  DEFAULT_CURRENCY_SYMBOL,
   type FinanceAccount,
   type LedgerEntry,
   VALIDATION_LIMITS,
@@ -55,13 +60,140 @@ function makeEntry(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
   };
 }
 
-test('roundEUR and formatEUR handle cent precision and signs', () => {
-  assert.equal(roundEUR(10.1 + 20.2), 30.3);
-  assert.equal(roundEUR(NaN), 0);
-  assert.equal(formatEUR(1234.5), '€1,234.50');
-  assert.equal(formatEUR(50, true), '+€50.00');
-  assert.equal(formatEUR(-50, true), '-€50.00');
-  assert.equal(formatEUR(0, true), '€0.00');
+test('roundAmount handles cent precision, non-finite inputs, and negative zero', () => {
+  assert.equal(roundAmount(10.1 + 20.2), 30.3);
+  assert.equal(roundAmount(NaN), 0);
+  assert.equal(roundAmount(Infinity), 0);
+  assert.equal(roundAmount(-Infinity), 0);
+  assert.equal(Object.is(roundAmount(-0), 0), true);
+  assert.equal(Object.is(roundAmount(-0.001), 0), true);
+});
+
+test('formatCurrency formats default €, glyph symbols, letter-ending symbols, signs, zero, and fallbacks', () => {
+  // Default €
+  assert.equal(formatCurrency(1234.5), '€1,234.50');
+  assert.equal(formatCurrency(50, '€', true), '+€50.00');
+  assert.equal(formatCurrency(-50, '€', true), '-€50.00');
+  assert.equal(formatCurrency(0, '€', true), '€0.00');
+  assert.equal(formatCurrency(-0, '€', true), '€0.00');
+  assert.equal(formatCurrency(-0.001, '€', true), '€0.00');
+
+  // Glyph-ending symbols stay tight before the value
+  assert.equal(formatCurrency(1234.5, '$'), '$1,234.50');
+  assert.equal(formatCurrency(50, '$', true), '+$50.00');
+  assert.equal(formatCurrency(-50, '$', true), '-$50.00');
+  assert.equal(formatCurrency(-0, '$', true), '$0.00');
+  assert.equal(formatCurrency(99.9, '£'), '£99.90');
+  assert.equal(formatCurrency(-12.34, '£'), '-£12.34');
+  assert.equal(formatCurrency(50, 'CA$'), 'CA$50.00');
+  assert.equal(formatCurrency(-50, 'CA$', true), '-CA$50.00');
+  assert.equal(formatCurrency(50, 'CA$', true), '+CA$50.00');
+
+  // Letter-ending symbols insert a space before the value
+  assert.equal(formatCurrency(1234.5, 'CHF'), 'CHF 1,234.50');
+  assert.equal(formatCurrency(-50, 'CHF', true), '-CHF 50.00');
+  assert.equal(formatCurrency(50, 'CHF', true), '+CHF 50.00');
+  assert.equal(formatCurrency(0, 'CHF', true), 'CHF 0.00');
+  assert.equal(formatCurrency(100, 'zł'), 'zł 100.00');
+  assert.equal(formatCurrency(-25.5, 'zł'), '-zł 25.50');
+
+  // Invalid / empty symbols fall back to default €
+  assert.equal(formatCurrency(42, ''), '€42.00');
+  assert.equal(formatCurrency(42, '   '), '€42.00');
+  assert.equal(formatCurrency(42, '123'), '€42.00');
+  assert.equal(formatCurrency(42, '<script>'), '€42.00');
+  assert.equal(formatCurrency(NaN, '$'), '$0.00');
+});
+
+test('formatCompactCurrency formats compact positive, negative, zero, and multi-char symbols', () => {
+  assert.equal(formatCompactCurrency(12500), '€12.5K');
+  assert.equal(formatCompactCurrency(-12500), '-€12.5K');
+  assert.equal(formatCompactCurrency(0), '€0');
+  assert.equal(formatCompactCurrency(-0), '€0');
+  assert.equal(formatCompactCurrency(-12500, '$'), '-$12.5K');
+  assert.equal(formatCompactCurrency(1500000, '$'), '$1.5M');
+  assert.equal(formatCompactCurrency(12500, '£'), '£12.5K');
+  assert.equal(formatCompactCurrency(12500, 'CA$'), 'CA$12.5K');
+  assert.equal(formatCompactCurrency(12500, 'CHF'), 'CHF 12.5K');
+  assert.equal(formatCompactCurrency(-12500, 'CHF'), '-CHF 12.5K');
+  assert.equal(formatCompactCurrency(-12500, 'zł'), '-zł 12.5K');
+  assert.equal(formatCompactCurrency(12500, '999'), '€12.5K');
+  assert.equal(formatCompactCurrency(NaN, '$'), '$0');
+});
+
+test('isValidCurrencySymbol and normalizeCurrencySymbol validate presets, custom symbols, and reject invalid inputs', () => {
+  // All curated presets must be valid and round-trip identically
+  for (const preset of CURRENCY_PRESETS) {
+    assert.equal(
+      isValidCurrencySymbol(preset.symbol),
+      true,
+      `Expected preset symbol ${preset.symbol} (${preset.code}) to be valid`
+    );
+    assert.equal(normalizeCurrencySymbol(preset.symbol), preset.symbol);
+  }
+
+  // Valid custom 1-5 code-point symbols (including multi-byte / surrogate-pair Unicode)
+  for (const validCustom of ['₪', '฿', 'CZK', 'HK$', 'ABCDE', '🪙', '🪙🪙🪙🪙🪙']) {
+    assert.equal(isValidCurrencySymbol(validCustom), true, `Expected ${validCustom} to be valid`);
+    assert.equal(normalizeCurrencySymbol(validCustom), validCustom);
+  }
+
+  // Surrounding whitespace is rejected by strict isValidCurrencySymbol but trimmed by normalizeCurrencySymbol
+  assert.equal(isValidCurrencySymbol(' $ '), false);
+  assert.equal(isValidCurrencySymbol(' CHF'), false);
+  assert.equal(normalizeCurrencySymbol(' $ '), '$');
+  assert.equal(normalizeCurrencySymbol(' CHF '), 'CHF');
+
+  // Non-string values
+  assert.equal(isValidCurrencySymbol(null), false);
+  assert.equal(isValidCurrencySymbol(undefined), false);
+  assert.equal(isValidCurrencySymbol(123), false);
+  assert.equal(isValidCurrencySymbol({}), false);
+  assert.equal(normalizeCurrencySymbol(null), DEFAULT_CURRENCY_SYMBOL);
+  assert.equal(normalizeCurrencySymbol(undefined), DEFAULT_CURRENCY_SYMBOL);
+
+  // Invalid strings: empty, whitespace, >5 code points, digits, signs, HTML/quotes/backslash, control chars
+  const invalidSymbols = [
+    '',
+    '   ',
+    '\t',
+    'U SD',
+    '€\n',
+    'ABCDEF',
+    '🪙🪙🪙🪙🪙🪙',
+    '0',
+    '123',
+    'US1',
+    '+',
+    '-',
+    '+$',
+    '-€',
+    '<',
+    '>',
+    '<script>',
+    '"',
+    "'",
+    '`',
+    '\\',
+    '\u0000',
+    '\u001F',
+    '\u007F',
+    '\u0085',
+    '$\x07',
+  ];
+
+  for (const invalid of invalidSymbols) {
+    assert.equal(
+      isValidCurrencySymbol(invalid),
+      false,
+      `Expected ${JSON.stringify(invalid)} to be invalid`
+    );
+    assert.equal(
+      normalizeCurrencySymbol(invalid),
+      DEFAULT_CURRENCY_SYMBOL,
+      `Expected ${JSON.stringify(invalid)} to normalize to ${DEFAULT_CURRENCY_SYMBOL}`
+    );
+  }
 });
 
 test('getEntrySignedDelta computes signs correctly', () => {

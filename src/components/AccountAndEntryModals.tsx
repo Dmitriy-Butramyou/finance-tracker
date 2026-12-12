@@ -7,7 +7,7 @@ import {
   VALIDATION_LIMITS,
   WorkspaceScope,
 } from '../types/finance';
-import { formatEUR, getTodayDateString, roundEUR } from '../utils/formatters';
+import { formatCurrency, getTodayDateString, roundAmount } from '../utils/formatters';
 
 function useModalEscape(isOpen: boolean, disabled: boolean, onClose: () => void) {
   useEffect(() => {
@@ -36,6 +36,7 @@ interface AccountModalProps {
   editingAccount?: FinanceAccount | null;
   defaultScope: WorkspaceScope;
   hasFamily: boolean;
+  currencySymbol: string;
 }
 
 export const AccountModal: React.FC<AccountModalProps> = ({
@@ -45,6 +46,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   editingAccount,
   defaultScope,
   hasFamily,
+  currencySymbol,
 }) => {
   const [name, setName] = useState('');
   const [category, setCategory] = useState<AccountCategory>('bank');
@@ -96,12 +98,12 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       setError('You must create or join a Family workspace before creating a Family account.');
       return;
     }
-    const parsedBalance = roundEUR(parseFloat(balanceInput || '0'));
+    const parsedBalance = roundAmount(parseFloat(balanceInput || '0'));
     if (
       !Number.isFinite(parsedBalance) ||
-      Math.abs(parsedBalance) > VALIDATION_LIMITS.MAX_EUR_AMOUNT
+      Math.abs(parsedBalance) > VALIDATION_LIMITS.MAX_AMOUNT
     ) {
-      setError('Please enter a valid EUR balance.');
+      setError('Please enter a valid balance.');
       return;
     }
 
@@ -136,7 +138,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6">
         <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
           <h3 id="account-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
-            {editingAccount ? 'Edit EUR Account' : 'Create EUR Account'}
+            {editingAccount ? 'Edit Account' : 'Create Account'}
           </h3>
           <button
             type="button"
@@ -267,11 +269,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           {!editingAccount && (
             <div>
               <label className="block text-xs font-medium text-[#18181B] mb-1.5">
-                Opening Balance (EUR €)
+                Opening Balance
               </label>
-              <div className="relative">
-                <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
-                  €
+              <div className="flex items-center bg-[#FAF8F5] border border-[#E5E0D8] focus-within:border-[#0F5338]">
+                <span className="font-mono text-sm text-[#57534E] pl-3 pr-1.5 select-none shrink-0">
+                  {currencySymbol}
                 </span>
                 <input
                   type="number"
@@ -279,7 +281,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                   required
                   value={balanceInput}
                   onChange={(e) => setBalanceInput(e.target.value)}
-                  className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                  className="w-full py-2 pr-3 bg-transparent text-sm font-mono tabular-nums text-[#18181B] focus:outline-none"
                 />
               </div>
               <p className="text-xs text-[#57534E] mt-1">
@@ -324,6 +326,7 @@ interface EntryModalProps {
   defaultAccountId?: string;
   defaultMode?: EntryModalMode;
   editingEntry?: LedgerEntry | null;
+  currencySymbol: string;
   onSave: (data: {
     entryId?: string;
     accountId: string;
@@ -342,6 +345,7 @@ export const EntryModal: React.FC<EntryModalProps> = ({
   defaultAccountId,
   defaultMode = 'deposit',
   editingEntry,
+  currencySymbol,
   onSave,
 }) => {
   const [accountId, setAccountId] = useState('');
@@ -410,10 +414,10 @@ export const EntryModal: React.FC<EntryModalProps> = ({
   const trimmedAmountStr = amountInput.trim();
   const parsedRawNumber = trimmedAmountStr !== '' ? Number(trimmedAmountStr) : NaN;
   const hasValidTarget = isSetBalanceMode && Number.isFinite(parsedRawNumber);
-  const parsedTargetBalance = hasValidTarget ? roundEUR(parsedRawNumber) : null;
+  const parsedTargetBalance = hasValidTarget ? roundAmount(parsedRawNumber) : null;
   const calculatedDelta =
     isSetBalanceMode && selectedAccount && parsedTargetBalance !== null
-      ? roundEUR(parsedTargetBalance - selectedAccount.balance)
+      ? roundAmount(parsedTargetBalance - selectedAccount.balance)
       : null;
   const isZeroChange = isSetBalanceMode && calculatedDelta === 0;
 
@@ -427,7 +431,7 @@ export const EntryModal: React.FC<EntryModalProps> = ({
     setError(null);
 
     if (!accountId || !selectedAccount) {
-      setError('Please select a target EUR account.');
+      setError('Please select a target account.');
       return;
     }
     if (!VALIDATION_LIMITS.DATE_PATTERN.test(date)) {
@@ -448,18 +452,18 @@ export const EntryModal: React.FC<EntryModalProps> = ({
     if (isSetBalanceMode) {
       if (
         parsedTargetBalance === null ||
-        Math.abs(parsedTargetBalance) > VALIDATION_LIMITS.MAX_EUR_AMOUNT
+        Math.abs(parsedTargetBalance) > VALIDATION_LIMITS.MAX_AMOUNT
       ) {
-        setError('Please enter a valid new total EUR balance.');
+        setError('Please enter a valid new total balance.');
         return;
       }
       if (calculatedDelta === null || calculatedDelta === 0) {
         setError('No change — enter a different total balance to record an update.');
         return;
       }
-      const absDelta = roundEUR(Math.abs(calculatedDelta));
-      if (absDelta > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
-        setError('Calculated balance adjustment exceeds the maximum single-entry EUR limit.');
+      const absDelta = roundAmount(Math.abs(calculatedDelta));
+      if (absDelta > VALIDATION_LIMITS.MAX_AMOUNT) {
+        setError('Calculated balance adjustment exceeds the maximum single-entry limit.');
         return;
       }
       resolvedType = calculatedDelta > 0 ? 'deposit' : 'withdrawal';
@@ -467,13 +471,15 @@ export const EntryModal: React.FC<EntryModalProps> = ({
       finalNote = trimmedNote || 'Balance update';
       targetBalance = parsedTargetBalance;
     } else {
-      const parsedAmount = roundEUR(parseFloat(amountInput));
+      const parsedAmount = roundAmount(parseFloat(amountInput));
       if (
         !Number.isFinite(parsedAmount) ||
         parsedAmount <= 0 ||
-        parsedAmount > VALIDATION_LIMITS.MAX_EUR_AMOUNT
+        parsedAmount > VALIDATION_LIMITS.MAX_AMOUNT
       ) {
-        setError('Please enter a positive EUR amount greater than €0.00.');
+        setError(
+          `Please enter a positive amount greater than ${formatCurrency(0, currencySymbol)}.`
+        );
         return;
       }
       resolvedType = mode === 'withdrawal' ? 'withdrawal' : 'deposit';
@@ -517,9 +523,9 @@ export const EntryModal: React.FC<EntryModalProps> = ({
     ? isZeroChange
       ? 'No Change'
       : calculatedDelta !== null && calculatedDelta > 0
-      ? `Record Gain (${formatEUR(calculatedDelta, true)})`
+      ? `Record Gain (${formatCurrency(calculatedDelta, currencySymbol, true)})`
       : calculatedDelta !== null && calculatedDelta < 0
-      ? `Record Loss (${formatEUR(calculatedDelta, true)})`
+      ? `Record Loss (${formatCurrency(calculatedDelta, currencySymbol, true)})`
       : 'Set New Balance'
     : mode === 'withdrawal'
     ? 'Record Withdrawal (-)'
@@ -539,10 +545,10 @@ export const EntryModal: React.FC<EntryModalProps> = ({
         <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-5">
           <h3 id="entry-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
             {editingEntry
-              ? 'Edit Ledger Entry (EUR)'
+              ? 'Edit Ledger Entry'
               : isSetBalanceMode
-              ? 'Set New Account Balance (EUR)'
-              : 'Log Ledger Entry (EUR)'}
+              ? 'Set New Account Balance'
+              : 'Log Ledger Entry'}
           </h3>
           <button
             type="button"
@@ -633,13 +639,14 @@ export const EntryModal: React.FC<EntryModalProps> = ({
             >
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} ({formatEUR(acc.balance)})
+                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} (
+                  {formatCurrency(acc.balance, currencySymbol)})
                 </option>
               ))}
             </select>
             {selectedAccount && !editingEntry && !isSetBalanceMode && (
               <div className="text-xs text-[#57534E] mt-1 font-mono tabular-nums">
-                Current balance: {formatEUR(selectedAccount.balance)}
+                Current balance: {formatCurrency(selectedAccount.balance, currencySymbol)}
               </div>
             )}
           </div>
@@ -648,11 +655,11 @@ export const EntryModal: React.FC<EntryModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[#18181B] mb-1.5">
-                {isSetBalanceMode ? 'New Total Balance (EUR €)' : 'Amount (EUR €)'}
+                {isSetBalanceMode ? 'New Total Balance' : 'Amount'}
               </label>
-              <div className="relative">
-                <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
-                  €
+              <div className="flex items-center bg-[#FAF8F5] border border-[#E5E0D8] focus-within:border-[#0F5338]">
+                <span className="font-mono text-sm text-[#57534E] pl-3 pr-1.5 select-none shrink-0">
+                  {currencySymbol}
                 </span>
                 <input
                   type="number"
@@ -669,7 +676,7 @@ export const EntryModal: React.FC<EntryModalProps> = ({
                       ? selectedAccount.balance.toFixed(2)
                       : '0.00'
                   }
-                  className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                  className="w-full py-2 pr-3 bg-transparent text-sm font-mono tabular-nums text-[#18181B] focus:outline-none"
                 />
               </div>
             </div>
@@ -694,9 +701,11 @@ export const EntryModal: React.FC<EntryModalProps> = ({
               <div className="flex items-center justify-between font-mono tabular-nums">
                 <span className="text-[#57534E]">Previous → New Balance</span>
                 <span className="text-[#18181B] font-semibold">
-                  {formatEUR(selectedAccount.balance)}
+                  {formatCurrency(selectedAccount.balance, currencySymbol)}
                   {' → '}
-                  {parsedTargetBalance !== null ? formatEUR(parsedTargetBalance) : '—'}
+                  {parsedTargetBalance !== null
+                    ? formatCurrency(parsedTargetBalance, currencySymbol)
+                    : '—'}
                 </span>
               </div>
               <div className="pt-2 border-t border-[#E5E0D8] flex items-center justify-between gap-2">
@@ -705,15 +714,15 @@ export const EntryModal: React.FC<EntryModalProps> = ({
                   <span className="text-[#57534E]">Type current total above</span>
                 ) : calculatedDelta > 0 ? (
                   <span className="font-mono tabular-nums font-semibold text-[#15803D]">
-                    {formatEUR(calculatedDelta, true)} · Gain (Deposit)
+                    {formatCurrency(calculatedDelta, currencySymbol, true)} · Gain (Deposit)
                   </span>
                 ) : calculatedDelta < 0 ? (
                   <span className="font-mono tabular-nums font-semibold text-[#B91C1C]">
-                    {formatEUR(calculatedDelta, true)} · Loss (Withdrawal)
+                    {formatCurrency(calculatedDelta, currencySymbol, true)} · Loss (Withdrawal)
                   </span>
                 ) : (
                   <span className="font-mono tabular-nums font-medium text-[#57534E]">
-                    €0.00 · No change
+                    {formatCurrency(0, currencySymbol)} · No change
                   </span>
                 )}
               </div>
@@ -775,6 +784,7 @@ interface TransferModalProps {
   onClose: () => void;
   accounts: FinanceAccount[];
   defaultFromAccountId?: string;
+  currencySymbol: string;
   onTransfer: (data: {
     fromAccountId: string;
     toAccountId: string;
@@ -789,6 +799,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
   onClose,
   accounts,
   defaultFromAccountId,
+  currencySymbol,
   onTransfer,
 }) => {
   const [fromAccountId, setFromAccountId] = useState('');
@@ -831,7 +842,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
 
   const fromAcc = accounts.find((a) => a.id === fromAccountId);
   const toAcc = accounts.find((a) => a.id === toAccountId);
-  const parsedAmount = roundEUR(parseFloat(amountInput || '0'));
+  const parsedAmount = roundAmount(parseFloat(amountInput || '0'));
   const isCrossWorkspace = fromAcc && toAcc && fromAcc.scope !== toAcc.scope;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -846,8 +857,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
       setError('Source and destination accounts must be different.');
       return;
     }
-    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
-      setError('Please enter a positive EUR transfer amount.');
+    if (!Number.isFinite(parsedAmount) || parsedAmount <= 0 || parsedAmount > VALIDATION_LIMITS.MAX_AMOUNT) {
+      setError('Please enter a positive transfer amount.');
       return;
     }
     if (!VALIDATION_LIMITS.DATE_PATTERN.test(date)) {
@@ -892,7 +903,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
           <div className="flex items-center gap-2">
             <ArrowLeftRight className="w-4 h-4 text-[#0F5338]" />
             <h3 id="transfer-modal-title" className="font-display text-lg font-semibold text-[#18181B]">
-              Transfer EUR Between Accounts
+              Transfer Between Accounts
             </h3>
           </div>
           <button
@@ -924,7 +935,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
             >
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} ({formatEUR(acc.balance)})
+                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} (
+                  {formatCurrency(acc.balance, currencySymbol)})
                 </option>
               ))}
             </select>
@@ -941,7 +953,8 @@ export const TransferModal: React.FC<TransferModalProps> = ({
             >
               {accounts.map((acc) => (
                 <option key={acc.id} value={acc.id}>
-                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} ({formatEUR(acc.balance)})
+                  [{acc.scope === 'personal' ? 'Personal' : 'Family'}] {acc.name} (
+                  {formatCurrency(acc.balance, currencySymbol)})
                 </option>
               ))}
             </select>
@@ -959,11 +972,11 @@ export const TransferModal: React.FC<TransferModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-[#18181B] mb-1.5">
-                Transfer Amount (EUR €)
+                Transfer Amount
               </label>
-              <div className="relative">
-                <span className="font-mono text-sm text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2">
-                  €
+              <div className="flex items-center bg-[#FAF8F5] border border-[#E5E0D8] focus-within:border-[#0F5338]">
+                <span className="font-mono text-sm text-[#57534E] pl-3 pr-1.5 select-none shrink-0">
+                  {currencySymbol}
                 </span>
                 <input
                   type="number"
@@ -973,7 +986,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
                   value={amountInput}
                   onChange={(e) => setAmountInput(e.target.value)}
                   placeholder="0.00"
-                  className="w-full pl-8 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono tabular-nums text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                  className="w-full py-2 pr-3 bg-transparent text-sm font-mono tabular-nums text-[#18181B] focus:outline-none"
                 />
               </div>
             </div>
@@ -997,18 +1010,18 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               <div className="flex justify-between">
                 <span className="text-[#57534E] truncate max-w-[180px]">{fromAcc.name}:</span>
                 <span>
-                  {formatEUR(fromAcc.balance)} →{' '}
+                  {formatCurrency(fromAcc.balance, currencySymbol)} →{' '}
                   <strong className="text-[#B91C1C]">
-                    {formatEUR(roundEUR(fromAcc.balance - parsedAmount))}
+                    {formatCurrency(roundAmount(fromAcc.balance - parsedAmount), currencySymbol)}
                   </strong>
                 </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-[#57534E] truncate max-w-[180px]">{toAcc.name}:</span>
                 <span>
-                  {formatEUR(toAcc.balance)} →{' '}
+                  {formatCurrency(toAcc.balance, currencySymbol)} →{' '}
                   <strong className="text-[#15803D]">
-                    {formatEUR(roundEUR(toAcc.balance + parsedAmount))}
+                    {formatCurrency(roundAmount(toAcc.balance + parsedAmount), currencySymbol)}
                   </strong>
                 </span>
               </div>
@@ -1043,7 +1056,7 @@ export const TransferModal: React.FC<TransferModalProps> = ({
               disabled={submitting || accounts.length < 2}
               className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
             >
-              {submitting ? 'Transferring...' : 'Execute EUR Transfer'}
+              {submitting ? 'Transferring...' : 'Execute Transfer'}
             </button>
           </div>
         </form>

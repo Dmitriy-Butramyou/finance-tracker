@@ -1,5 +1,5 @@
 [Unit]
-Description=Patrimoine EUR Personal & Family Finance Tracker
+Description=FinTrack Personal & Family Finance Tracker
 After=network.target postgresql.service
 Wants=postgresql.service
 

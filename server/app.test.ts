@@ -1549,3 +1549,219 @@ test(
   }
 );
 
+test(
+  'Display currency preference: migration 004 idempotency, registration defaults, PATCH /api/user/preferences & isolation',
+  { skip: !DATABASE_URL && 'DATABASE_URL not set; skipping PostgreSQL integration test' },
+  async () => {
+    const pool = createPool(DATABASE_URL);
+    await runMigrations(pool);
+
+    // 1. Verify 004_user_currency_preference.sql is idempotent if re-executed directly
+    const mig004Sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'server/migrations/004_user_currency_preference.sql'),
+      'utf8'
+    );
+    await pool.query(mig004Sql);
+
+    await pool.query(
+      'TRUNCATE guest_sync_batches, entries, accounts, family_members, families, sessions, users RESTART IDENTITY CASCADE'
+    );
+
+    const app = createApp(pool);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // 2. Newly registered user without currencySymbol defaults to '€' across register, /api/auth/me, and /api/state
+      const aliceReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'alice.curr@example.com', password: 'password123', displayName: 'Alice' },
+      });
+      assert.equal(aliceReg.status, 201);
+      assert.equal(aliceReg.body.user.currencySymbol, '€');
+      const aliceUid = aliceReg.body.user.uid as string;
+      const aliceCookie = aliceReg.cookie!;
+
+      const aliceMeDefault = await apiCall(baseUrl, '/api/auth/me', { cookie: aliceCookie });
+      assert.equal(aliceMeDefault.status, 200);
+      assert.equal(aliceMeDefault.body.user.currencySymbol, '€');
+
+      const aliceStateDefault = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+      assert.equal(aliceStateDefault.status, 200);
+      assert.equal(aliceStateDefault.body.profile.currencySymbol, '€');
+
+      // 3. Registration with optional currencySymbol: '$' persists '$'; invalid '123' returns 400
+      const bobReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'bob.curr@example.com',
+          password: 'password123',
+          displayName: 'Bob',
+          currencySymbol: '$',
+        },
+      });
+      assert.equal(bobReg.status, 201);
+      assert.equal(bobReg.body.user.currencySymbol, '$');
+      const bobUid = bobReg.body.user.uid as string;
+      const bobCookie = bobReg.cookie!;
+
+      const bobMe = await apiCall(baseUrl, '/api/auth/me', { cookie: bobCookie });
+      assert.equal(bobMe.status, 200);
+      assert.equal(bobMe.body.user.currencySymbol, '$');
+
+      const approveBob = await apiCall(baseUrl, `/api/admin/users/${bobUid}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'approved', role: 'user' },
+      });
+      assert.equal(approveBob.status, 200);
+      assert.equal(approveBob.body.user.currencySymbol, '$');
+
+      const bobState = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobState.status, 200);
+      assert.equal(bobState.body.profile.currencySymbol, '$');
+
+      const invalidReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'invalid.curr@example.com',
+          password: 'password123',
+          displayName: 'Invalid Currency',
+          currencySymbol: '123',
+        },
+      });
+      assert.equal(invalidReg.status, 400);
+      assert.match(String(invalidReg.body.error), /Currency symbol/i);
+
+      const invalidUserCount = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM users WHERE email = $1',
+        ['invalid.curr@example.com']
+      );
+      assert.equal(invalidUserCount.rows[0].cnt, 0);
+
+      // 4. PATCH /api/user/preferences: 401 unauthenticated, 403 missing CSRF
+      const unauthPref = await apiCall(baseUrl, '/api/user/preferences', {
+        method: 'PATCH',
+        body: { currencySymbol: '$' },
+      });
+      assert.equal(unauthPref.status, 401);
+
+      const csrfPref = await apiCall(baseUrl, '/api/user/preferences', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        skipCsrf: true,
+        body: { currencySymbol: '$' },
+      });
+      assert.equal(csrfPref.status, 403);
+
+      // 5. Valid preset & custom symbol updates persist across /api/auth/me and /api/state without rotating session
+      for (const symbol of ['$', 'CHF', '₪']) {
+        const updated = await apiCall(baseUrl, '/api/user/preferences', {
+          method: 'PATCH',
+          cookie: aliceCookie,
+          body: { currencySymbol: symbol },
+        });
+        assert.equal(updated.status, 200);
+        assert.equal(updated.body.user.currencySymbol, symbol);
+        assert.equal(updated.cookie, null);
+
+        const meAfter = await apiCall(baseUrl, '/api/auth/me', { cookie: aliceCookie });
+        assert.equal(meAfter.status, 200);
+        assert.equal(meAfter.body.user.currencySymbol, symbol);
+
+        const stateAfter = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+        assert.equal(stateAfter.status, 200);
+        assert.equal(stateAfter.body.profile.currencySymbol, symbol);
+      }
+
+      // 6. Invalid symbols return 400 without mutating DB state
+      const invalidSymbols: unknown[] = [
+        '',
+        '   ',
+        '$ $',
+        'ABCDEF',
+        '123',
+        '<script>',
+        '+$',
+        '-$',
+        '\\$',
+        123,
+        null,
+      ];
+      for (const badSymbol of invalidSymbols) {
+        const res = await apiCall(baseUrl, '/api/user/preferences', {
+          method: 'PATCH',
+          cookie: aliceCookie,
+          body: { currencySymbol: badSymbol },
+        });
+        assert.equal(res.status, 400, `Expected 400 for invalid symbol: ${JSON.stringify(badSymbol)}`);
+        assert.match(String(res.body.error), /Currency symbol/i);
+      }
+
+      const aliceDbRow = await pool.query<{ currency_symbol: string }>(
+        'SELECT currency_symbol FROM users WHERE uid = $1',
+        [aliceUid]
+      );
+      assert.equal(aliceDbRow.rows[0].currency_symbol, '₪');
+
+      const aliceMeUnchanged = await apiCall(baseUrl, '/api/auth/me', { cookie: aliceCookie });
+      assert.equal(aliceMeUnchanged.status, 200);
+      assert.equal(aliceMeUnchanged.body.user.currencySymbol, '₪');
+
+      // 7. User isolation: updating Alice's currency does not change Bob's currency
+      const aliceToPound = await apiCall(baseUrl, '/api/user/preferences', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { currencySymbol: '£' },
+      });
+      assert.equal(aliceToPound.status, 200);
+      assert.equal(aliceToPound.body.user.currencySymbol, '£');
+
+      const bobMeAfterAlice = await apiCall(baseUrl, '/api/auth/me', { cookie: bobCookie });
+      assert.equal(bobMeAfterAlice.status, 200);
+      assert.equal(bobMeAfterAlice.body.user.currencySymbol, '$');
+
+      const bobStateAfterAlice = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobStateAfterAlice.status, 200);
+      assert.equal(bobStateAfterAlice.body.profile.currencySymbol, '$');
+
+      // 8. Verify currency-agnostic amount error messages (no leftover "EUR" or "€0.00")
+      const accRes = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          name: 'Checking',
+          category: 'bank',
+          scope: 'personal',
+          initialBalance: 100,
+          visibleToFamily: false,
+        },
+      });
+      assert.equal(accRes.status, 201);
+      const accId = accRes.body.account.id as string;
+
+      const zeroEntry = await apiCall(baseUrl, '/api/entries', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          accountId: accId,
+          type: 'deposit',
+          amount: 0,
+          date: '2026-12-12',
+          note: 'Zero test',
+        },
+      });
+      assert.equal(zeroEntry.status, 400);
+      assert.equal(zeroEntry.body.error, 'Amount must be greater than 0.');
+      assert.doesNotMatch(String(zeroEntry.body.error), /EUR|€0\.00/);
+    } finally {
+      server.close();
+      await pool.end();
+    }
+  }
+);
+
+

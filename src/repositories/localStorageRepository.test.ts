@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  GUEST_CURRENCY_STORAGE_KEY,
   GUEST_DISPLAY_NAME,
   GUEST_OWNER_ID,
   GUEST_STORAGE_KEY,
 } from './financeRepository.ts';
 import { LocalStorageRepository } from './localStorageRepository.ts';
-import { VALIDATION_LIMITS } from '../types/finance.ts';
+import { DEFAULT_CURRENCY_SYMBOL, VALIDATION_LIMITS } from '../types/finance.ts';
 import { getTodayDateString } from '../utils/formatters.ts';
 
 class MemoryStorage implements Storage {
@@ -178,7 +179,7 @@ test('Account CRUD & Opening Balance: positive, negative, zero balances and vali
         name: 'Too Big',
         category: 'bank',
         scope: 'personal',
-        initialBalance: VALIDATION_LIMITS.MAX_EUR_AMOUNT + 1,
+        initialBalance: VALIDATION_LIMITS.MAX_AMOUNT + 1,
         visibleToFamily: false,
       }),
     /exceeds the permitted limit/i
@@ -402,7 +403,7 @@ test('Entry CRUD, float cent precision (0.1 + 0.2 === 0.3), and targetBalance re
         date: '2026-12-05',
         note: '',
       }),
-    /greater than €0\.00/i
+    /greater than 0/i
   );
   await assert.rejects(
     () =>
@@ -785,4 +786,79 @@ test('Sync Payload & Clear: stable syncId, exact normalized payload, and fresh s
   assert.ok(payload3);
   assert.match(payload3.syncId, UUID_REGEX);
   assert.notEqual(payload3.syncId, payload1.syncId);
+});
+
+test('Guest Currency Preference: default, persistence, validation, degraded fallback, clearGuestData preservation, and cross-tab reload', async () => {
+  const storage = new MemoryStorage();
+  const repo = new LocalStorageRepository(storage);
+
+  // Defaults to '€'
+  assert.equal(repo.getCurrencySymbol(), DEFAULT_CURRENCY_SYMBOL);
+  assert.equal(repo.getCurrencySymbol(), '€');
+
+  // Valid presets and trimmed custom symbols persist to GUEST_CURRENCY_STORAGE_KEY
+  assert.equal(repo.setCurrencySymbol('$'), '$');
+  assert.equal(repo.getCurrencySymbol(), '$');
+  assert.equal(storage.getItem(GUEST_CURRENCY_STORAGE_KEY), '$');
+
+  assert.equal(repo.setCurrencySymbol('  CHF  '), 'CHF');
+  assert.equal(repo.getCurrencySymbol(), 'CHF');
+  assert.equal(storage.getItem(GUEST_CURRENCY_STORAGE_KEY), 'CHF');
+
+  // Re-instantiating from same storage reloads persisted symbol
+  const repoReloaded = new LocalStorageRepository(storage);
+  assert.equal(repoReloaded.getCurrencySymbol(), 'CHF');
+
+  // Invalid symbols throw descriptive error and do not mutate stored preference
+  for (const invalid of ['', '   ', '123', 'ABCDEF', '+$', '-$', '<$>', '€ $', 'a\\b']) {
+    assert.throws(
+      () => repo.setCurrencySymbol(invalid),
+      /Currency symbol must be 1–5 valid non-numeric characters/i
+    );
+  }
+  assert.equal(repo.getCurrencySymbol(), 'CHF');
+  assert.equal(storage.getItem(GUEST_CURRENCY_STORAGE_KEY), 'CHF');
+
+  // Survives clearGuestData() (clears accounts/entries only, preserves currency preference)
+  await repo.createAccount({
+    name: 'Temp Wallet',
+    category: 'cash',
+    scope: 'personal',
+    initialBalance: 50,
+    visibleToFamily: false,
+  });
+  repo.clearGuestData();
+  assert.equal(storage.getItem(GUEST_STORAGE_KEY), null);
+  assert.equal(storage.getItem(GUEST_CURRENCY_STORAGE_KEY), 'CHF');
+  assert.equal(repo.getCurrencySymbol(), 'CHF');
+
+  // Cross-tab reloadFromStorage picks up external currency update even when guest ledger is empty
+  storage.setItem(GUEST_CURRENCY_STORAGE_KEY, '£');
+  repo.reloadFromStorage();
+  assert.equal(repo.getCurrencySymbol(), '£');
+
+  // Corrupted/tampered currency key falls back silently to '€' without setting hadCorruptedData
+  storage.setItem(GUEST_CURRENCY_STORAGE_KEY, '<script>');
+  repo.reloadFromStorage();
+  assert.equal(repo.getCurrencySymbol(), '€');
+  assert.equal(repo.hadCorruptedData, false);
+
+  // Degraded storage (SecurityError) allows in-memory currency switching without throwing
+  const blockedStorage = new MemoryStorage();
+  const secErr = new Error('The operation is insecure.');
+  secErr.name = 'SecurityError';
+  blockedStorage.failOnGetError = secErr;
+  const degradedRepo = new LocalStorageRepository(blockedStorage);
+  assert.equal(degradedRepo.isStorageDegraded, true);
+  assert.equal(degradedRepo.getCurrencySymbol(), '€');
+  assert.equal(degradedRepo.setCurrencySymbol('zł'), 'zł');
+  assert.equal(degradedRepo.getCurrencySymbol(), 'zł');
+
+  // Runtime SecurityError during setItem degrades cleanly and keeps in-memory symbol
+  const failWriteStorage = new MemoryStorage();
+  const runtimeDegradeRepo = new LocalStorageRepository(failWriteStorage);
+  failWriteStorage.failOnSetError = secErr;
+  assert.equal(runtimeDegradeRepo.setCurrencySymbol('CA$'), 'CA$');
+  assert.equal(runtimeDegradeRepo.isStorageDegraded, true);
+  assert.equal(runtimeDegradeRepo.getCurrencySymbol(), 'CA$');
 });

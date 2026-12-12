@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
 import type { DbClient, DbPool } from './db.js';
-import type { ApprovalStatus, UserProfile, UserRole } from '../src/types/finance.js';
+import {
+  DEFAULT_CURRENCY_SYMBOL,
+  type ApprovalStatus,
+  type UserProfile,
+  type UserRole,
+} from '../src/types/finance.js';
 
 export const SESSION_COOKIE_NAME = 'patrimoine_session';
 export const OAUTH_STATE_COOKIE_NAME = 'patrimoine_oauth_state';
@@ -17,6 +22,7 @@ export interface UserRow {
   role: UserRole;
   status: ApprovalStatus;
   family_id: string | null;
+  currency_symbol: string;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -29,6 +35,7 @@ export function mapUserRow(row: UserRow): UserProfile {
     role: row.role,
     status: row.status,
     familyId: row.family_id || '',
+    currencySymbol: row.currency_symbol || DEFAULT_CURRENCY_SYMBOL,
     hasPassword: Boolean(row.password_hash),
     hasGoogle: Boolean(row.google_sub),
     createdAt:

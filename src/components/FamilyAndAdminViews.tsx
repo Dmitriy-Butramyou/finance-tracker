@@ -20,12 +20,13 @@ import {
   UserRole,
   VALIDATION_LIMITS,
 } from '../types/finance';
-import { formatDateDisplay, formatEUR } from '../utils/formatters';
+import { formatCurrency, formatDateDisplay } from '../utils/formatters';
 
 interface FamilyWorkspaceSectionProps {
   profile: UserProfile;
   family: FamilyWorkspace | null;
   familyAccounts: FinanceAccount[];
+  currencySymbol: string;
   pendingInviteCode: string | null;
   onCreateFamily: (familyName: string) => Promise<void>;
   onJoinFamily: (inviteCode: string) => Promise<void>;
@@ -37,6 +38,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
   profile,
   family,
   familyAccounts,
+  currencySymbol,
   pendingInviteCode,
   onCreateFamily,
   onJoinFamily,
@@ -171,7 +173,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
               </div>
               <p className="text-xs text-[#57534E]">
                 Enter the 8-character invite code shared by a family member to gain collaborator
-                access to their shared EUR accounts.
+                access to their shared family accounts.
               </p>
               <div>
                 <label className="block text-xs font-medium text-[#18181B] mb-1.5">
@@ -183,7 +185,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
                   maxLength={VALIDATION_LIMITS.FAMILY_ID_MAX_LENGTH}
                   value={inviteCodeInput}
                   onChange={(e) => setInviteCodeInput(e.target.value.toUpperCase())}
-                  placeholder="e.g. EUR7K9M2"
+                  placeholder="e.g. FAM7K9M2"
                   className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono uppercase text-[#18181B] focus:outline-none focus:border-[#0F5338]"
                 />
               </div>
@@ -202,7 +204,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
   }
 
   const inviteUrl = `${window.location.origin}${window.location.pathname}?invite=${family.inviteCode}`;
-  const totalFamilyEUR = familyAccounts.reduce((sum, acc) => sum + acc.balance, 0);
+  const totalFamilyBalance = familyAccounts.reduce((sum, acc) => sum + acc.balance, 0);
 
   return (
     <div className="space-y-6">
@@ -362,7 +364,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
                 Accounts Visible in Family ({familyAccounts.length})
               </h3>
               <span className="font-mono text-sm font-semibold tabular-nums text-[#0F5338]">
-                Total: {formatEUR(totalFamilyEUR)}
+                Total: {formatCurrency(totalFamilyBalance, currencySymbol)}
               </span>
             </div>
             {familyAccounts.length === 0 ? (
@@ -398,7 +400,7 @@ export const FamilyWorkspaceSection: React.FC<FamilyWorkspaceSectionProps> = ({
                         )}
                       </div>
                       <span className="font-mono font-semibold tabular-nums text-[#18181B] shrink-0">
-                        {formatEUR(acc.balance)}
+                        {formatCurrency(acc.balance, currencySymbol)}
                       </span>
                     </div>
                   );

@@ -8,6 +8,7 @@ import type {
 } from '../types/finance.ts';
 
 export const GUEST_STORAGE_KEY = 'patrimoine_eur_guest_v1';
+export const GUEST_CURRENCY_STORAGE_KEY = 'fintrack_currency_symbol_v1';
 export const GUEST_OWNER_ID = 'guest_local';
 export const GUEST_DISPLAY_NAME = 'Guest (Local)';
 

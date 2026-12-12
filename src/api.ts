@@ -73,7 +73,12 @@ export const api = {
 
   getMe: () => request<{ user: UserProfile | null }>('/api/auth/me'),
 
-  register: (data: { email: string; password: string; displayName: string }) =>
+  register: (data: {
+    email: string;
+    password: string;
+    displayName: string;
+    currencySymbol?: string;
+  }) =>
     request<{ user: UserProfile }>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -198,6 +203,12 @@ export const api = {
 
   updateProfile: (data: { displayName: string }) =>
     request<{ user: UserProfile }>('/api/user/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  updatePreferences: (data: { currencySymbol: string }) =>
+    request<{ user: UserProfile }>('/api/user/preferences', {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),

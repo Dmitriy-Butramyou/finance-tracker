@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeftRight,
   Building2,
+  Coins,
   Edit3,
   HardDrive,
   Landmark,
@@ -33,6 +34,7 @@ import {
   AuthModal,
   getAuthErrorMessage,
 } from './components/AuthAndApprovalGate';
+import { CurrencyModal } from './components/CurrencySettings';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   AdminApprovalSection,
@@ -49,6 +51,7 @@ import { WelcomeEntryScreen } from './components/WelcomeEntryScreen';
 import { ApiRepository } from './repositories/apiRepository';
 import {
   FinanceRepository,
+  GUEST_CURRENCY_STORAGE_KEY,
   GUEST_OWNER_ID,
   GUEST_STORAGE_KEY,
   WorkspaceFinanceSnapshot,
@@ -67,12 +70,16 @@ import {
   WorkspaceView,
 } from './types/finance';
 import {
+  formatCurrency,
   formatDateDisplay,
-  formatEUR,
   getEntrySignedDelta,
-  roundEUR,
+  normalizeCurrencySymbol,
+  roundAmount,
 } from './utils/formatters';
 import { resolveAppEntryGate } from './utils/welcomeGate';
+
+const INVITE_CODE_STORAGE_KEY = 'fintrack_invite_code';
+const LEGACY_INVITE_CODE_STORAGE_KEY = 'patrimoine_invite_code';
 
 type ActiveSection = 'overview' | 'ledger' | 'family' | 'profile' | 'admin';
 
@@ -83,11 +90,21 @@ function MainFinanceTracker() {
   // Storage repositories (LocalStorage for Guest Mode, PostgreSQL API for approved users)
   const localRepository = useMemo(() => new LocalStorageRepository(), []);
   const apiRepository = useMemo(() => new ApiRepository(), []);
+  const isAuthenticated = Boolean(userProfile);
   const isApprovedUser = userProfile?.status === 'approved';
   const isGuestMode = !userProfile;
   const activeRepository: FinanceRepository = isApprovedUser ? apiRepository : localRepository;
   const activeRepositoryRef = useRef<FinanceRepository>(activeRepository);
   activeRepositoryRef.current = activeRepository;
+
+  // Display currency symbol state (per-user DB preference when authenticated, localStorage in Guest Mode)
+  const [guestCurrencySymbol, setGuestCurrencySymbol] = useState<string>(() =>
+    localRepository.getCurrencySymbol()
+  );
+  const activeCurrencySymbol =
+    isAuthenticated && userProfile
+      ? normalizeCurrencySymbol(userProfile.currencySymbol)
+      : guestCurrencySymbol;
 
   // Guest storage & post-auth sync state
   const [guestSummary, setGuestSummary] = useState<GuestDataSummary>(() =>
@@ -146,6 +163,7 @@ function MainFinanceTracker() {
 
   const [transferModalOpen, setTransferModalOpen] = useState(false);
   const [transferDefaultFromId, setTransferDefaultFromId] = useState<string | undefined>(undefined);
+  const [currencyModalOpen, setCurrencyModalOpen] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<
     | { kind: 'account'; account: FinanceAccount }
@@ -227,6 +245,7 @@ function MainFinanceTracker() {
     setEditingEntry(null);
     setTransferModalOpen(false);
     setTransferDefaultFromId(undefined);
+    setCurrencyModalOpen(false);
     setDeleteTarget(null);
     setClearGuestConfirmOpen(false);
     setAuthModalOpen(false);
@@ -258,11 +277,28 @@ function MainFinanceTracker() {
     const params = new URLSearchParams(window.location.search);
     const code = params.get('invite')?.trim().toUpperCase() || null;
     if (code) {
-      sessionStorage.setItem('patrimoine_invite_code', code);
+      sessionStorage.setItem(INVITE_CODE_STORAGE_KEY, code);
+      sessionStorage.removeItem(LEGACY_INVITE_CODE_STORAGE_KEY);
       return code;
     }
-    return sessionStorage.getItem('patrimoine_invite_code');
+    const current = sessionStorage.getItem(INVITE_CODE_STORAGE_KEY);
+    if (current) {
+      return current;
+    }
+    const legacy = sessionStorage.getItem(LEGACY_INVITE_CODE_STORAGE_KEY);
+    if (legacy) {
+      sessionStorage.setItem(INVITE_CODE_STORAGE_KEY, legacy);
+      sessionStorage.removeItem(LEGACY_INVITE_CODE_STORAGE_KEY);
+      return legacy;
+    }
+    return null;
   });
+
+  const clearPendingInviteCode = useCallback(() => {
+    sessionStorage.removeItem(INVITE_CODE_STORAGE_KEY);
+    sessionStorage.removeItem(LEGACY_INVITE_CODE_STORAGE_KEY);
+    setPendingInviteCode(null);
+  }, []);
 
   // Parse ?auth_error=... from URL query string on mount and strip it from the address bar
   useEffect(() => {
@@ -315,6 +351,7 @@ function MainFinanceTracker() {
           setSyncErrorMessage(null);
           resetCollections();
           localRepository.reloadFromStorage();
+          setGuestCurrencySymbol(localRepository.getCurrencySymbol());
           setGuestModeEntered(localRepository.hasGuestData());
           const guestSnapshot = await localRepository.getWorkspaceData();
           applyWorkspaceSnapshot(guestSnapshot);
@@ -333,6 +370,7 @@ function MainFinanceTracker() {
           resetCollections();
           if (!me.user) {
             localRepository.reloadFromStorage();
+            setGuestCurrencySymbol(localRepository.getCurrencySymbol());
             setGuestModeEntered(localRepository.hasGuestData());
             const guestSnapshot = await localRepository.getWorkspaceData();
             applyWorkspaceSnapshot(guestSnapshot);
@@ -419,6 +457,7 @@ function MainFinanceTracker() {
       } else {
         // Guest Mode: load local browser ledger
         localRepository.reloadFromStorage();
+        setGuestCurrencySymbol(localRepository.getCurrencySymbol());
         surfaceCorruptedStorageWarningIfNeeded();
         setGuestModeEntered(localRepository.hasGuestData());
         await refreshWorkspaceState(localRepository);
@@ -426,6 +465,7 @@ function MainFinanceTracker() {
     } catch (error) {
       setUserProfile(null);
       localRepository.reloadFromStorage();
+      setGuestCurrencySymbol(localRepository.getCurrencySymbol());
       surfaceCorruptedStorageWarningIfNeeded();
       setGuestModeEntered(localRepository.hasGuestData());
       await refreshWorkspaceState(localRepository);
@@ -461,13 +501,22 @@ function MainFinanceTracker() {
   useEffect(() => {
     if (!authReady || !isGuestMode) return;
     const handleStorage = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== GUEST_STORAGE_KEY) return;
+      if (
+        event.key !== null &&
+        event.key !== GUEST_STORAGE_KEY &&
+        event.key !== GUEST_CURRENCY_STORAGE_KEY
+      ) {
+        return;
+      }
       localRepository.reloadFromStorage();
+      setGuestCurrencySymbol(localRepository.getCurrencySymbol());
       surfaceCorruptedStorageWarningIfNeeded();
       if (localRepository.hasGuestData()) {
         setGuestModeEntered(true);
       }
-      void refreshWorkspaceState(localRepository);
+      if (event.key === null || event.key === GUEST_STORAGE_KEY) {
+        void refreshWorkspaceState(localRepository);
+      }
     };
     window.addEventListener('storage', handleStorage);
     return () => window.removeEventListener('storage', handleStorage);
@@ -558,6 +607,7 @@ function MainFinanceTracker() {
       // For approved users whose data synced, localStorage is already empty;
       // for pending/rejected users, unsynced pre-registration guest records remain preserved.
       localRepository.reloadFromStorage();
+      setGuestCurrencySymbol(localRepository.getCurrencySymbol());
       if (localRepository.hasGuestData()) {
         setGuestModeEntered(true);
       }
@@ -703,28 +753,28 @@ function MainFinanceTracker() {
 
   // Totals & Category Breakdown for Active View
   const metrics = useMemo(() => {
-    const totalBalance = roundEUR(
+    const totalBalance = roundAmount(
       visibleAccounts.reduce((sum, acc) => sum + acc.balance, 0)
     );
-    const bankTotal = roundEUR(
+    const bankTotal = roundAmount(
       visibleAccounts
         .filter((a) => a.category === 'bank')
         .reduce((sum, acc) => sum + acc.balance, 0)
     );
-    const cashTotal = roundEUR(
+    const cashTotal = roundAmount(
       visibleAccounts
         .filter((a) => a.category === 'cash')
         .reduce((sum, acc) => sum + acc.balance, 0)
     );
-    const savingsTotal = roundEUR(
+    const savingsTotal = roundAmount(
       visibleAccounts
         .filter((a) => a.category === 'savings')
         .reduce((sum, acc) => sum + acc.balance, 0)
     );
-    const personalTotal = roundEUR(
+    const personalTotal = roundAmount(
       personalAccounts.reduce((sum, acc) => sum + acc.balance, 0)
     );
-    const familyTotal = roundEUR(
+    const familyTotal = roundAmount(
       familyVisibleAccounts.reduce((sum, acc) => sum + acc.balance, 0)
     );
     return {
@@ -798,7 +848,7 @@ function MainFinanceTracker() {
       visibleToFamily: resolvedVisibility,
     });
     await refreshWorkspaceState();
-    showToast(`Created EUR account "${data.name}".`);
+    showToast(`Created account "${data.name}".`);
   };
 
   const handleDeleteAccount = async (account: FinanceAccount) => {
@@ -840,15 +890,20 @@ function MainFinanceTracker() {
 
     if (typeof data.targetBalance === 'number') {
       showToast(
-        `Updated "${result.accountName}" to ${formatEUR(result.nextBalance)} (${formatEUR(
+        `Updated "${result.accountName}" to ${formatCurrency(
+          result.nextBalance,
+          activeCurrencySymbol
+        )} (${formatCurrency(
           result.signedDelta,
+          activeCurrencySymbol,
           true
         )} ${result.resolvedType === 'deposit' ? 'gain' : 'loss'}).`
       );
     } else {
       showToast(
-        `Recorded ${result.resolvedType === 'deposit' ? '+' : '-'}${formatEUR(
-          result.resolvedAmount
+        `Recorded ${result.resolvedType === 'deposit' ? '+' : '-'}${formatCurrency(
+          result.resolvedAmount,
+          activeCurrencySymbol
         )} on ${result.accountName}.`
       );
     }
@@ -870,7 +925,10 @@ function MainFinanceTracker() {
     const result = await activeRepository.createTransfer(data);
     await refreshWorkspaceState();
     showToast(
-      `Transferred ${formatEUR(result.amount)} from ${result.fromName} to ${result.toName}.`
+      `Transferred ${formatCurrency(
+        result.amount,
+        activeCurrencySymbol
+      )} from ${result.fromName} to ${result.toName}.`
     );
   };
 
@@ -878,8 +936,7 @@ function MainFinanceTracker() {
     if (!isApprovedUser) return;
     const res = await api.createFamily(familyName);
     await refreshWorkspaceState(apiRepository);
-    sessionStorage.removeItem('patrimoine_invite_code');
-    setPendingInviteCode(null);
+    clearPendingInviteCode();
     showToast(
       `Created Family workspace "${res.family.name}" (Invite Code: ${res.family.inviteCode}).`
     );
@@ -889,8 +946,7 @@ function MainFinanceTracker() {
     if (!isApprovedUser) return;
     const res = await api.joinFamily(inviteCode);
     await refreshWorkspaceState(apiRepository);
-    sessionStorage.removeItem('patrimoine_invite_code');
-    setPendingInviteCode(null);
+    clearPendingInviteCode();
     if (window.location.search.includes('invite=')) {
       window.history.replaceState({}, '', window.location.pathname);
     }
@@ -962,10 +1018,27 @@ function MainFinanceTracker() {
     showToast('Password updated. Other active sessions were signed out.');
   };
 
+  const handleUpdateCurrencySymbol = useCallback(
+    async (symbol: string): Promise<void> => {
+      if (isAuthenticated && userProfile) {
+        const res = await api.updatePreferences({ currencySymbol: symbol });
+        setUserProfile(res.user);
+        showToast(`Display currency updated to ${res.user.currencySymbol}.`);
+        return;
+      }
+      const saved = localRepository.setCurrencySymbol(symbol);
+      setGuestCurrencySymbol(saved);
+      showToast(`Display currency updated to ${saved}.`);
+    },
+    [isAuthenticated, localRepository, showToast, userProfile]
+  );
+
   const handleDeleteUserAccount = async () => {
     if (!isApprovedUser) return;
     await api.deleteUserAccount();
     localRepository.clearGuestData();
+    localRepository.reloadFromStorage();
+    setGuestCurrencySymbol(localRepository.getCurrencySymbol());
     setUserProfile(null);
     resetCollections();
     resetTransientUiState();
@@ -980,7 +1053,7 @@ function MainFinanceTracker() {
     return (
       <div className="min-h-screen bg-[#FAF8F5] text-[#18181B] flex items-center justify-center p-6">
         <div className="bg-white border border-[#E5E0D8] px-8 py-6 text-center">
-          <div className="font-display text-lg font-semibold mb-1">Patrimoine EUR</div>
+          <div className="font-display text-lg font-semibold mb-1">FinTrack</div>
           <div className="text-xs text-[#57534E] font-mono">
             Verifying security credentials &amp; ledger state...
           </div>
@@ -994,6 +1067,7 @@ function MainFinanceTracker() {
       <ApprovalGateScreen
         profile={userProfile}
         guestSummary={guestSummary}
+        currencySymbol={activeCurrencySymbol}
         onRefreshProfile={bootstrapSession}
         onSignOut={handleSignOut}
       />
@@ -1005,6 +1079,7 @@ function MainFinanceTracker() {
       <WelcomeEntryScreen
         guestSummary={guestSummary}
         pendingInviteCode={pendingInviteCode}
+        currencySymbol={activeCurrencySymbol}
         initialError={oauthAuthError ?? undefined}
         noticeMessage={errorBanner}
         onDismissNotice={() => setErrorBanner(null)}
@@ -1034,7 +1109,7 @@ function MainFinanceTracker() {
           }}
           className="font-display text-lg font-semibold tracking-tight text-[#18181B] whitespace-nowrap shrink-0"
         >
-          Patrimoine EUR
+          FinTrack
         </a>
 
         {/* Zone 2: 4 Concise Single-Line Nav Links */}
@@ -1122,7 +1197,7 @@ function MainFinanceTracker() {
             }}
             className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            + Log EUR Entry
+            + Log Entry
           </button>
         </div>
       </header>
@@ -1287,11 +1362,11 @@ function MainFinanceTracker() {
                 </div>
               )}
               <div>
-                <span>Personal: {formatEUR(metrics.personalTotal)}</span>
+                <span>Personal: {formatCurrency(metrics.personalTotal, activeCurrencySymbol)}</span>
                 {hasFamily && (
                   <>
                     <span> · </span>
-                    <span>Family: {formatEUR(metrics.familyTotal)}</span>
+                    <span>Family: {formatCurrency(metrics.familyTotal, activeCurrencySymbol)}</span>
                   </>
                 )}
               </div>
@@ -1326,7 +1401,18 @@ function MainFinanceTracker() {
               className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
               <ArrowLeftRight className="w-3.5 h-3.5 text-[#0F5338]" />
-              <span>Transfer EUR</span>
+              <span>Transfer</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setCurrencyModalOpen(true)}
+              className="px-3.5 py-2 bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA] text-[#18181B] text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Coins className="w-3.5 h-3.5 text-[#0F5338]" />
+              <span>
+                Currency: <span className="font-mono font-semibold">{activeCurrencySymbol}</span>
+              </span>
             </button>
 
             {isGuestMode ? (
@@ -1393,10 +1479,7 @@ function MainFinanceTracker() {
               )}
               <button
                 type="button"
-                onClick={() => {
-                  sessionStorage.removeItem('patrimoine_invite_code');
-                  setPendingInviteCode(null);
-                }}
+                onClick={clearPendingInviteCode}
                 className="px-2.5 py-1.5 text-xs text-[#57534E] hover:text-[#18181B] cursor-pointer"
               >
                 Dismiss
@@ -1408,18 +1491,18 @@ function MainFinanceTracker() {
         {/* SECTION 1: DASHBOARD OVERVIEW */}
         {activeSection === 'overview' && (
           <div className="space-y-8">
-            {/* Total EUR Balance & Asset Breakdown Strip */}
+            {/* Total Balance & Asset Breakdown Strip */}
             <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-[#E5E0D8] p-6">
                 <div className="text-xs text-[#57534E] mb-2">
                   {effectiveWorkspaceView === 'personal'
-                    ? 'Personal Net Balance (EUR)'
+                    ? 'Personal Net Balance'
                     : effectiveWorkspaceView === 'family'
-                    ? 'Family Shared Balance (EUR)'
-                    : 'Combined Total Balance (EUR)'}
+                    ? 'Family Shared Balance'
+                    : 'Combined Total Balance'}
                 </div>
                 <div className="font-mono text-3xl font-semibold tabular-nums text-[#18181B] mb-2">
-                  {formatEUR(metrics.totalBalance)}
+                  {formatCurrency(metrics.totalBalance, activeCurrencySymbol)}
                 </div>
                 <div className="text-xs text-[#57534E]">
                   {visibleAccounts.length} Active Account{visibleAccounts.length === 1 ? '' : 's'} ·{' '}
@@ -1429,11 +1512,11 @@ function MainFinanceTracker() {
 
               <div className="bg-white border border-[#E5E0D8] p-6">
                 <div className="flex items-center justify-between text-xs text-[#57534E] mb-2">
-                  <span>Bank Accounts (EUR)</span>
+                  <span>Bank Accounts</span>
                   <Landmark className="w-4 h-4 text-[#0F5338]" />
                 </div>
                 <div className="font-mono text-2xl font-semibold tabular-nums text-[#18181B] mb-2">
-                  {formatEUR(metrics.bankTotal)}
+                  {formatCurrency(metrics.bankTotal, activeCurrencySymbol)}
                 </div>
                 <div className="text-xs text-[#57534E]">
                   {visibleAccounts.filter((a) => a.category === 'bank').length} Checking / Bank
@@ -1443,11 +1526,11 @@ function MainFinanceTracker() {
 
               <div className="bg-white border border-[#E5E0D8] p-6">
                 <div className="flex items-center justify-between text-xs text-[#57534E] mb-2">
-                  <span>Cash Savings (EUR)</span>
+                  <span>Cash Savings</span>
                   <Wallet className="w-4 h-4 text-[#0F5338]" />
                 </div>
                 <div className="font-mono text-2xl font-semibold tabular-nums text-[#18181B] mb-2">
-                  {formatEUR(metrics.cashTotal)}
+                  {formatCurrency(metrics.cashTotal, activeCurrencySymbol)}
                 </div>
                 <div className="text-xs text-[#57534E]">
                   {visibleAccounts.filter((a) => a.category === 'cash').length} Physical Cash
@@ -1457,11 +1540,11 @@ function MainFinanceTracker() {
 
               <div className="bg-white border border-[#E5E0D8] p-6">
                 <div className="flex items-center justify-between text-xs text-[#57534E] mb-2">
-                  <span>Savings Vaults (EUR)</span>
+                  <span>Savings Vaults</span>
                   <Building2 className="w-4 h-4 text-[#0F5338]" />
                 </div>
                 <div className="font-mono text-2xl font-semibold tabular-nums text-[#18181B] mb-2">
-                  {formatEUR(metrics.savingsTotal)}
+                  {formatCurrency(metrics.savingsTotal, activeCurrencySymbol)}
                 </div>
                 <div className="text-xs text-[#57534E]">
                   {visibleAccounts.filter((a) => a.category === 'savings').length} Reserve / Savings
@@ -1475,6 +1558,7 @@ function MainFinanceTracker() {
               accounts={visibleAccounts}
               entries={visibleEntries}
               activeView={effectiveWorkspaceView}
+              currencySymbol={activeCurrencySymbol}
             />
 
             {/* Account Breakdown & Recent Entries Grid */}
@@ -1485,7 +1569,7 @@ function MainFinanceTracker() {
                   <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-4">
                     <div>
                       <div className="text-xs text-[#57534E]">
-                        Account Breakdown · EUR (€)
+                        Account Breakdown
                       </div>
                       <h2 className="font-display text-lg font-semibold text-[#18181B]">
                         Accounts in View ({visibleAccounts.length})
@@ -1514,7 +1598,7 @@ function MainFinanceTracker() {
                       <p className="text-sm text-[#57534E] mb-4">
                         {effectiveWorkspaceView === 'family' && !hasFamily
                           ? 'You have not joined a Family workspace yet.'
-                          : 'No EUR accounts exist in this view yet.'}
+                          : 'No accounts exist in this view yet.'}
                       </p>
                       {effectiveWorkspaceView === 'family' && !hasFamily ? (
                         <button
@@ -1538,7 +1622,7 @@ function MainFinanceTracker() {
                           }}
                           className="px-4 py-2 bg-[#0F5338] text-white text-xs font-medium cursor-pointer"
                         >
-                          Create First EUR Account
+                          Create First Account
                         </button>
                       )}
                     </div>
@@ -1636,7 +1720,7 @@ function MainFinanceTracker() {
                                     acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
                                   }`}
                                 >
-                                  {formatEUR(acc.balance)}
+                                  {formatCurrency(acc.balance, activeCurrencySymbol)}
                                 </div>
                                 {isMutable ? (
                                   <div className="inline-flex items-center gap-2 mt-1">
@@ -1712,7 +1796,7 @@ function MainFinanceTracker() {
                   <div className="pt-4 mt-4 border-t border-[#E5E0D8] flex items-center justify-between text-xs">
                     <span className="text-[#57534E]">Total Across Listed Accounts</span>
                     <span className="font-mono font-semibold tabular-nums text-[#18181B]">
-                      {formatEUR(metrics.totalBalance)}
+                      {formatCurrency(metrics.totalBalance, activeCurrencySymbol)}
                     </span>
                   </div>
                 )}
@@ -1724,7 +1808,7 @@ function MainFinanceTracker() {
                   <div className="flex items-center justify-between pb-4 border-b border-[#E5E0D8] mb-4">
                     <div>
                       <div className="text-xs text-[#57534E]">
-                        Chronological EUR Movements
+                        Chronological Movements
                       </div>
                       <h2 className="font-display text-lg font-semibold text-[#18181B]">
                         Recent Ledger Entries
@@ -1758,7 +1842,7 @@ function MainFinanceTracker() {
                           }}
                           className="px-4 py-2 bg-[#0F5338] text-white text-xs font-medium cursor-pointer"
                         >
-                          Log First EUR Entry
+                          Log First Entry
                         </button>
                       )}
                     </div>
@@ -1781,8 +1865,8 @@ function MainFinanceTracker() {
                                       ? `Transfer to ${entry.counterpartyAccountName}`
                                       : `Transfer from ${entry.counterpartyAccountName}`
                                     : entry.type === 'deposit'
-                                    ? 'EUR Deposit'
-                                    : 'EUR Withdrawal')}
+                                    ? 'Deposit'
+                                    : 'Withdrawal')}
                               </div>
                               <div className="text-xs text-[#57534E] mt-0.5">
                                 <span>{entry.accountName}</span>
@@ -1817,7 +1901,7 @@ function MainFinanceTracker() {
                                   isPositive ? 'text-[#15803D]' : 'text-[#B91C1C]'
                                 }`}
                               >
-                                {formatEUR(signed, true)}
+                                {formatCurrency(signed, activeCurrencySymbol, true)}
                               </span>
                               {isEditable ? (
                                 <div className="flex items-center gap-1">
@@ -1864,10 +1948,10 @@ function MainFinanceTracker() {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-[#E5E0D8] mb-5">
                 <div>
                   <div className="text-xs text-[#57534E] mb-1">
-                    Personal &amp; Shared Family Accounts · EUR (€)
+                    Personal &amp; Shared Family Accounts
                   </div>
                   <h2 className="font-display text-xl font-semibold text-[#18181B]">
-                    Managed EUR Accounts ({visibleAccounts.length})
+                    Managed Accounts ({visibleAccounts.length})
                   </h2>
                 </div>
                 <div className="flex items-center gap-2.5">
@@ -1917,7 +2001,7 @@ function MainFinanceTracker() {
                         <th className="py-3 pr-4 font-medium">Account Name</th>
                         <th className="py-3 px-4 font-medium">Category &amp; Workspace</th>
                         <th className="py-3 px-4 font-medium">Family Visibility</th>
-                        <th className="py-3 px-4 font-medium text-right">Current Balance (EUR)</th>
+                        <th className="py-3 px-4 font-medium text-right">Current Balance</th>
                         <th className="py-3 pl-4 font-medium text-right">Quick Actions</th>
                       </tr>
                     </thead>
@@ -2001,7 +2085,7 @@ function MainFinanceTracker() {
                                 acc.balance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
                               }`}
                             >
-                              {formatEUR(acc.balance)}
+                              {formatCurrency(acc.balance, activeCurrencySymbol)}
                             </td>
                             <td className="py-3.5 pl-4 text-right">
                               {isMutable ? (
@@ -2085,7 +2169,7 @@ function MainFinanceTracker() {
                     Complete Transaction History · Add, Subtract, Edit &amp; Delete
                   </div>
                   <h2 className="font-display text-xl font-semibold text-[#18181B]">
-                    EUR Ledger Entries ({filteredLedgerEntries.length})
+                    Ledger Entries ({filteredLedgerEntries.length})
                   </h2>
                 </div>
 
@@ -2154,7 +2238,7 @@ function MainFinanceTracker() {
                         <th className="py-3 px-4 font-medium">Account &amp; Scope</th>
                         <th className="py-3 px-4 font-medium">Note &amp; Classification</th>
                         <th className="py-3 px-4 font-medium">Recorded By</th>
-                        <th className="py-3 px-4 font-medium text-right">Amount (EUR)</th>
+                        <th className="py-3 px-4 font-medium text-right">Amount</th>
                         <th className="py-3 pl-4 font-medium text-right">Actions</th>
                       </tr>
                     </thead>
@@ -2208,7 +2292,7 @@ function MainFinanceTracker() {
                                 isPos ? 'text-[#15803D]' : 'text-[#B91C1C]'
                               }`}
                             >
-                              {formatEUR(signed, true)}
+                              {formatCurrency(signed, activeCurrencySymbol, true)}
                             </td>
                             <td className="py-3 pl-4 text-right whitespace-nowrap">
                               {isEditable ? (
@@ -2253,6 +2337,7 @@ function MainFinanceTracker() {
               profile={userProfile}
               family={familyWorkspace}
               familyAccounts={familyVisibleAccounts}
+              currencySymbol={activeCurrencySymbol}
               pendingInviteCode={pendingInviteCode}
               onCreateFamily={handleCreateFamily}
               onJoinFamily={handleJoinFamily}
@@ -2281,11 +2366,14 @@ function MainFinanceTracker() {
               onUpdateDisplayName={handleUpdateDisplayName}
               onUpdateEmail={handleUpdateEmail}
               onUpdatePassword={handleUpdatePassword}
+              onUpdateCurrencySymbol={handleUpdateCurrencySymbol}
               onDeleteAccount={handleDeleteUserAccount}
             />
           ) : (
             <GuestUserPanelSection
               guestSummary={guestSummary}
+              currencySymbol={activeCurrencySymbol}
+              onUpdateCurrencySymbol={handleUpdateCurrencySymbol}
               onOpenAuth={(mode) => openAuthModal(mode)}
               onRequestClearGuestData={() => setClearGuestConfirmOpen(true)}
             />
@@ -2304,7 +2392,7 @@ function MainFinanceTracker() {
       {/* Footer */}
       <footer className="w-full border-t border-[#E5E0D8] bg-white px-6 py-4 mt-12">
         <div className="max-w-[1360px] mx-auto flex flex-col sm:flex-row items-center justify-between text-xs text-[#57534E] gap-2">
-          <span>Patrimoine EUR · Personal &amp; Family Wealth Ledger (EUR €)</span>
+          <span>FinTrack · Personal &amp; Family Wealth Ledger</span>
           {isGuestMode ? (
             <span className="inline-flex items-center gap-1.5">
               <HardDrive className="w-3.5 h-3.5 text-[#0F5338]" />
@@ -2326,6 +2414,13 @@ function MainFinanceTracker() {
       </footer>
 
       {/* MODALS */}
+      <CurrencyModal
+        isOpen={currencyModalOpen}
+        currencySymbol={activeCurrencySymbol}
+        onClose={() => setCurrencyModalOpen(false)}
+        onSave={handleUpdateCurrencySymbol}
+      />
+
       <AccountModal
         isOpen={accountModalOpen}
         onClose={() => {
@@ -2336,6 +2431,7 @@ function MainFinanceTracker() {
         editingAccount={editingAccount}
         defaultScope={accountModalDefaultScope}
         hasFamily={hasFamily}
+        currencySymbol={activeCurrencySymbol}
       />
 
       <EntryModal
@@ -2348,6 +2444,7 @@ function MainFinanceTracker() {
         defaultAccountId={entryModalDefaultAccount}
         defaultMode={entryModalMode}
         editingEntry={editingEntry}
+        currencySymbol={activeCurrencySymbol}
         onSave={handleSaveEntry}
       />
 
@@ -2356,6 +2453,7 @@ function MainFinanceTracker() {
         onClose={() => setTransferModalOpen(false)}
         accounts={mutableAccounts}
         defaultFromAccountId={transferDefaultFromId}
+        currencySymbol={activeCurrencySymbol}
         onTransfer={handleTransfer}
       />
 
@@ -2368,16 +2466,19 @@ function MainFinanceTracker() {
         }
         description={
           deleteTarget?.kind === 'account'
-            ? `This will permanently delete "${deleteTarget.account.name}" (${formatEUR(
-                deleteTarget.account.balance
+            ? `This will permanently delete "${deleteTarget.account.name}" (${formatCurrency(
+                deleteTarget.account.balance,
+                activeCurrencySymbol
               )}) and all ledger entries recorded under this account.`
             : deleteTarget?.kind === 'entry'
             ? deleteTarget.entry.isTransfer
-              ? `This is a linked transfer entry of ${formatEUR(
-                  deleteTarget.entry.amount
+              ? `This is a linked transfer entry of ${formatCurrency(
+                  deleteTarget.entry.amount,
+                  activeCurrencySymbol
                 )}. Deleting it will remove both transfer entries and restore the balances on both accounts.`
-              : `Deleting this ${deleteTarget.entry.type} entry of ${formatEUR(
-                  deleteTarget.entry.amount
+              : `Deleting this ${deleteTarget.entry.type} entry of ${formatCurrency(
+                  deleteTarget.entry.amount,
+                  activeCurrencySymbol
                 )} will automatically reverse its effect on "${deleteTarget.entry.accountName}".`
             : ''
         }
@@ -2399,7 +2500,10 @@ function MainFinanceTracker() {
           guestSummary.accountCount === 1 ? '' : 's'
         } and ${guestSummary.entryCount} ledger entr${
           guestSummary.entryCount === 1 ? 'y' : 'ies'
-        } (${formatEUR(guestSummary.totalBalance)}) stored in this browser. This action cannot be undone.`}
+        } (${formatCurrency(
+          guestSummary.totalBalance,
+          activeCurrencySymbol
+        )}) stored in this browser. This action cannot be undone.`}
         confirmLabel="Clear Local Data"
         onClose={() => setClearGuestConfirmOpen(false)}
         onConfirm={handleClearGuestData}
@@ -2411,6 +2515,7 @@ function MainFinanceTracker() {
           initialMode={authModalMode}
           pendingInviteCode={pendingInviteCode || undefined}
           guestSummary={guestSummary}
+          currencySymbol={activeCurrencySymbol}
           initialError={authModalInitialError}
           onClose={() => {
             setAuthModalOpen(false);
