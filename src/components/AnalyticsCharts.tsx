@@ -21,23 +21,26 @@ import {
 import {
   computeBalanceHistory,
   computeMonthlyGrowth,
-  formatCompactEUR,
+  formatCompactCurrency,
+  formatCurrency,
   formatDateDisplay,
-  formatEUR,
 } from '../utils/formatters';
 
 interface AnalyticsChartsProps {
   accounts: FinanceAccount[];
   entries: LedgerEntry[];
   activeView: WorkspaceView;
+  currencySymbol: string;
 }
 
 export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
   accounts,
   entries,
   activeView,
+  currencySymbol,
 }) => {
   const [timeRange, setTimeRange] = useState<TimeRange>('3M');
+  const yAxisWidth = currencySymbol.length > 1 ? 84 : 68;
 
   const balanceHistory = useMemo(
     () => computeBalanceHistory(accounts, entries, timeRange),
@@ -68,7 +71,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#E5E0D8] mb-5">
             <div>
               <div className="text-xs text-[#57534E] mb-1">
-                {viewLabel} · Historical Valuation (EUR)
+                {viewLabel} · Historical Valuation
               </div>
               <h2 className="font-display text-lg font-semibold text-[#18181B]">
                 Total Balance Over Time
@@ -98,7 +101,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
             <div>
               <span className="text-xs text-[#57534E] mr-2">Current Total:</span>
               <span className="font-mono text-xl font-semibold tabular-nums text-[#18181B]">
-                {formatEUR(endBalance)}
+                {formatCurrency(endBalance, currencySymbol)}
               </span>
             </div>
             <div className="text-xs font-mono tabular-nums">
@@ -112,7 +115,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                     : 'text-[#57534E]'
                 }`}
               >
-                {formatEUR(periodDelta, true)}
+                {formatCurrency(periodDelta, currencySymbol, true)}
               </span>
             </div>
           </div>
@@ -125,7 +128,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
               margin={{ top: 8, right: 12, left: 4, bottom: 0 }}
             >
               <defs>
-                <linearGradient id="eurBalanceFill" x1="0" y1="0" x2="0" y2="1">
+                <linearGradient id="balanceFill" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="5%" stopColor="#0F5338" stopOpacity={0.22} />
                   <stop offset="95%" stopColor="#0F5338" stopOpacity={0.01} />
                 </linearGradient>
@@ -139,11 +142,11 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                 minTickGap={24}
               />
               <YAxis
-                tickFormatter={(val: number) => formatCompactEUR(val)}
+                tickFormatter={(val: number) => formatCompactCurrency(val, currencySymbol)}
                 tick={{ fontSize: 11, fill: '#57534E', fontFamily: 'JetBrains Mono' }}
                 axisLine={false}
                 tickLine={false}
-                width={68}
+                width={yAxisWidth}
               />
               <Tooltip
                 content={({ active, payload }) => {
@@ -158,7 +161,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                         {formatDateDisplay(point.date)}
                       </div>
                       <div className="font-mono font-semibold text-sm tabular-nums text-[#18181B]">
-                        {formatEUR(point.balance)}
+                        {formatCurrency(point.balance, currencySymbol)}
                       </div>
                     </div>
                   );
@@ -170,7 +173,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                 stroke="#0F5338"
                 strokeWidth={2}
                 fillOpacity={1}
-                fill="url(#eurBalanceFill)"
+                fill="url(#balanceFill)"
                 isAnimationActive={false}
               />
             </AreaChart>
@@ -193,11 +196,11 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
           <div className="flex items-center gap-6 text-xs text-[#57534E] mb-4">
             <div className="flex items-center gap-2">
               <span className="w-3 h-3 bg-[#15803D] inline-block" />
-              <span>Net Gain (+ EUR)</span>
+              <span>Net Gain (+)</span>
             </div>
             <div className="flex items-center gap-2">
               <span className="w-3 h-3 bg-[#B91C1C] inline-block" />
-              <span>Net Loss (- EUR)</span>
+              <span>Net Loss (-)</span>
             </div>
           </div>
         </div>
@@ -216,11 +219,11 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                 tickLine={false}
               />
               <YAxis
-                tickFormatter={(val: number) => formatCompactEUR(val)}
+                tickFormatter={(val: number) => formatCompactCurrency(val, currencySymbol)}
                 tick={{ fontSize: 11, fill: '#57534E', fontFamily: 'JetBrains Mono' }}
                 axisLine={false}
                 tickLine={false}
-                width={68}
+                width={yAxisWidth}
               />
               <ReferenceLine y={0} stroke="#57534E" strokeWidth={1} />
               <Tooltip
@@ -240,12 +243,16 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                       </div>
                       <div className="flex justify-between gap-4">
                         <span className="text-[#57534E]">Deposits (+):</span>
-                        <span className="text-[#15803D]">{formatEUR(pt.deposits, true)}</span>
+                        <span className="text-[#15803D]">
+                          {formatCurrency(pt.deposits, currencySymbol, true)}
+                        </span>
                       </div>
                       <div className="flex justify-between gap-4">
                         <span className="text-[#57534E]">Withdrawals (-):</span>
                         <span className="text-[#B91C1C]">
-                          {pt.withdrawals > 0 ? `-${formatEUR(pt.withdrawals)}` : formatEUR(0)}
+                          {pt.withdrawals > 0
+                            ? formatCurrency(-pt.withdrawals, currencySymbol)
+                            : formatCurrency(0, currencySymbol)}
                         </span>
                       </div>
                       <div className="flex justify-between gap-4 pt-1 border-t border-[#E5E0D8] font-semibold">
@@ -259,7 +266,7 @@ export const AnalyticsCharts: React.FC<AnalyticsChartsProps> = ({
                               : 'text-[#57534E]'
                           }
                         >
-                          {formatEUR(pt.net, true)}
+                          {formatCurrency(pt.net, currencySymbol, true)}
                         </span>
                       </div>
                     </div>

@@ -17,11 +17,14 @@
    - Personal accounts with `visible_to_family = TRUE` are exposed **read-only** to verified members of `shared_family_id`; family members receive `403 Forbidden` on any mutation attempt.
    - Cross-workspace (`Personal ↔ Family`) transfers cannot be edited or deleted by other family members who do not own both accounts.
 5. **Relational & ACID Integrity**:
-   - All EUR balances and amounts are stored as exact integer `BIGINT` cents (`balance_cents`, `amount_cents`) with PostgreSQL `CHECK` constraints enforcing valid bounds, scopes, and transfer consistency.
+   - All monetary balances and amounts are stored as exact integer `BIGINT` cents (`balance_cents`, `amount_cents`) with PostgreSQL `CHECK` constraints enforcing valid bounds (`VALIDATION_LIMITS.MAX_AMOUNT`), scopes, and transfer consistency.
    - Account balance updates, transfers, and `targetBalance` reconciliations execute inside PostgreSQL `BEGIN ... SELECT ... FOR UPDATE ... COMMIT` transactions with deterministic lock ordering to prevent race conditions and deadlocks.
 6. **Guest Mode Local Isolation & Server-Enforced Sync Integrity**:
    - Unauthenticated Guest Mode data is stored strictly locally in browser `localStorage` and never touches PostgreSQL until the user signs in and holds an administrator-approved session.
    - `POST /api/sync/guest-data` requires an authenticated, approved session and the `X-Requested-With: fetch` CSRF header, unconditionally forces `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL`, `visible_to_family = FALSE`, and `shared_family_id = NULL` (ignoring any forged client ownership or family fields), validates exact integer-cent balance-to-entry parity and transfer pair integrity before opening a transaction, enforces payload and batch caps (`100` accounts, `5,000` entries, `2 MiB`), and commits atomically and idempotently via `guest_sync_batches` locked under `SELECT uid FROM users WHERE uid = $1 FOR UPDATE`.
+7. **Display Currency Preference Isolation & Validation Parity**:
+   - `PATCH /api/user/preferences` requires an authenticated session (`withAuth`) and the `X-Requested-With: fetch` CSRF header, and scopes its update strictly to `WHERE uid = req.authUser.uid` so a user can never mutate another user's display currency preference.
+   - `users.currency_symbol` (added in `004_user_currency_preference.sql`, default `'€'`, display-only) enforces 1–5 trimmed non-numeric code points and rejects whitespace, control characters, digits, `+`, `-`, `\`, quotes, and angle brackets identically across frontend validation (`isValidCurrencySymbol`), backend validation (`validateCurrencySymbol`), and the PostgreSQL `chk_users_currency_symbol` `CHECK` constraint.
 
 ## 2. Automated Verification
 

@@ -14,8 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import { GuestDataSummary, UserProfile, VALIDATION_LIMITS } from '../types/finance';
-import { formatEUR } from '../utils/formatters';
+import {
+  DEFAULT_CURRENCY_SYMBOL,
+  GuestDataSummary,
+  UserProfile,
+  VALIDATION_LIMITS,
+} from '../types/finance';
+import { formatCurrency } from '../utils/formatters';
 
 export const AUTH_ERROR_MESSAGES: Record<string, string> = {
   google_not_configured: 'Google Sign-In is not enabled on this server yet.',
@@ -46,6 +51,7 @@ interface AuthFormContentProps {
   onErrorChange: (msg: string | null) => void;
   pendingInviteCode?: string | null;
   guestSummary?: GuestDataSummary;
+  currencySymbol?: string;
   onAuthSuccess: (user: UserProfile) => void;
   showInviteCallout?: boolean;
 }
@@ -66,6 +72,7 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
   onErrorChange,
   pendingInviteCode,
   guestSummary,
+  currencySymbol,
   onAuthSuccess,
   showInviteCallout = false,
 }) => {
@@ -122,6 +129,7 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
               email: trimmedEmail,
               password,
               displayName: trimmedName,
+              ...(currencySymbol ? { currencySymbol } : {}),
             })
           : await api.login({
               email: trimmedEmail,
@@ -292,7 +300,7 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
               maxLength={VALIDATION_LIMITS.EMAIL_MAX_LENGTH}
               value={email}
               onChange={(e) => onEmailChange(e.target.value)}
-              placeholder="name@domain.eu"
+              placeholder="name@example.com"
               className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
             />
           </div>
@@ -346,6 +354,7 @@ export interface AuthModalProps {
   initialMode: 'signin' | 'signup';
   pendingInviteCode?: string;
   guestSummary?: GuestDataSummary;
+  currencySymbol?: string;
   initialError?: string;
   onClose: () => void;
   onAuthSuccess: (user: UserProfile) => void;
@@ -356,6 +365,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   initialMode,
   pendingInviteCode,
   guestSummary,
+  currencySymbol,
   initialError,
   onClose,
   onAuthSuccess,
@@ -426,7 +436,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       <div className="bg-white border border-[#E5E0D8] max-w-md w-full p-6 max-h-[90vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-4 pb-4 border-b border-[#E5E0D8] mb-5">
           <div>
-            <div className="text-xs text-[#57534E] mb-0.5">Patrimoine EUR · Account Sync</div>
+            <div className="text-xs text-[#57534E] mb-0.5">FinTrack · Account Sync</div>
             <h2
               id="auth-modal-title"
               className="font-display text-xl font-semibold text-[#18181B]"
@@ -468,6 +478,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           onErrorChange={setErrorMsg}
           pendingInviteCode={pendingInviteCode}
           guestSummary={guestSummary}
+          currencySymbol={currencySymbol}
           onAuthSuccess={onAuthSuccess}
           showInviteCallout
         />
@@ -479,12 +490,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 interface AuthScreenProps {
   pendingInviteCode: string | null;
   guestSummary?: GuestDataSummary;
+  currencySymbol?: string;
   onAuthSuccess: (user: UserProfile) => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   pendingInviteCode,
   guestSummary,
+  currencySymbol,
   onAuthSuccess,
 }) => {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
@@ -529,10 +542,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       {/* Top Minimal Header */}
       <header className="w-full border-b border-[#E5E0D8] bg-white px-6 py-4 flex items-center justify-between">
         <span className="font-display text-lg font-semibold tracking-tight text-[#18181B]">
-          Patrimoine EUR
+          FinTrack
         </span>
         <span className="text-xs text-[#57534E] font-mono">
-          EUR (€) Self-Hosted Private &amp; Family Ledger
+          Self-Hosted Private &amp; Family Ledger
         </span>
       </header>
 
@@ -543,14 +556,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           <div className="lg:col-span-6 p-8 lg:p-12 bg-[#F3F0EA] border-b lg:border-b-0 lg:border-r border-[#E5E0D8] flex flex-col justify-between">
             <div>
               <div className="text-xs text-[#57534E] mb-4">
-                European Wealth &amp; Household Ledger · EUR (€)
+                Personal &amp; Household Wealth Ledger
               </div>
               <h1 className="font-display text-3xl lg:text-4xl font-semibold text-[#18181B] leading-tight mb-6">
                 Disciplined clarity for your personal and family capital.
               </h1>
               <p className="text-sm text-[#57534E] leading-relaxed mb-8">
                 Manage personal bank accounts and shared family cash reserves in a self-hosted
-                Euro ledger backed by PostgreSQL. Every internal transfer is reconciled inside
+                wealth ledger backed by PostgreSQL. Every internal transfer is reconciled inside
                 ACID transactions so monthly net growth reflects only genuine income and
                 expenditure.
               </p>
@@ -600,7 +613,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
 
             <div className="pt-8 mt-8 border-t border-[#E5E0D8] flex items-center justify-between text-xs text-[#57534E]">
-              <span>Currency Standard: EUR (€)</span>
+              <span>Customizable Display Currency</span>
               <span>PostgreSQL ACID Ledger</span>
             </div>
           </div>
@@ -636,6 +649,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               onErrorChange={setErrorMsg}
               pendingInviteCode={pendingInviteCode}
               guestSummary={guestSummary}
+              currencySymbol={currencySymbol}
               onAuthSuccess={onAuthSuccess}
             />
           </div>
@@ -643,7 +657,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       </main>
 
       <footer className="w-full border-t border-[#E5E0D8] bg-white px-6 py-4 flex flex-col sm:flex-row items-center justify-between text-xs text-[#57534E] gap-2">
-        <span>Patrimoine EUR · Personal &amp; Family Wealth Tracker</span>
+        <span>FinTrack · Personal &amp; Family Wealth Tracker</span>
         <span>Self-Hosted PostgreSQL Backend</span>
       </footer>
     </div>
@@ -653,6 +667,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 interface ApprovalGateScreenProps {
   profile: UserProfile;
   guestSummary?: GuestDataSummary;
+  currencySymbol?: string;
   onRefreshProfile: () => Promise<void>;
   onSignOut: () => Promise<void>;
 }
@@ -660,6 +675,7 @@ interface ApprovalGateScreenProps {
 export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
   profile,
   guestSummary,
+  currencySymbol,
   onRefreshProfile,
   onSignOut,
 }) => {
@@ -683,7 +699,7 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
     <div className="min-h-screen bg-[#FAF8F5] text-[#18181B] flex flex-col justify-between">
       <header className="w-full border-b border-[#E5E0D8] bg-white px-6 py-4 flex items-center justify-between">
         <span className="font-display text-lg font-semibold tracking-tight text-[#18181B]">
-          Patrimoine EUR
+          FinTrack
         </span>
         <button
           type="button"
@@ -754,7 +770,10 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
                   <span className="font-mono font-medium text-[#18181B] tabular-nums">
                     {guestSummary.entryCount} ledger entr{guestSummary.entryCount === 1 ? 'y' : 'ies'}
                   </span>{' '}
-                  ({formatEUR(guestSummary.totalBalance)}) will sync automatically as soon as your
+                  ({formatCurrency(
+                    guestSummary.totalBalance,
+                    currencySymbol ?? profile.currencySymbol ?? DEFAULT_CURRENCY_SYMBOL
+                  )}) will sync automatically as soon as your
                   account is approved. If you sign out now, your local records remain accessible in
                   Guest Mode.
                 </p>
@@ -789,14 +808,14 @@ export const ApprovalGateScreen: React.FC<ApprovalGateScreenProps> = ({
             <Lock className="w-4 h-4 text-[#0F5338] shrink-0 mt-0.5" />
             <span>
               Status check active: this screen checks automatically every 10 seconds and unlocks
-              your EUR dashboard as soon as the Administrator approves your profile.
+              your FinTrack dashboard as soon as the Administrator approves your profile.
             </span>
           </div>
         </div>
       </main>
 
       <footer className="w-full border-t border-[#E5E0D8] bg-white px-6 py-4 flex items-center justify-between text-xs text-[#57534E]">
-        <span>Patrimoine EUR</span>
+        <span>FinTrack</span>
         <span className="inline-flex items-center gap-1.5">
           <ShieldCheck className="w-3.5 h-3.5 text-[#0F5338]" />
           <span>Server Access Gate Enforced</span>

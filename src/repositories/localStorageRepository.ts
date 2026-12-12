@@ -1,4 +1,5 @@
 import {
+  DEFAULT_CURRENCY_SYMBOL,
   VALIDATION_LIMITS,
   type AccountCategory,
   type EntryType,
@@ -10,8 +11,14 @@ import {
   type GuestSyncRequest,
   type LedgerEntry,
 } from '../types/finance.ts';
-import { getTodayDateString, roundEUR } from '../utils/formatters.ts';
 import {
+  getTodayDateString,
+  isValidCurrencySymbol,
+  normalizeCurrencySymbol,
+  roundAmount,
+} from '../utils/formatters.ts';
+import {
+  GUEST_CURRENCY_STORAGE_KEY,
   GUEST_DISPLAY_NAME,
   GUEST_OWNER_ID,
   GUEST_STORAGE_KEY,
@@ -29,33 +36,33 @@ import {
 const STORAGE_FULL_ERROR =
   'Browser local storage is full. Delete old entries or sign in to save your ledger to the server.';
 
-const MAX_EUR_CENTS = VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100;
+const MAX_AMOUNT_CENTS = VALIDATION_LIMITS.MAX_AMOUNT * 100;
 
-function centsToEur(cents: number): number {
+function centsToAmount(cents: number): number {
   const rounded = Math.round(cents);
-  return rounded === 0 ? 0 : roundEUR(rounded / 100);
+  return rounded === 0 ? 0 : roundAmount(rounded / 100);
 }
 
-function eurToCents(amount: unknown, allowZero = false, allowNegative = false): number {
+function amountToCents(amount: unknown, allowZero = false, allowNegative = false): number {
   const num = typeof amount === 'number' ? amount : Number(amount);
   if (!Number.isFinite(num)) {
-    throw new Error('Please provide a valid EUR amount.');
+    throw new Error('Please provide a valid amount.');
   }
   if (!allowNegative && num < 0) {
-    throw new Error('EUR amount must be positive.');
+    throw new Error('Amount must be positive.');
   }
   if (!allowZero && num === 0) {
-    throw new Error('EUR amount must be greater than €0.00.');
+    throw new Error('Amount must be greater than 0.');
   }
-  if (Math.abs(num) > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
-    throw new Error('EUR amount exceeds the permitted limit.');
+  if (Math.abs(num) > VALIDATION_LIMITS.MAX_AMOUNT) {
+    throw new Error('Amount exceeds the permitted limit.');
   }
   const cents = Math.round(num * 100);
   if (!allowZero && cents === 0) {
-    throw new Error('EUR amount must be greater than €0.00.');
+    throw new Error('Amount must be greater than 0.');
   }
-  if (Math.abs(cents) > MAX_EUR_CENTS) {
-    throw new Error('EUR amount exceeds the permitted limit.');
+  if (Math.abs(cents) > MAX_AMOUNT_CENTS) {
+    throw new Error('Amount exceeds the permitted limit.');
   }
   return cents;
 }
@@ -193,7 +200,7 @@ function normalizeAccount(acc: FinanceAccount): FinanceAccount {
     ownerId: GUEST_OWNER_ID,
     ownerName: GUEST_DISPLAY_NAME,
     familyId: '',
-    balance: roundEUR(acc.balance),
+    balance: roundAmount(acc.balance),
     visibleToFamily: false,
     sharedFamilyId: '',
     createdAt: acc.createdAt,
@@ -210,7 +217,7 @@ function normalizeEntry(entry: LedgerEntry): LedgerEntry {
     ownerId: GUEST_OWNER_ID,
     familyId: '',
     type: entry.type,
-    amount: roundEUR(entry.amount),
+    amount: roundAmount(entry.amount),
     date: entry.date,
     note: entry.note,
     isTransfer: Boolean(entry.isTransfer),
@@ -230,6 +237,7 @@ export class LocalStorageRepository implements FinanceRepository {
   readonly mode = 'guest' as const;
   private storage: Storage | null = null;
   private envelope: GuestStorageEnvelope;
+  private currencySymbol: string = DEFAULT_CURRENCY_SYMBOL;
   private _isStorageDegraded = false;
   private _hadCorruptedData = false;
 
@@ -270,14 +278,44 @@ export class LocalStorageRepository implements FinanceRepository {
     return had;
   }
 
+  getCurrencySymbol(): string {
+    return this.currencySymbol;
+  }
+
+  setCurrencySymbol(symbol: string): string {
+    const trimmed = typeof symbol === 'string' ? symbol.trim() : '';
+    if (!isValidCurrencySymbol(trimmed)) {
+      throw new Error(
+        'Currency symbol must be 1–5 valid non-numeric characters (e.g. €, $, £, CHF).'
+      );
+    }
+
+    if (this.storage) {
+      try {
+        this.storage.setItem(GUEST_CURRENCY_STORAGE_KEY, trimmed);
+      } catch (error) {
+        if (isSecurityError(error)) {
+          this.storage = null;
+          this._isStorageDegraded = true;
+        }
+        // Keep in-memory preference updated even when browser storage is restricted/full
+      }
+    }
+
+    this.currencySymbol = trimmed;
+    return trimmed;
+  }
+
   reloadFromStorage(): void {
     if (!this.storage) {
       return;
     }
 
     let raw: string | null = null;
+    let rawCurrency: string | null = null;
     try {
       raw = this.storage.getItem(GUEST_STORAGE_KEY);
+      rawCurrency = this.storage.getItem(GUEST_CURRENCY_STORAGE_KEY);
     } catch (error) {
       if (isSecurityError(error)) {
         this.storage = null;
@@ -288,6 +326,8 @@ export class LocalStorageRepository implements FinanceRepository {
       this._isStorageDegraded = true;
       return;
     }
+
+    this.currencySymbol = normalizeCurrencySymbol(rawCurrency);
 
     if (raw === null) {
       this.envelope = createEmptyEnvelope();
@@ -357,7 +397,7 @@ export class LocalStorageRepository implements FinanceRepository {
     return {
       accountCount: this.envelope.accounts.length,
       entryCount: this.envelope.entries.length,
-      totalBalance: centsToEur(totalCents),
+      totalBalance: centsToAmount(totalCents),
       isStorageDegraded: this._isStorageDegraded,
     };
   }
@@ -371,7 +411,7 @@ export class LocalStorageRepository implements FinanceRepository {
       clientId: acc.id,
       name: acc.name,
       category: acc.category,
-      balance: roundEUR(acc.balance),
+      balance: roundAmount(acc.balance),
       createdAt: acc.createdAt,
       updatedAt: acc.updatedAt,
     }));
@@ -380,7 +420,7 @@ export class LocalStorageRepository implements FinanceRepository {
       clientId: entry.id,
       accountClientId: entry.accountId,
       type: entry.type,
-      amount: roundEUR(entry.amount),
+      amount: roundAmount(entry.amount),
       date: entry.date,
       note: entry.note,
       isTransfer: Boolean(entry.isTransfer),
@@ -445,7 +485,7 @@ export class LocalStorageRepository implements FinanceRepository {
       throw new Error('Invalid workspace scope.');
     }
 
-    const initialCents = eurToCents(input.initialBalance ?? 0, true, true);
+    const initialCents = amountToCents(input.initialBalance ?? 0, true, true);
     const next = this.cloneEnvelope();
 
     if (next.accounts.length >= VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS) {
@@ -468,7 +508,7 @@ export class LocalStorageRepository implements FinanceRepository {
       ownerId: GUEST_OWNER_ID,
       ownerName: GUEST_DISPLAY_NAME,
       familyId: '',
-      balance: centsToEur(initialCents),
+      balance: centsToAmount(initialCents),
       visibleToFamily: false,
       sharedFamilyId: '',
       createdAt: now,
@@ -486,7 +526,7 @@ export class LocalStorageRepository implements FinanceRepository {
         ownerId: GUEST_OWNER_ID,
         familyId: '',
         type: initialCents > 0 ? 'deposit' : 'withdrawal',
-        amount: centsToEur(Math.abs(initialCents)),
+        amount: centsToAmount(Math.abs(initialCents)),
         date: getTodayDateString(),
         note: 'Opening account balance',
         isTransfer: false,
@@ -606,12 +646,12 @@ export class LocalStorageRepository implements FinanceRepository {
     let nextBalanceCents: number;
 
     if (hasTargetBalance) {
-      const targetCents = eurToCents(input.targetBalance, true, true);
+      const targetCents = amountToCents(input.targetBalance, true, true);
       const deltaCents = targetCents - currentCents;
       if (deltaCents === 0) {
         throw new Error('Account balance already matches the entered total.');
       }
-      if (Math.abs(deltaCents) > MAX_EUR_CENTS) {
+      if (Math.abs(deltaCents) > MAX_AMOUNT_CENTS) {
         throw new Error('Calculated balance adjustment exceeds the single-entry limit.');
       }
       resolvedType = deltaCents > 0 ? 'deposit' : 'withdrawal';
@@ -622,12 +662,12 @@ export class LocalStorageRepository implements FinanceRepository {
         throw new Error('Entry type must be deposit or withdrawal.');
       }
       resolvedType = input.type;
-      resolvedAmountCents = eurToCents(input.amount, false, false);
+      resolvedAmountCents = amountToCents(input.amount, false, false);
       nextBalanceCents = currentCents + entrySignedCents(resolvedType, resolvedAmountCents);
     }
 
-    if (Math.abs(nextBalanceCents) > MAX_EUR_CENTS) {
-      throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+    if (Math.abs(nextBalanceCents) > MAX_AMOUNT_CENTS) {
+      throw new Error('Resulting account balance exceeds permitted bounds.');
     }
 
     const now = new Date().toISOString();
@@ -639,7 +679,7 @@ export class LocalStorageRepository implements FinanceRepository {
       ownerId: GUEST_OWNER_ID,
       familyId: '',
       type: resolvedType,
-      amount: centsToEur(resolvedAmountCents),
+      amount: centsToAmount(resolvedAmountCents),
       date,
       note,
       isTransfer: false,
@@ -654,7 +694,7 @@ export class LocalStorageRepository implements FinanceRepository {
       updatedAt: now,
     };
 
-    acc.balance = centsToEur(nextBalanceCents);
+    acc.balance = centsToAmount(nextBalanceCents);
     acc.updatedAt = now;
     next.entries.push(entry);
 
@@ -663,15 +703,15 @@ export class LocalStorageRepository implements FinanceRepository {
     return {
       entry: { ...entry },
       accountName: acc.name,
-      nextBalance: centsToEur(nextBalanceCents),
-      signedDelta: centsToEur(nextBalanceCents - currentCents),
+      nextBalance: centsToAmount(nextBalanceCents),
+      signedDelta: centsToAmount(nextBalanceCents - currentCents),
       resolvedType,
-      resolvedAmount: centsToEur(resolvedAmountCents),
+      resolvedAmount: centsToAmount(resolvedAmountCents),
     };
   }
 
   async updateEntry(entryId: string, input: UpdateEntryInput): Promise<{ ok: boolean }> {
-    const newAmountCents = eurToCents(input.amount, false, false);
+    const newAmountCents = amountToCents(input.amount, false, false);
     const date = validateDate(input.date);
     const note = validateNote(input.note);
 
@@ -696,8 +736,8 @@ export class LocalStorageRepository implements FinanceRepository {
       let nextEntryAccCents: number | null = null;
       if (entryAcc) {
         nextEntryAccCents = Math.round(entryAcc.balance * 100) + entryDiff;
-        if (Math.abs(nextEntryAccCents) > MAX_EUR_CENTS) {
-          throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+        if (Math.abs(nextEntryAccCents) > MAX_AMOUNT_CENTS) {
+          throw new Error('Resulting account balance exceeds permitted bounds.');
         }
       }
 
@@ -710,28 +750,28 @@ export class LocalStorageRepository implements FinanceRepository {
           entrySignedCents(sibling.type, newAmountCents) -
           entrySignedCents(sibling.type, Math.round(sibling.amount * 100));
         nextSiblingAccCents = Math.round(siblingAcc.balance * 100) + sibDiff;
-        if (Math.abs(nextSiblingAccCents) > MAX_EUR_CENTS) {
-          throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+        if (Math.abs(nextSiblingAccCents) > MAX_AMOUNT_CENTS) {
+          throw new Error('Resulting account balance exceeds permitted bounds.');
         }
       }
 
-      entry.amount = centsToEur(newAmountCents);
+      entry.amount = centsToAmount(newAmountCents);
       entry.date = date;
       entry.note = note;
       entry.updatedAt = now;
 
       if (entryAcc && nextEntryAccCents !== null) {
-        entryAcc.balance = centsToEur(nextEntryAccCents);
+        entryAcc.balance = centsToAmount(nextEntryAccCents);
         entryAcc.updatedAt = now;
       }
 
       if (sibling) {
-        sibling.amount = centsToEur(newAmountCents);
+        sibling.amount = centsToAmount(newAmountCents);
         sibling.date = date;
         sibling.note = note;
         sibling.updatedAt = now;
         if (siblingAcc && nextSiblingAccCents !== null) {
-          siblingAcc.balance = centsToEur(nextSiblingAccCents);
+          siblingAcc.balance = centsToAmount(nextSiblingAccCents);
           siblingAcc.updatedAt = now;
         }
       }
@@ -749,17 +789,17 @@ export class LocalStorageRepository implements FinanceRepository {
         entrySignedCents(input.type, newAmountCents) -
         entrySignedCents(entry.type, Math.round(entry.amount * 100));
       const nextBalanceCents = Math.round(acc.balance * 100) + diff;
-      if (Math.abs(nextBalanceCents) > MAX_EUR_CENTS) {
-        throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+      if (Math.abs(nextBalanceCents) > MAX_AMOUNT_CENTS) {
+        throw new Error('Resulting account balance exceeds permitted bounds.');
       }
 
       entry.type = input.type;
-      entry.amount = centsToEur(newAmountCents);
+      entry.amount = centsToAmount(newAmountCents);
       entry.date = date;
       entry.note = note;
       entry.updatedAt = now;
 
-      acc.balance = centsToEur(nextBalanceCents);
+      acc.balance = centsToAmount(nextBalanceCents);
       acc.updatedAt = now;
     }
 
@@ -786,8 +826,8 @@ export class LocalStorageRepository implements FinanceRepository {
     if (entryAcc) {
       const reverse = -entrySignedCents(entry.type, Math.round(entry.amount * 100));
       nextEntryAccCents = Math.round(entryAcc.balance * 100) + reverse;
-      if (Math.abs(nextEntryAccCents) > MAX_EUR_CENTS) {
-        throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+      if (Math.abs(nextEntryAccCents) > MAX_AMOUNT_CENTS) {
+        throw new Error('Resulting account balance exceeds permitted bounds.');
       }
     }
 
@@ -798,8 +838,8 @@ export class LocalStorageRepository implements FinanceRepository {
     if (sibling && siblingAcc) {
       const sibReverse = -entrySignedCents(sibling.type, Math.round(sibling.amount * 100));
       nextSiblingAccCents = Math.round(siblingAcc.balance * 100) + sibReverse;
-      if (Math.abs(nextSiblingAccCents) > MAX_EUR_CENTS) {
-        throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+      if (Math.abs(nextSiblingAccCents) > MAX_AMOUNT_CENTS) {
+        throw new Error('Resulting account balance exceeds permitted bounds.');
       }
     }
 
@@ -812,11 +852,11 @@ export class LocalStorageRepository implements FinanceRepository {
     next.entries = next.entries.filter((e) => !idsToDelete.has(e.id));
 
     if (entryAcc && nextEntryAccCents !== null) {
-      entryAcc.balance = centsToEur(nextEntryAccCents);
+      entryAcc.balance = centsToAmount(nextEntryAccCents);
       entryAcc.updatedAt = now;
     }
     if (siblingAcc && nextSiblingAccCents !== null) {
-      siblingAcc.balance = centsToEur(nextSiblingAccCents);
+      siblingAcc.balance = centsToAmount(nextSiblingAccCents);
       siblingAcc.updatedAt = now;
     }
 
@@ -834,7 +874,7 @@ export class LocalStorageRepository implements FinanceRepository {
       throw new Error('Source and destination accounts must be different.');
     }
 
-    const amountCents = eurToCents(input.amount, false, false);
+    const amountCents = amountToCents(input.amount, false, false);
     const date = validateDate(input.date);
     const note = validateNote(input.note);
 
@@ -853,13 +893,13 @@ export class LocalStorageRepository implements FinanceRepository {
 
     const nextFromCents = Math.round(fromAcc.balance * 100) - amountCents;
     const nextToCents = Math.round(toAcc.balance * 100) + amountCents;
-    if (Math.abs(nextFromCents) > MAX_EUR_CENTS || Math.abs(nextToCents) > MAX_EUR_CENTS) {
-      throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+    if (Math.abs(nextFromCents) > MAX_AMOUNT_CENTS || Math.abs(nextToCents) > MAX_AMOUNT_CENTS) {
+      throw new Error('Resulting account balance exceeds permitted bounds.');
     }
 
     const now = new Date().toISOString();
     const transferGroupId = crypto.randomUUID();
-    const amountEur = centsToEur(amountCents);
+    const amountValue = centsToAmount(amountCents);
 
     const outEntry: LedgerEntry = {
       id: crypto.randomUUID(),
@@ -869,7 +909,7 @@ export class LocalStorageRepository implements FinanceRepository {
       ownerId: GUEST_OWNER_ID,
       familyId: '',
       type: 'transfer_out',
-      amount: amountEur,
+      amount: amountValue,
       date,
       note: note || `Transfer to ${toAcc.name}`,
       isTransfer: true,
@@ -892,7 +932,7 @@ export class LocalStorageRepository implements FinanceRepository {
       ownerId: GUEST_OWNER_ID,
       familyId: '',
       type: 'transfer_in',
-      amount: amountEur,
+      amount: amountValue,
       date,
       note: note || `Transfer from ${fromAcc.name}`,
       isTransfer: true,
@@ -907,9 +947,9 @@ export class LocalStorageRepository implements FinanceRepository {
       updatedAt: now,
     };
 
-    fromAcc.balance = centsToEur(nextFromCents);
+    fromAcc.balance = centsToAmount(nextFromCents);
     fromAcc.updatedAt = now;
-    toAcc.balance = centsToEur(nextToCents);
+    toAcc.balance = centsToAmount(nextToCents);
     toAcc.updatedAt = now;
 
     next.entries.push(outEntry, inEntry);
@@ -918,7 +958,7 @@ export class LocalStorageRepository implements FinanceRepository {
     return {
       fromName: fromAcc.name,
       toName: toAcc.name,
-      amount: amountEur,
+      amount: amountValue,
     };
   }
 }

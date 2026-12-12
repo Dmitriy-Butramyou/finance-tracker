@@ -11,6 +11,7 @@ import { validateEmailAuthInput } from '../utils/welcomeGate';
 export interface WelcomeEntryScreenProps {
   guestSummary: GuestDataSummary;
   pendingInviteCode: string | null;
+  currencySymbol?: string;
   initialError?: string;
   noticeMessage?: string | null;
   onDismissNotice?: () => void;
@@ -22,6 +23,7 @@ export interface WelcomeEntryScreenProps {
 export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
   guestSummary,
   pendingInviteCode,
+  currencySymbol,
   initialError,
   noticeMessage,
   onDismissNotice,
@@ -103,6 +105,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
               email: trimmedEmail,
               password,
               displayName: trimmedName,
+              ...(currencySymbol ? { currencySymbol } : {}),
             })
           : await api.login({
               email: trimmedEmail,
@@ -121,7 +124,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
       {/* Top Minimal Header */}
       <header className="w-full bg-white border-b border-[#E5E0D8] px-6 py-4 flex items-center">
         <span className="font-display text-lg font-semibold tracking-tight text-[#18181B]">
-          Patrimoine EUR
+          FinTrack
         </span>
       </header>
 

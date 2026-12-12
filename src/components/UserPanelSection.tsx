@@ -14,6 +14,7 @@ import {
   VALIDATION_LIMITS,
 } from '../types/finance';
 import { formatDateDisplay, isValidEmail, normalizeEmail } from '../utils/formatters';
+import { CurrencySettingsCard } from './CurrencySettings';
 
 interface DeleteAccountModalProps {
   isOpen: boolean;
@@ -122,7 +123,7 @@ const DeleteAccountModal: React.FC<DeleteAccountModalProps> = ({
               active sessions.
             </li>
             <li>
-              Permanently delete all of your Personal EUR accounts and Personal ledger entries.
+              Permanently delete all of your Personal accounts and Personal ledger entries.
             </li>
             {!family ? (
               <li>
@@ -187,6 +188,7 @@ interface UserPanelSectionProps {
   onUpdateDisplayName: (displayName: string) => Promise<void>;
   onUpdateEmail: (email: string, currentPassword?: string) => Promise<void>;
   onUpdatePassword: (newPassword: string, currentPassword?: string) => Promise<void>;
+  onUpdateCurrencySymbol: (symbol: string) => Promise<void>;
   onDeleteAccount: () => Promise<void>;
 }
 
@@ -197,6 +199,7 @@ export const UserPanelSection: React.FC<UserPanelSectionProps> = ({
   onUpdateDisplayName,
   onUpdateEmail,
   onUpdatePassword,
+  onUpdateCurrencySymbol,
   onDeleteAccount,
 }) => {
   // Display name state (preserves unsaved edits across background state refreshes)
@@ -346,15 +349,23 @@ export const UserPanelSection: React.FC<UserPanelSectionProps> = ({
     <div className="space-y-6">
       {/* 1. PROFILE OVERVIEW CARD */}
       <section className="bg-white border border-[#E5E0D8] p-6 lg:p-8">
-        <div className="pb-6 border-b border-[#E5E0D8]">
-          <div className="text-xs text-[#57534E] mb-1">
-            Account Settings &amp; Security ·{' '}
-            <span className="capitalize">{profile.role}</span>
+        <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4 pb-6 border-b border-[#E5E0D8]">
+          <div>
+            <div className="text-xs text-[#57534E] mb-1">
+              Account Settings &amp; Security ·{' '}
+              <span className="capitalize">{profile.role}</span>
+            </div>
+            <h2 className="font-display text-2xl font-semibold text-[#18181B]">User Panel</h2>
+            <p className="text-sm text-[#57534E] mt-1">
+              Manage your profile identity, display currency, login credentials, and account lifecycle.
+            </p>
           </div>
-          <h2 className="font-display text-2xl font-semibold text-[#18181B]">User Panel</h2>
-          <p className="text-sm text-[#57534E] mt-1">
-            Manage your profile identity, login credentials, and account lifecycle.
-          </p>
+          <div className="bg-[#FAF8F5] border border-[#E5E0D8] px-4 py-2.5 shrink-0 self-start">
+            <div className="text-xs text-[#57534E]">Display Currency</div>
+            <div className="font-mono text-base font-semibold text-[#18181B] mt-0.5">
+              {profile.currencySymbol}
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-6">
@@ -404,7 +415,13 @@ export const UserPanelSection: React.FC<UserPanelSectionProps> = ({
         </div>
       </section>
 
-      {/* 2. DISPLAY NAME & EMAIL GRID */}
+      {/* 2. DISPLAY CURRENCY SETTINGS */}
+      <CurrencySettingsCard
+        currencySymbol={profile.currencySymbol}
+        onUpdateCurrencySymbol={onUpdateCurrencySymbol}
+      />
+
+      {/* 3. DISPLAY NAME & EMAIL GRID */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Display Name Form Card */}
         <section className="bg-white border border-[#E5E0D8] p-6 lg:p-8 flex flex-col justify-between">
@@ -515,7 +532,7 @@ export const UserPanelSection: React.FC<UserPanelSectionProps> = ({
                     setEmailInput(e.target.value);
                     setEmailError(null);
                   }}
-                  placeholder="name@domain.eu"
+                  placeholder="name@example.com"
                   className="w-full px-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm font-mono text-[#18181B] focus:outline-none focus:border-[#0F5338]"
                 />
               </div>
@@ -694,7 +711,7 @@ export const UserPanelSection: React.FC<UserPanelSectionProps> = ({
         </div>
 
         <p className="text-sm text-[#57534E] leading-relaxed mb-4 max-w-3xl">
-          Permanently delete your account, active sessions, and all Personal EUR accounts and
+          Permanently delete your account, active sessions, and all Personal accounts and
           ledger entries. This action is irreversible and cannot be recovered.
         </p>
 

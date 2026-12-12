@@ -1,13 +1,14 @@
-# Patrimoine EUR
+# FinTrack
 
-A self-hosted personal and family EUR wealth ledger backed by PostgreSQL and served by a single lightweight Node.js process.
+A self-hosted personal and family wealth ledger backed by PostgreSQL and served by a single lightweight Node.js process.
 
 ---
 
 ## Features
 
 - **Personal, Family & Combined Workspaces** — Track bank, cash, and savings accounts in separate personal and shared family spaces, or inspect your combined net worth.
-- **Exact Cent Accounting** — All EUR amounts and balances are stored as PostgreSQL `BIGINT` cents with ACID transactions (`SELECT ... FOR UPDATE`) and deterministic lock ordering to prevent race conditions and deadlocks.
+- **Customizable Display Currency** — Choose a display currency symbol (defaults to `€`, positioned before the value) from curated presets (`€`, `$`, `£`, `CHF`, `¥`, `CA$`, `zł`, etc.) or enter a custom 1–5 character symbol. Persisted per-user in PostgreSQL (`PATCH /api/user/preferences`) for authenticated accounts and in `localStorage` for Guest Mode (display-only; stored balances are never converted).
+- **Exact Cent Accounting** — All monetary amounts and balances are stored as PostgreSQL `BIGINT` cents with ACID transactions (`SELECT ... FOR UPDATE`) and deterministic lock ordering to prevent race conditions and deadlocks.
 - **Ledger Operations & Reconciliation** — Record deposits, withdrawals, target-balance reconciliations, and atomic intra-workspace or cross-workspace (`Personal ↔ Family`) transfers.
 - **Read-Only Family Sharing** — Create or join a family workspace via invite code and optionally share personal accounts with verified family members as strictly read-only.
 - **Balance Analytics** — Interactive Recharts visualizations for historical net worth (`1M`, `3M`, `1Y`, `ALL`) and monthly inflows/outflows.
@@ -32,20 +33,21 @@ A self-hosted personal and family EUR wealth ledger backed by PostgreSQL and ser
 ```text
 ├── src/
 │   ├── api.ts                        # Typed /api fetch client with CSRF header
-│   ├── App.tsx                       # Main workspace UI (overview, ledger, family, admin)
-│   ├── components/                   # Modals, analytics charts, auth gate, family/admin views
-│   ├── types/finance.ts              # Shared TypeScript interfaces & VALIDATION_LIMITS
-│   └── utils/formatters.ts           # EUR formatting, rounding, balance history & unit tests
+│   ├── App.tsx                       # Main workspace UI (overview, ledger, family, profile, admin)
+│   ├── components/                   # Modals, currency settings, analytics charts, auth gate, user panel, family/admin & guest views
+│   ├── repositories/                 # Guest localStorage & authenticated API repositories
+│   ├── types/finance.ts              # Shared TypeScript interfaces, currency presets & VALIDATION_LIMITS
+│   └── utils/formatters.ts           # Currency formatting (formatCurrency, formatCompactCurrency), rounding (roundAmount), balance history & unit tests
 ├── server/
 │   ├── index.ts                      # Server entrypoint, .env loader, migrations, SPA hosting
 │   ├── app.ts                        # Express REST API, security headers, CSRF & auth guards
 │   ├── auth.ts                       # scrypt password hashing, sessions, Google OAuth 2.0
 │   ├── db.ts                         # PostgreSQL pool, transactions & migration runner
-│   ├── migrations/001_init.sql       # Relational PostgreSQL schema & CHECK constraints
+│   ├── migrations/                   # Sequential idempotent PostgreSQL migrations (001_init.sql .. 004_user_currency_preference.sql)
 │   └── app.test.ts                   # End-to-end PostgreSQL API integration tests
 ├── deploy/
 │   ├── setup-shared-postgres.sh      # Reusable isolated DB/role setup script
-│   └── patrimoine-eur.service        # systemd unit file
+│   └── patrimoine-eur.service        # systemd unit file (legacy unit name preserved for zero-downtime deploys)
 ├── .github/workflows/
 │   ├── ci.yml                        # PR & main verification (typecheck, tests, build)
 │   └── deploy.yml                    # Production deploy + automated SemVer GitHub Release
@@ -115,7 +117,7 @@ Open `http://localhost:3000`. The first user account you register is automatical
 | `npm run build` | Build frontend (`dist/`) and backend (`dist-server/`) for production |
 | `npm start` | Start the compiled production server (`node dist-server/server/index.js`) |
 | `npm run lint` | Strict TypeScript type-check for both client and server (`npm run typecheck`) |
-| `npm run test:unit` | Run unit tests (`src/utils/formatters.test.ts`) |
+| `npm run test:unit` | Run unit tests (`src/utils/formatters.test.ts`, `src/repositories/localStorageRepository.test.ts`, `src/utils/welcomeGate.test.ts`) |
 | `npm run test:api` | Run PostgreSQL API integration tests (`server/app.test.ts`, requires `DATABASE_URL`) |
 | `npm test` | Run unit tests and API integration tests |
 | `npm run clean` | Remove `dist/` and `dist-server/` |
@@ -130,10 +132,11 @@ All mutating requests (`POST`, `PATCH`, `DELETE`) must include the `X-Requested-
 | --- | --- |
 | **Health** | `GET /api/health` |
 | **Auth** | `GET /api/auth/providers`, `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `GET /api/auth/google`, `GET /api/auth/google/callback` |
-| **Workspace** | `GET /api/state` |
+| **Workspace & Sync** | `GET /api/state`, `POST /api/sync/guest-data` |
 | **Accounts** | `POST /api/accounts`, `PATCH /api/accounts/:id`, `DELETE /api/accounts/:id` |
 | **Ledger & Transfers** | `POST /api/entries`, `PATCH /api/entries/:id`, `DELETE /api/entries/:id`, `POST /api/transfers` |
 | **Family** | `POST /api/families`, `POST /api/families/join`, `POST /api/families/leave` |
+| **User & Preferences** | `PATCH /api/user/profile`, `PATCH /api/user/preferences`, `PATCH /api/user/email`, `PATCH /api/user/password`, `DELETE /api/user` |
 | **Admin** | `PATCH /api/admin/users/:uid` |
 
 ---

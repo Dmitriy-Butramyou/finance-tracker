@@ -26,6 +26,7 @@ import {
 } from './auth.js';
 import { withTransaction, type DbClient, type DbPool } from './db.js';
 import {
+  DEFAULT_CURRENCY_SYMBOL,
   VALIDATION_LIMITS,
   type AccountCategory,
   type ApprovalStatus,
@@ -94,23 +95,23 @@ function toIso(val: Date | string): string {
   return val instanceof Date ? val.toISOString() : String(val);
 }
 
-function centsToEur(cents: string | number): number {
+function centsToAmount(cents: string | number): number {
   return Math.round(Number(cents)) / 100;
 }
 
-function eurToCents(amount: unknown, allowZero = false, allowNegative = false): number {
+function amountToCents(amount: unknown, allowZero = false, allowNegative = false): number {
   const num = typeof amount === 'number' ? amount : Number(amount);
   if (!Number.isFinite(num)) {
-    throw new HttpError(400, 'Please provide a valid EUR amount.');
+    throw new HttpError(400, 'Please provide a valid amount.');
   }
   if (!allowNegative && num < 0) {
-    throw new HttpError(400, 'EUR amount must be positive.');
+    throw new HttpError(400, 'Amount must be positive.');
   }
   if (!allowZero && num === 0) {
-    throw new HttpError(400, 'EUR amount must be greater than €0.00.');
+    throw new HttpError(400, 'Amount must be greater than 0.');
   }
-  if (Math.abs(num) > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
-    throw new HttpError(400, 'EUR amount exceeds the permitted limit.');
+  if (Math.abs(num) > VALIDATION_LIMITS.MAX_AMOUNT) {
+    throw new HttpError(400, 'Amount exceeds the permitted limit.');
   }
   return Math.round(num * 100);
 }
@@ -129,7 +130,7 @@ function mapAccountRow(row: AccountQueryRow): FinanceAccount {
     ownerId: row.owner_id,
     ownerName: row.owner_name,
     familyId: row.family_id || '',
-    balance: centsToEur(row.balance_cents),
+    balance: centsToAmount(row.balance_cents),
     visibleToFamily: Boolean(row.visible_to_family),
     sharedFamilyId: row.shared_family_id || '',
     createdAt: toIso(row.created_at),
@@ -146,7 +147,7 @@ function mapEntryRow(row: EntryQueryRow): LedgerEntry {
     ownerId: row.owner_id,
     familyId: row.family_id || '',
     type: row.type,
-    amount: centsToEur(row.amount_cents),
+    amount: centsToAmount(row.amount_cents),
     date: row.entry_date,
     note: row.note,
     isTransfer: Boolean(row.is_transfer),
@@ -192,6 +193,28 @@ function validateNote(value: unknown): string {
     );
   }
   return note;
+}
+
+function validateCurrencySymbol(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new HttpError(
+      400,
+      'Currency symbol must be 1–5 valid non-numeric characters (e.g. €, $, £, CHF).'
+    );
+  }
+  const trimmed = raw.trim();
+  const codePointLen = Array.from(trimmed).length;
+  if (
+    codePointLen < VALIDATION_LIMITS.CURRENCY_SYMBOL_MIN_LENGTH ||
+    codePointLen > VALIDATION_LIMITS.CURRENCY_SYMBOL_MAX_LENGTH ||
+    !VALIDATION_LIMITS.CURRENCY_SYMBOL_PATTERN.test(trimmed)
+  ) {
+    throw new HttpError(
+      400,
+      'Currency symbol must be 1–5 valid non-numeric characters (e.g. €, $, £, CHF).'
+    );
+  }
+  return trimmed;
 }
 
 const MIN_SYNC_TIMESTAMP_MS = Date.UTC(1970, 0, 1);
@@ -379,6 +402,11 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         throw new HttpError(400, 'Please provide your full name (1–100 characters).');
       }
 
+      const currencySymbol =
+        req.body?.currencySymbol !== undefined
+          ? validateCurrencySymbol(req.body.currencySymbol)
+          : DEFAULT_CURRENCY_SYMBOL;
+
       const passwordHash = await hashPassword(password);
       const uid = generateServerId('usr');
 
@@ -395,10 +423,10 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         const status: ApprovalStatus = isAdminBootstrap ? 'approved' : 'pending';
 
         const inserted = await client.query<UserRow>(
-          `INSERT INTO users (uid, email, password_hash, display_name, role, status)
-           VALUES ($1, $2, $3, $4, $5, $6)
+          `INSERT INTO users (uid, email, password_hash, display_name, role, status, currency_symbol)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
            RETURNING *`,
-          [uid, rawEmail, passwordHash, rawName, role, status]
+          [uid, rawEmail, passwordHash, rawName, role, status, currencySymbol]
         );
         const token = await createSession(client, uid);
         return { profile: mapUserRow(inserted.rows[0]), sessionToken: token };
@@ -844,9 +872,9 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
 
           const category = validateCategory(acc.category);
           if (typeof acc.balance !== 'number') {
-            throw new HttpError(400, 'Please provide a valid EUR amount.');
+            throw new HttpError(400, 'Please provide a valid amount.');
           }
-          const claimedBalanceCents = eurToCents(acc.balance, true, true);
+          const claimedBalanceCents = amountToCents(acc.balance, true, true);
           const createdAt = normalizeSyncTimestamp(acc.createdAt, serverNowIso);
           const updatedAt = normalizeSyncTimestamp(acc.updatedAt, serverNowIso);
 
@@ -910,11 +938,11 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           }
 
           if (typeof ent.amount !== 'number') {
-            throw new HttpError(400, 'Please provide a valid EUR amount.');
+            throw new HttpError(400, 'Please provide a valid amount.');
           }
-          const amountCents = eurToCents(ent.amount, false, false);
+          const amountCents = amountToCents(ent.amount, false, false);
           if (amountCents <= 0) {
-            throw new HttpError(400, 'EUR amount must be greater than €0.00.');
+            throw new HttpError(400, 'Amount must be greater than 0.');
           }
 
           const date = validateDate(ent.date);
@@ -1053,10 +1081,10 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           acc.computedBalanceCents += entrySignedCents(ent.type, ent.amountCents);
         }
 
-        const maxBalanceCents = VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100;
+        const maxBalanceCents = VALIDATION_LIMITS.MAX_AMOUNT * 100;
         for (const acc of validatedAccounts) {
           if (Math.abs(acc.computedBalanceCents) > maxBalanceCents) {
-            throw new HttpError(400, 'EUR amount exceeds the permitted limit.');
+            throw new HttpError(400, 'Amount exceeds the permitted limit.');
           }
           if (acc.computedBalanceCents !== acc.claimedBalanceCents) {
             throw new HttpError(
@@ -1291,7 +1319,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         }
         const category = validateCategory(req.body?.category);
         const scope = validateScope(req.body?.scope);
-        const initialCents = eurToCents(req.body?.initialBalance ?? 0, true, true);
+        const initialCents = amountToCents(req.body?.initialBalance ?? 0, true, true);
         const requestedVisible = Boolean(req.body?.visibleToFamily);
 
         const account = await withTransaction(pool, async (client) => {
@@ -1534,12 +1562,12 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           let nextBalanceCents: number;
 
           if (hasTargetBalance) {
-            const targetCents = eurToCents(req.body.targetBalance, true, true);
+            const targetCents = amountToCents(req.body.targetBalance, true, true);
             const deltaCents = targetCents - currentCents;
             if (deltaCents === 0) {
               throw new HttpError(400, 'Account balance already matches the entered total.');
             }
-            if (Math.abs(deltaCents) > VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100) {
+            if (Math.abs(deltaCents) > VALIDATION_LIMITS.MAX_AMOUNT * 100) {
               throw new HttpError(400, 'Calculated balance adjustment exceeds the single-entry limit.');
             }
             resolvedType = deltaCents > 0 ? 'deposit' : 'withdrawal';
@@ -1550,12 +1578,12 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
               throw new HttpError(400, 'Entry type must be deposit or withdrawal.');
             }
             resolvedType = req.body.type;
-            resolvedAmountCents = eurToCents(req.body?.amount, false, false);
+            resolvedAmountCents = amountToCents(req.body?.amount, false, false);
             nextBalanceCents = currentCents + entrySignedCents(resolvedType, resolvedAmountCents);
           }
 
-          if (Math.abs(nextBalanceCents) > VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100) {
-            throw new HttpError(400, 'Resulting account balance exceeds permitted EUR bounds.');
+          if (Math.abs(nextBalanceCents) > VALIDATION_LIMITS.MAX_AMOUNT * 100) {
+            throw new HttpError(400, 'Resulting account balance exceeds permitted bounds.');
           }
 
           const entryId = generateServerId('ent');
@@ -1592,10 +1620,10 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           return {
             entry: mapEntryRow(entryRes.rows[0]),
             accountName: acc.name,
-            nextBalance: centsToEur(nextBalanceCents),
-            signedDelta: centsToEur(nextBalanceCents - currentCents),
+            nextBalance: centsToAmount(nextBalanceCents),
+            signedDelta: centsToAmount(nextBalanceCents - currentCents),
             resolvedType,
-            resolvedAmount: centsToEur(resolvedAmountCents),
+            resolvedAmount: centsToAmount(resolvedAmountCents),
           };
         });
 
@@ -1611,7 +1639,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
       async (req, res) => {
         const user = req.authUser!;
         const entryId = String(req.params.id);
-        const newAmountCents = eurToCents(req.body?.amount, false, false);
+        const newAmountCents = amountToCents(req.body?.amount, false, false);
         const date = validateDate(req.body?.date);
         const note = validateNote(req.body?.note);
 
@@ -1854,7 +1882,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         if (fromAccountId === toAccountId) {
           throw new HttpError(400, 'Source and destination accounts must be different.');
         }
-        const amountCents = eurToCents(req.body?.amount, false, false);
+        const amountCents = amountToCents(req.body?.amount, false, false);
         const date = validateDate(req.body?.date);
         const note = validateNote(req.body?.note);
 
@@ -1945,7 +1973,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           return {
             fromName: fromAcc.name,
             toName: toAcc.name,
-            amount: centsToEur(amountCents),
+            amount: centsToAmount(amountCents),
           };
         });
 
@@ -2135,6 +2163,24 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
       const updated = await pool.query<UserRow>(
         'UPDATE users SET display_name = $1, updated_at = NOW() WHERE uid = $2 RETURNING *',
         [displayName, user.uid]
+      );
+      if (!updated.rows[0]) {
+        throw new HttpError(404, 'User not found.');
+      }
+
+      res.json({ user: mapUserRow(updated.rows[0]) });
+    })
+  );
+
+  app.patch(
+    '/api/user/preferences',
+    withAuth(async (req, res) => {
+      const user = req.authUser!;
+      const currencySymbol = validateCurrencySymbol(req.body?.currencySymbol);
+
+      const updated = await pool.query<UserRow>(
+        'UPDATE users SET currency_symbol = $1, updated_at = NOW() WHERE uid = $2 RETURNING *',
+        [currencySymbol, user.uid]
       );
       if (!updated.rows[0]) {
         throw new HttpError(404, 'User not found.');

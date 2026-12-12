@@ -1,5 +1,6 @@
 import {
   type BalanceHistoryPoint,
+  DEFAULT_CURRENCY_SYMBOL,
   type FinanceAccount,
   type LedgerEntry,
   type MonthlyGrowthPoint,
@@ -7,39 +8,73 @@ import {
   VALIDATION_LIMITS,
 } from '../types/finance.ts';
 
-const eurFormatter = new Intl.NumberFormat('en-IE', {
-  style: 'currency',
-  currency: 'EUR',
+const decimalFormatter = new Intl.NumberFormat('en-IE', {
+  style: 'decimal',
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 });
 
-const compactEurFormatter = new Intl.NumberFormat('en-IE', {
-  style: 'currency',
-  currency: 'EUR',
+const compactDecimalFormatter = new Intl.NumberFormat('en-IE', {
+  style: 'decimal',
   notation: 'compact',
   maximumFractionDigits: 1,
 });
 
-export function formatEUR(amount: number, showPlusSign = false): string {
-  const safe = Number.isFinite(amount) ? Math.round(amount * 100) / 100 : 0;
-  const formatted = eurFormatter.format(Math.abs(safe));
+export function isValidCurrencySymbol(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (trimmed !== value) return false;
+  const codePointLen = Array.from(trimmed).length;
+  return (
+    codePointLen >= VALIDATION_LIMITS.CURRENCY_SYMBOL_MIN_LENGTH &&
+    codePointLen <= VALIDATION_LIMITS.CURRENCY_SYMBOL_MAX_LENGTH &&
+    VALIDATION_LIMITS.CURRENCY_SYMBOL_PATTERN.test(trimmed)
+  );
+}
+
+export function normalizeCurrencySymbol(symbol?: string | null): string {
+  if (typeof symbol !== 'string') return DEFAULT_CURRENCY_SYMBOL;
+  const trimmed = symbol.trim();
+  return isValidCurrencySymbol(trimmed) ? trimmed : DEFAULT_CURRENCY_SYMBOL;
+}
+
+function getCurrencyPrefix(symbol?: string | null): string {
+  const safeSymbol = normalizeCurrencySymbol(symbol);
+  // Add a space after letter-ending symbols (e.g. "CHF 1,234.50", "zł 50.00")
+  // Keep tight prefix for glyph symbols (e.g. "€1,234.50", "$1,234.50", "CA$50.00")
+  return /\p{L}$/u.test(safeSymbol) ? `${safeSymbol} ` : safeSymbol;
+}
+
+export function roundAmount(value: number): number {
+  const rounded = Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
+  return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function formatCurrency(
+  amount: number,
+  currencySymbol: string = DEFAULT_CURRENCY_SYMBOL,
+  showPlusSign = false
+): string {
+  const safe = roundAmount(amount);
+  const prefix = getCurrencyPrefix(currencySymbol);
+  const formattedAbs = `${prefix}${decimalFormatter.format(Math.abs(safe))}`;
   if (safe < 0) {
-    return `-${formatted}`;
+    return `-${formattedAbs}`;
   }
   if (showPlusSign && safe > 0) {
-    return `+${formatted}`;
+    return `+${formattedAbs}`;
   }
-  return formatted;
+  return formattedAbs;
 }
 
-export function formatCompactEUR(amount: number): string {
-  const safe = Number.isFinite(amount) ? amount : 0;
-  return compactEurFormatter.format(safe);
-}
-
-export function roundEUR(value: number): number {
-  return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
+export function formatCompactCurrency(
+  amount: number,
+  currencySymbol: string = DEFAULT_CURRENCY_SYMBOL
+): string {
+  const safe = Number.isFinite(amount) ? (Object.is(amount, -0) ? 0 : amount) : 0;
+  const prefix = getCurrencyPrefix(currencySymbol);
+  const formattedAbs = `${prefix}${compactDecimalFormatter.format(Math.abs(safe))}`;
+  return safe < 0 ? `-${formattedAbs}` : formattedAbs;
 }
 
 export function getTodayDateString(): string {
@@ -95,22 +130,22 @@ export function isValidEmail(email: string): boolean {
 
 export function getEntrySignedDelta(entry: Pick<LedgerEntry, 'type' | 'amount'>): number {
   if (entry.type === 'deposit' || entry.type === 'transfer_in') {
-    return roundEUR(Math.abs(entry.amount));
+    return roundAmount(Math.abs(entry.amount));
   }
-  return roundEUR(-Math.abs(entry.amount));
+  return roundAmount(-Math.abs(entry.amount));
 }
 
 /**
  * Computes the Total Balance Over Time curve for the filtered accounts & entries.
  * Reconstructs daily balance backward from the current live account sum so the
- * latest data point always equals the exact live EUR balance.
+ * latest data point always equals the exact live balance.
  */
 export function computeBalanceHistory(
   accounts: FinanceAccount[],
   entries: LedgerEntry[],
   range: TimeRange
 ): BalanceHistoryPoint[] {
-  const currentTotal = roundEUR(accounts.reduce((sum, acc) => sum + acc.balance, 0));
+  const currentTotal = roundAmount(accounts.reduce((sum, acc) => sum + acc.balance, 0));
   const todayStr = getTodayDateString();
   const [ty, tm, td] = todayStr.split('-').map(Number);
   const todayDate = new Date(ty, tm - 1, td);
@@ -142,14 +177,14 @@ export function computeBalanceHistory(
   for (const entry of entries) {
     if (!validAccountIds.has(entry.accountId)) continue;
     const delta = getEntrySignedDelta(entry);
-    dailyDeltaMap.set(entry.date, roundEUR((dailyDeltaMap.get(entry.date) || 0) + delta));
+    dailyDeltaMap.set(entry.date, roundAmount((dailyDeltaMap.get(entry.date) || 0) + delta));
   }
 
   // Include any future-dated entries so backward reconstruction from today is accurate
   let runningBalance = currentTotal;
   for (const [entryDate, delta] of dailyDeltaMap.entries()) {
     if (entryDate > todayStr) {
-      runningBalance = roundEUR(runningBalance - delta);
+      runningBalance = roundAmount(runningBalance - delta);
     }
   }
 
@@ -175,7 +210,7 @@ export function computeBalanceHistory(
     });
 
     const deltaForDay = dailyDeltaMap.get(dateKey) || 0;
-    runningBalance = roundEUR(runningBalance - deltaForDay);
+    runningBalance = roundAmount(runningBalance - deltaForDay);
   }
 
   dailyPoints.reverse();
@@ -240,11 +275,11 @@ export function computeMonthlyGrowth(
     }
 
     if (entry.type === 'deposit') {
-      bucket.deposits = roundEUR(bucket.deposits + entry.amount);
+      bucket.deposits = roundAmount(bucket.deposits + entry.amount);
     } else if (entry.type === 'withdrawal') {
-      bucket.withdrawals = roundEUR(bucket.withdrawals + entry.amount);
+      bucket.withdrawals = roundAmount(bucket.withdrawals + entry.amount);
     }
-    bucket.net = roundEUR(bucket.deposits - bucket.withdrawals);
+    bucket.net = roundAmount(bucket.deposits - bucket.withdrawals);
   }
 
   return Array.from(monthsMap.values()).sort((a, b) =>

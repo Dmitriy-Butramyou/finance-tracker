@@ -6,8 +6,33 @@ export type WorkspaceView = 'personal' | 'family' | 'combined';
 export type EntryType = 'deposit' | 'withdrawal' | 'transfer_in' | 'transfer_out';
 export type TimeRange = '1M' | '3M' | '1Y' | 'ALL';
 
+export const DEFAULT_CURRENCY_SYMBOL = '€' as const;
+
+export interface CurrencyPreset {
+  symbol: string;
+  code: string;
+  label: string;
+}
+
+export const CURRENCY_PRESETS: readonly CurrencyPreset[] = [
+  { symbol: '€', code: 'EUR', label: 'Euro' },
+  { symbol: '$', code: 'USD', label: 'US Dollar' },
+  { symbol: '£', code: 'GBP', label: 'British Pound' },
+  { symbol: 'CHF', code: 'CHF', label: 'Swiss Franc' },
+  { symbol: '¥', code: 'JPY', label: 'Yen / Yuan' },
+  { symbol: 'CA$', code: 'CAD', label: 'Canadian Dollar' },
+  { symbol: 'A$', code: 'AUD', label: 'Australian Dollar' },
+  { symbol: 'zł', code: 'PLN', label: 'Polish Złoty' },
+  { symbol: 'kr', code: 'SEK', label: 'Krona / Krone' },
+  { symbol: '₹', code: 'INR', label: 'Indian Rupee' },
+  { symbol: '₴', code: 'UAH', label: 'Ukrainian Hryvnia' },
+  { symbol: '₺', code: 'TRY', label: 'Turkish Lira' },
+  { symbol: 'R$', code: 'BRL', label: 'Brazilian Real' },
+  { symbol: '₩', code: 'KRW', label: 'South Korean Won' },
+] as const;
+
 /**
- * Validation constants synchronized with server/migrations/001_init.sql & server/app.ts
+ * Validation constants synchronized with server/migrations/ & server/app.ts
  */
 export const VALIDATION_LIMITS = {
   ID_MAX_LENGTH: 128,
@@ -23,7 +48,10 @@ export const VALIDATION_LIMITS = {
   ACCOUNT_NAME_MAX_LENGTH: 80,
   ENTRY_NOTE_MAX_LENGTH: 280,
   DATE_PATTERN: /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/,
-  MAX_EUR_AMOUNT: 1_000_000_000,
+  CURRENCY_SYMBOL_MIN_LENGTH: 1,
+  CURRENCY_SYMBOL_MAX_LENGTH: 5,
+  CURRENCY_SYMBOL_PATTERN: /^[^\s\u0000-\u001F\u007F-\u009F0-9+<>"'`\\-]{1,5}$/u,
+  MAX_AMOUNT: 1_000_000_000,
   SYNC_MAX_ACCOUNTS: 100,
   SYNC_MAX_ENTRIES: 5_000,
   SYNC_MAX_PAYLOAD_BYTES: 2 * 1024 * 1024,
@@ -36,6 +64,7 @@ export interface UserProfile {
   role: UserRole;
   status: ApprovalStatus;
   familyId: string;
+  currencySymbol: string;
   hasPassword: boolean;
   hasGoogle: boolean;
   createdAt: string;

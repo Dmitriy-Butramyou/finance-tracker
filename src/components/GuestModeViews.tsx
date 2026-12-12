@@ -11,7 +11,8 @@ import {
   Users,
 } from 'lucide-react';
 import { GuestDataSummary } from '../types/finance';
-import { formatEUR } from '../utils/formatters';
+import { formatCurrency } from '../utils/formatters';
+import { CurrencySettingsCard } from './CurrencySettings';
 
 export interface GuestModeBannerProps {
   guestSummary: GuestDataSummary;
@@ -228,7 +229,7 @@ export const GuestFamilyPromptSection: React.FC<GuestFamilyPromptSectionProps> =
         </div>
         <h2 className="font-display text-2xl font-semibold text-[#18181B] mb-2">Family Space</h2>
         <p className="text-sm text-[#57534E] max-w-2xl leading-relaxed">
-          Shared Family Spaces connect household members to collaborative EUR accounts backed by
+          Shared Family Spaces connect household members to collaborative family accounts backed by
           PostgreSQL. Sign in or create an account to create a Family workspace, join via invite
           code, or selectively share view-only personal accounts.
         </p>
@@ -304,7 +305,7 @@ export const GuestFamilyPromptSection: React.FC<GuestFamilyPromptSectionProps> =
               02. Strict Personal Privacy
             </div>
             <p className="text-xs text-[#57534E] leading-relaxed">
-              Your personal EUR accounts remain strictly private by default, or view-only if you
+              Your personal accounts remain strictly private by default, or view-only if you
               choose to share them.
             </p>
           </div>
@@ -325,12 +326,16 @@ export const GuestFamilyPromptSection: React.FC<GuestFamilyPromptSectionProps> =
 
 export interface GuestUserPanelSectionProps {
   guestSummary: GuestDataSummary;
+  currencySymbol: string;
+  onUpdateCurrencySymbol: (symbol: string) => Promise<void>;
   onOpenAuth: (mode: 'signin' | 'signup') => void;
   onRequestClearGuestData: () => void;
 }
 
 export const GuestUserPanelSection: React.FC<GuestUserPanelSectionProps> = ({
   guestSummary,
+  currencySymbol,
+  onUpdateCurrencySymbol,
   onOpenAuth,
   onRequestClearGuestData,
 }) => {
@@ -342,13 +347,13 @@ export const GuestUserPanelSection: React.FC<GuestUserPanelSectionProps> = ({
       <section className="bg-white border border-[#E5E0D8] p-6 lg:p-8">
         <div className="pb-6 border-b border-[#E5E0D8]">
           <div className="text-xs text-[#57534E] mb-1">
-            Guest Mode · Local Browser Storage (EUR €)
+            Guest Mode · Local Browser Storage
           </div>
           <h2 className="font-display text-2xl font-semibold text-[#18181B]">
             User Panel (Guest Mode)
           </h2>
           <p className="text-sm text-[#57534E] mt-1 max-w-2xl leading-relaxed">
-            You are currently managing your personal EUR ledger locally without signing in. Create
+            You are currently managing your personal ledger locally without signing in. Create
             an account or sign in at any time to sync your local accounts and transaction history
             to PostgreSQL.
           </p>
@@ -376,7 +381,7 @@ export const GuestUserPanelSection: React.FC<GuestUserPanelSectionProps> = ({
                 guestSummary.totalBalance < 0 ? 'text-[#B91C1C]' : 'text-[#18181B]'
               }`}
             >
-              {formatEUR(guestSummary.totalBalance)}
+              {formatCurrency(guestSummary.totalBalance, currencySymbol)}
             </div>
           </div>
 
@@ -414,7 +419,14 @@ export const GuestUserPanelSection: React.FC<GuestUserPanelSectionProps> = ({
         </div>
       </section>
 
-      {/* 2. BROWSER STORAGE & SAFARI ITP NOTICE */}
+      {/* 2. DISPLAY CURRENCY SETTINGS */}
+      <CurrencySettingsCard
+        currencySymbol={currencySymbol}
+        onUpdateCurrencySymbol={onUpdateCurrencySymbol}
+        isGuest
+      />
+
+      {/* 3. BROWSER STORAGE & SAFARI ITP NOTICE */}
       <section className="bg-white border border-[#E5E0D8] p-6 lg:p-8">
         <div className="flex items-center gap-2 pb-4 border-b border-[#E5E0D8] mb-4">
           <ShieldCheck className="w-4 h-4 text-[#0F5338]" />

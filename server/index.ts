@@ -48,7 +48,7 @@ async function main() {
 
   const server = app.listen(port, host, () => {
     console.log(
-      `Patrimoine EUR server listening on http://${host}:${port}${
+      `FinTrack server listening on http://${host}:${port}${
         staticDir ? ` (serving SPA from ${staticDir})` : ' (API-only mode)'
       }`
     );
@@ -80,6 +80,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('Failed to start Patrimoine EUR server:', err);
+  console.error('Failed to start FinTrack server:', err);
   process.exit(1);
 });
