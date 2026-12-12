@@ -1,0 +1,924 @@
+import {
+  VALIDATION_LIMITS,
+  type AccountCategory,
+  type EntryType,
+  type FinanceAccount,
+  type GuestAccountSyncInput,
+  type GuestDataSummary,
+  type GuestEntrySyncInput,
+  type GuestStorageEnvelope,
+  type GuestSyncRequest,
+  type LedgerEntry,
+} from '../types/finance.ts';
+import { getTodayDateString, roundEUR } from '../utils/formatters.ts';
+import {
+  GUEST_DISPLAY_NAME,
+  GUEST_OWNER_ID,
+  GUEST_STORAGE_KEY,
+  type CreateAccountInput,
+  type CreateEntryInput,
+  type CreateEntryResult,
+  type CreateTransferInput,
+  type CreateTransferResult,
+  type FinanceRepository,
+  type UpdateAccountInput,
+  type UpdateEntryInput,
+  type WorkspaceFinanceSnapshot,
+} from './financeRepository.ts';
+
+const STORAGE_FULL_ERROR =
+  'Browser local storage is full. Delete old entries or sign in to save your ledger to the server.';
+
+const MAX_EUR_CENTS = VALIDATION_LIMITS.MAX_EUR_AMOUNT * 100;
+
+function centsToEur(cents: number): number {
+  const rounded = Math.round(cents);
+  return rounded === 0 ? 0 : roundEUR(rounded / 100);
+}
+
+function eurToCents(amount: unknown, allowZero = false, allowNegative = false): number {
+  const num = typeof amount === 'number' ? amount : Number(amount);
+  if (!Number.isFinite(num)) {
+    throw new Error('Please provide a valid EUR amount.');
+  }
+  if (!allowNegative && num < 0) {
+    throw new Error('EUR amount must be positive.');
+  }
+  if (!allowZero && num === 0) {
+    throw new Error('EUR amount must be greater than €0.00.');
+  }
+  if (Math.abs(num) > VALIDATION_LIMITS.MAX_EUR_AMOUNT) {
+    throw new Error('EUR amount exceeds the permitted limit.');
+  }
+  const cents = Math.round(num * 100);
+  if (!allowZero && cents === 0) {
+    throw new Error('EUR amount must be greater than €0.00.');
+  }
+  if (Math.abs(cents) > MAX_EUR_CENTS) {
+    throw new Error('EUR amount exceeds the permitted limit.');
+  }
+  return cents;
+}
+
+function entrySignedCents(type: EntryType, amountCents: number): number {
+  const abs = Math.abs(Math.round(amountCents));
+  return type === 'deposit' || type === 'transfer_in' ? abs : -abs;
+}
+
+function validateAccountName(value: unknown): string {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || name.length > VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH) {
+    throw new Error(
+      `Account name is required (max ${VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH} chars).`
+    );
+  }
+  return name;
+}
+
+function validateCategory(value: unknown): AccountCategory {
+  if (value === 'bank' || value === 'cash' || value === 'savings') {
+    return value;
+  }
+  throw new Error('Invalid account category.');
+}
+
+function validateDate(value: unknown): string {
+  if (typeof value !== 'string' || !VALIDATION_LIMITS.DATE_PATTERN.test(value)) {
+    throw new Error('Date must be formatted as YYYY-MM-DD.');
+  }
+  return value;
+}
+
+function validateNote(value: unknown): string {
+  const note = typeof value === 'string' ? value.trim() : '';
+  if (note.length > VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH) {
+    throw new Error(`Note cannot exceed ${VALIDATION_LIMITS.ENTRY_NOTE_MAX_LENGTH} characters.`);
+  }
+  return note;
+}
+
+function isSecurityError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    (error as { name?: unknown }).name === 'SecurityError'
+  );
+}
+
+function isValidAccountRecord(value: unknown): value is FinanceAccount {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.id === 'string' &&
+    rec.id.length > 0 &&
+    rec.id.length <= VALIDATION_LIMITS.ID_MAX_LENGTH &&
+    typeof rec.name === 'string' &&
+    rec.name.trim().length > 0 &&
+    rec.name.length <= VALIDATION_LIMITS.ACCOUNT_NAME_MAX_LENGTH &&
+    (rec.category === 'bank' || rec.category === 'cash' || rec.category === 'savings') &&
+    rec.scope === 'personal' &&
+    typeof rec.balance === 'number' &&
+    Number.isFinite(rec.balance) &&
+    typeof rec.createdAt === 'string' &&
+    typeof rec.updatedAt === 'string'
+  );
+}
+
+function isValidEntryRecord(value: unknown): value is LedgerEntry {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.id === 'string' &&
+    rec.id.length > 0 &&
+    rec.id.length <= VALIDATION_LIMITS.ID_MAX_LENGTH &&
+    typeof rec.accountId === 'string' &&
+    rec.accountId.length > 0 &&
+    typeof rec.accountName === 'string' &&
+    rec.scope === 'personal' &&
+    (rec.type === 'deposit' ||
+      rec.type === 'withdrawal' ||
+      rec.type === 'transfer_in' ||
+      rec.type === 'transfer_out') &&
+    typeof rec.amount === 'number' &&
+    Number.isFinite(rec.amount) &&
+    rec.amount > 0 &&
+    typeof rec.date === 'string' &&
+    VALIDATION_LIMITS.DATE_PATTERN.test(rec.date) &&
+    typeof rec.note === 'string' &&
+    typeof rec.isTransfer === 'boolean' &&
+    typeof rec.transferGroupId === 'string' &&
+    typeof rec.counterpartyAccountId === 'string' &&
+    typeof rec.counterpartyAccountName === 'string' &&
+    typeof rec.createdAt === 'string' &&
+    typeof rec.updatedAt === 'string'
+  );
+}
+
+function isValidEnvelope(value: unknown): value is GuestStorageEnvelope {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  if (rec.schemaVersion !== 1) return false;
+  if (
+    typeof rec.syncId !== 'string' ||
+    rec.syncId.length < 8 ||
+    rec.syncId.length > VALIDATION_LIMITS.ID_MAX_LENGTH ||
+    !VALIDATION_LIMITS.ID_PATTERN.test(rec.syncId)
+  ) {
+    return false;
+  }
+  if (typeof rec.updatedAt !== 'string') return false;
+  if (!Array.isArray(rec.accounts) || !Array.isArray(rec.entries)) return false;
+  if (!rec.accounts.every(isValidAccountRecord)) return false;
+  if (!rec.entries.every(isValidEntryRecord)) return false;
+  return true;
+}
+
+function createEmptyEnvelope(): GuestStorageEnvelope {
+  return {
+    schemaVersion: 1,
+    syncId: crypto.randomUUID(),
+    updatedAt: new Date().toISOString(),
+    accounts: [],
+    entries: [],
+  };
+}
+
+function normalizeAccount(acc: FinanceAccount): FinanceAccount {
+  return {
+    id: acc.id,
+    name: acc.name,
+    category: acc.category,
+    scope: 'personal',
+    ownerId: GUEST_OWNER_ID,
+    ownerName: GUEST_DISPLAY_NAME,
+    familyId: '',
+    balance: roundEUR(acc.balance),
+    visibleToFamily: false,
+    sharedFamilyId: '',
+    createdAt: acc.createdAt,
+    updatedAt: acc.updatedAt,
+  };
+}
+
+function normalizeEntry(entry: LedgerEntry): LedgerEntry {
+  return {
+    id: entry.id,
+    accountId: entry.accountId,
+    accountName: entry.accountName,
+    scope: 'personal',
+    ownerId: GUEST_OWNER_ID,
+    familyId: '',
+    type: entry.type,
+    amount: roundEUR(entry.amount),
+    date: entry.date,
+    note: entry.note,
+    isTransfer: Boolean(entry.isTransfer),
+    transferGroupId: entry.isTransfer ? entry.transferGroupId : '',
+    counterpartyAccountId: entry.isTransfer ? entry.counterpartyAccountId : '',
+    counterpartyAccountName: entry.isTransfer ? entry.counterpartyAccountName : '',
+    createdByUid: GUEST_OWNER_ID,
+    createdByName: GUEST_DISPLAY_NAME,
+    visibleToFamily: false,
+    sharedFamilyId: '',
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+  };
+}
+
+export class LocalStorageRepository implements FinanceRepository {
+  readonly mode = 'guest' as const;
+  private storage: Storage | null = null;
+  private envelope: GuestStorageEnvelope;
+  private _isStorageDegraded = false;
+  private _hadCorruptedData = false;
+
+  constructor(storage?: Storage) {
+    this.envelope = createEmptyEnvelope();
+
+    if (storage !== undefined) {
+      this.storage = storage;
+    } else {
+      try {
+        const ls = globalThis.localStorage;
+        if (ls) {
+          this.storage = ls;
+        } else {
+          this.storage = null;
+          this._isStorageDegraded = true;
+        }
+      } catch {
+        this.storage = null;
+        this._isStorageDegraded = true;
+      }
+    }
+
+    this.reloadFromStorage();
+  }
+
+  get isStorageDegraded(): boolean {
+    return this._isStorageDegraded;
+  }
+
+  get hadCorruptedData(): boolean {
+    return this._hadCorruptedData;
+  }
+
+  consumeCorruptedDataWarning(): boolean {
+    const had = this._hadCorruptedData;
+    this._hadCorruptedData = false;
+    return had;
+  }
+
+  reloadFromStorage(): void {
+    if (!this.storage) {
+      return;
+    }
+
+    let raw: string | null = null;
+    try {
+      raw = this.storage.getItem(GUEST_STORAGE_KEY);
+    } catch (error) {
+      if (isSecurityError(error)) {
+        this.storage = null;
+        this._isStorageDegraded = true;
+        return;
+      }
+      this.storage = null;
+      this._isStorageDegraded = true;
+      return;
+    }
+
+    if (raw === null) {
+      this.envelope = createEmptyEnvelope();
+      return;
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!isValidEnvelope(parsed)) {
+        throw new Error('Invalid guest storage schema.');
+      }
+      this.envelope = {
+        schemaVersion: 1,
+        syncId: parsed.syncId,
+        updatedAt: parsed.updatedAt,
+        accounts: parsed.accounts.map(normalizeAccount),
+        entries: parsed.entries.map(normalizeEntry),
+      };
+    } catch {
+      this._hadCorruptedData = true;
+      this.envelope = createEmptyEnvelope();
+      try {
+        this.storage.removeItem(GUEST_STORAGE_KEY);
+      } catch {
+        // Ignore cleanup errors on corrupted key removal
+      }
+    }
+  }
+
+  private cloneEnvelope(): GuestStorageEnvelope {
+    return {
+      schemaVersion: 1,
+      syncId: this.envelope.syncId,
+      updatedAt: this.envelope.updatedAt,
+      accounts: this.envelope.accounts.map((a) => ({ ...a })),
+      entries: this.envelope.entries.map((e) => ({ ...e })),
+    };
+  }
+
+  private commitEnvelope(next: GuestStorageEnvelope): void {
+    const stamped: GuestStorageEnvelope = {
+      ...next,
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (this.storage) {
+      try {
+        this.storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(stamped));
+      } catch {
+        throw new Error(STORAGE_FULL_ERROR);
+      }
+    }
+
+    this.envelope = stamped;
+  }
+
+  hasGuestData(): boolean {
+    return this.envelope.accounts.length > 0 || this.envelope.entries.length > 0;
+  }
+
+  getGuestSummary(): GuestDataSummary {
+    const totalCents = this.envelope.accounts.reduce(
+      (sum, acc) => sum + Math.round(acc.balance * 100),
+      0
+    );
+    return {
+      accountCount: this.envelope.accounts.length,
+      entryCount: this.envelope.entries.length,
+      totalBalance: centsToEur(totalCents),
+      isStorageDegraded: this._isStorageDegraded,
+    };
+  }
+
+  getSyncPayload(): GuestSyncRequest | null {
+    if (!this.hasGuestData()) {
+      return null;
+    }
+
+    const accounts: GuestAccountSyncInput[] = this.envelope.accounts.map((acc) => ({
+      clientId: acc.id,
+      name: acc.name,
+      category: acc.category,
+      balance: roundEUR(acc.balance),
+      createdAt: acc.createdAt,
+      updatedAt: acc.updatedAt,
+    }));
+
+    const entries: GuestEntrySyncInput[] = this.envelope.entries.map((entry) => ({
+      clientId: entry.id,
+      accountClientId: entry.accountId,
+      type: entry.type,
+      amount: roundEUR(entry.amount),
+      date: entry.date,
+      note: entry.note,
+      isTransfer: Boolean(entry.isTransfer),
+      transferGroupClientId: entry.isTransfer ? entry.transferGroupId : '',
+      counterpartyAccountClientId: entry.isTransfer ? entry.counterpartyAccountId : '',
+      counterpartyAccountName: entry.isTransfer ? entry.counterpartyAccountName : '',
+      createdAt: entry.createdAt,
+      updatedAt: entry.updatedAt,
+    }));
+
+    return {
+      syncId: this.envelope.syncId,
+      accounts,
+      entries,
+    };
+  }
+
+  clearGuestData(): void {
+    if (this.storage) {
+      try {
+        this.storage.removeItem(GUEST_STORAGE_KEY);
+      } catch {
+        // Ignore removal errors; reset in-memory state cleanly
+      }
+    }
+    this.envelope = createEmptyEnvelope();
+  }
+
+  async getWorkspaceData(): Promise<WorkspaceFinanceSnapshot> {
+    const personalAccounts = this.envelope.accounts
+      .map((a) => ({ ...a }))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    const personalEntries = this.envelope.entries
+      .map((e) => ({ ...e }))
+      .sort(
+        (a, b) =>
+          b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
+      );
+
+    return {
+      profile: null,
+      family: null,
+      personalAccounts,
+      familyAccounts: [],
+      sharedPersonalAccounts: [],
+      personalEntries,
+      familyEntries: [],
+      sharedPersonalEntries: [],
+      allUsers: [],
+    };
+  }
+
+  async createAccount(input: CreateAccountInput): Promise<{ account: FinanceAccount }> {
+    const name = validateAccountName(input.name);
+    const category = validateCategory(input.category);
+
+    if (input.scope === 'family') {
+      throw new Error('Sign in or create an account to use Family workspaces.');
+    }
+    if (input.scope !== 'personal') {
+      throw new Error('Invalid workspace scope.');
+    }
+
+    const initialCents = eurToCents(input.initialBalance ?? 0, true, true);
+    const next = this.cloneEnvelope();
+
+    if (next.accounts.length >= VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS) {
+      throw new Error(
+        `Guest Mode supports up to ${VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS} local accounts. Sign in to add more.`
+      );
+    }
+    if (initialCents !== 0 && next.entries.length >= VALIDATION_LIMITS.SYNC_MAX_ENTRIES) {
+      throw new Error(
+        `Guest Mode supports up to ${VALIDATION_LIMITS.SYNC_MAX_ENTRIES} local ledger entries. Sign in to add more.`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const account: FinanceAccount = {
+      id: crypto.randomUUID(),
+      name,
+      category,
+      scope: 'personal',
+      ownerId: GUEST_OWNER_ID,
+      ownerName: GUEST_DISPLAY_NAME,
+      familyId: '',
+      balance: centsToEur(initialCents),
+      visibleToFamily: false,
+      sharedFamilyId: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    next.accounts.push(account);
+
+    if (initialCents !== 0) {
+      const openingEntry: LedgerEntry = {
+        id: crypto.randomUUID(),
+        accountId: account.id,
+        accountName: account.name,
+        scope: 'personal',
+        ownerId: GUEST_OWNER_ID,
+        familyId: '',
+        type: initialCents > 0 ? 'deposit' : 'withdrawal',
+        amount: centsToEur(Math.abs(initialCents)),
+        date: getTodayDateString(),
+        note: 'Opening account balance',
+        isTransfer: false,
+        transferGroupId: '',
+        counterpartyAccountId: '',
+        counterpartyAccountName: '',
+        createdByUid: GUEST_OWNER_ID,
+        createdByName: GUEST_DISPLAY_NAME,
+        visibleToFamily: false,
+        sharedFamilyId: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+      next.entries.push(openingEntry);
+    }
+
+    this.commitEnvelope(next);
+    return { account: { ...account } };
+  }
+
+  async updateAccount(
+    accountId: string,
+    input: UpdateAccountInput
+  ): Promise<{ account: FinanceAccount }> {
+    const next = this.cloneEnvelope();
+    const existing = next.accounts.find((a) => a.id === accountId);
+    if (!existing) {
+      throw new Error('Account not found.');
+    }
+
+    const prevName = existing.name;
+    const nextName =
+      input.name !== undefined ? validateAccountName(input.name) : existing.name;
+    const nextCategory =
+      input.category !== undefined ? validateCategory(input.category) : existing.category;
+
+    const now = new Date().toISOString();
+    existing.name = nextName;
+    existing.category = nextCategory;
+    existing.visibleToFamily = false;
+    existing.sharedFamilyId = '';
+    existing.updatedAt = now;
+
+    if (nextName !== prevName) {
+      for (const entry of next.entries) {
+        let touched = false;
+        if (entry.accountId === accountId) {
+          entry.accountName = nextName;
+          touched = true;
+        }
+        if (entry.counterpartyAccountId === accountId) {
+          entry.counterpartyAccountName = nextName;
+          touched = true;
+        }
+        if (touched) {
+          entry.updatedAt = now;
+        }
+      }
+    }
+
+    this.commitEnvelope(next);
+    return { account: { ...existing } };
+  }
+
+  async deleteAccount(accountId: string): Promise<{ ok: boolean }> {
+    const next = this.cloneEnvelope();
+    const accountIndex = next.accounts.findIndex((a) => a.id === accountId);
+    if (accountIndex === -1) {
+      throw new Error('Account not found.');
+    }
+
+    const now = new Date().toISOString();
+    next.accounts.splice(accountIndex, 1);
+
+    const survivingEntries: LedgerEntry[] = [];
+    for (const entry of next.entries) {
+      if (entry.accountId === accountId) {
+        continue;
+      }
+      if (entry.counterpartyAccountId === accountId) {
+        entry.counterpartyAccountId = '';
+        entry.updatedAt = now;
+      }
+      survivingEntries.push(entry);
+    }
+    next.entries = survivingEntries;
+
+    this.commitEnvelope(next);
+    return { ok: true };
+  }
+
+  async createEntry(input: CreateEntryInput): Promise<CreateEntryResult> {
+    const accountId = typeof input.accountId === 'string' ? input.accountId : '';
+    if (!accountId) {
+      throw new Error('Target account is required.');
+    }
+    const date = validateDate(input.date);
+    const note = validateNote(input.note);
+    const hasTargetBalance =
+      input.targetBalance !== undefined && input.targetBalance !== null;
+
+    const next = this.cloneEnvelope();
+    if (next.entries.length >= VALIDATION_LIMITS.SYNC_MAX_ENTRIES) {
+      throw new Error(
+        `Guest Mode supports up to ${VALIDATION_LIMITS.SYNC_MAX_ENTRIES} local ledger entries. Sign in to add more.`
+      );
+    }
+
+    const acc = next.accounts.find((a) => a.id === accountId);
+    if (!acc) {
+      throw new Error('Target account not found.');
+    }
+
+    const currentCents = Math.round(acc.balance * 100);
+    let resolvedType: 'deposit' | 'withdrawal';
+    let resolvedAmountCents: number;
+    let nextBalanceCents: number;
+
+    if (hasTargetBalance) {
+      const targetCents = eurToCents(input.targetBalance, true, true);
+      const deltaCents = targetCents - currentCents;
+      if (deltaCents === 0) {
+        throw new Error('Account balance already matches the entered total.');
+      }
+      if (Math.abs(deltaCents) > MAX_EUR_CENTS) {
+        throw new Error('Calculated balance adjustment exceeds the single-entry limit.');
+      }
+      resolvedType = deltaCents > 0 ? 'deposit' : 'withdrawal';
+      resolvedAmountCents = Math.abs(deltaCents);
+      nextBalanceCents = targetCents;
+    } else {
+      if (input.type !== 'deposit' && input.type !== 'withdrawal') {
+        throw new Error('Entry type must be deposit or withdrawal.');
+      }
+      resolvedType = input.type;
+      resolvedAmountCents = eurToCents(input.amount, false, false);
+      nextBalanceCents = currentCents + entrySignedCents(resolvedType, resolvedAmountCents);
+    }
+
+    if (Math.abs(nextBalanceCents) > MAX_EUR_CENTS) {
+      throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+    }
+
+    const now = new Date().toISOString();
+    const entry: LedgerEntry = {
+      id: crypto.randomUUID(),
+      accountId: acc.id,
+      accountName: acc.name,
+      scope: 'personal',
+      ownerId: GUEST_OWNER_ID,
+      familyId: '',
+      type: resolvedType,
+      amount: centsToEur(resolvedAmountCents),
+      date,
+      note,
+      isTransfer: false,
+      transferGroupId: '',
+      counterpartyAccountId: '',
+      counterpartyAccountName: '',
+      createdByUid: GUEST_OWNER_ID,
+      createdByName: GUEST_DISPLAY_NAME,
+      visibleToFamily: false,
+      sharedFamilyId: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    acc.balance = centsToEur(nextBalanceCents);
+    acc.updatedAt = now;
+    next.entries.push(entry);
+
+    this.commitEnvelope(next);
+
+    return {
+      entry: { ...entry },
+      accountName: acc.name,
+      nextBalance: centsToEur(nextBalanceCents),
+      signedDelta: centsToEur(nextBalanceCents - currentCents),
+      resolvedType,
+      resolvedAmount: centsToEur(resolvedAmountCents),
+    };
+  }
+
+  async updateEntry(entryId: string, input: UpdateEntryInput): Promise<{ ok: boolean }> {
+    const newAmountCents = eurToCents(input.amount, false, false);
+    const date = validateDate(input.date);
+    const note = validateNote(input.note);
+
+    const next = this.cloneEnvelope();
+    const entry = next.entries.find((e) => e.id === entryId);
+    if (!entry) {
+      throw new Error('Ledger entry not found.');
+    }
+
+    const now = new Date().toISOString();
+
+    if (entry.isTransfer && entry.transferGroupId) {
+      const sibling = next.entries.find(
+        (e) => e.transferGroupId === entry.transferGroupId && e.id !== entry.id
+      );
+
+      const entryAcc = next.accounts.find((a) => a.id === entry.accountId);
+      const entryDiff =
+        entrySignedCents(entry.type, newAmountCents) -
+        entrySignedCents(entry.type, Math.round(entry.amount * 100));
+
+      let nextEntryAccCents: number | null = null;
+      if (entryAcc) {
+        nextEntryAccCents = Math.round(entryAcc.balance * 100) + entryDiff;
+        if (Math.abs(nextEntryAccCents) > MAX_EUR_CENTS) {
+          throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+        }
+      }
+
+      const siblingAcc = sibling
+        ? next.accounts.find((a) => a.id === sibling.accountId)
+        : undefined;
+      let nextSiblingAccCents: number | null = null;
+      if (sibling && siblingAcc) {
+        const sibDiff =
+          entrySignedCents(sibling.type, newAmountCents) -
+          entrySignedCents(sibling.type, Math.round(sibling.amount * 100));
+        nextSiblingAccCents = Math.round(siblingAcc.balance * 100) + sibDiff;
+        if (Math.abs(nextSiblingAccCents) > MAX_EUR_CENTS) {
+          throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+        }
+      }
+
+      entry.amount = centsToEur(newAmountCents);
+      entry.date = date;
+      entry.note = note;
+      entry.updatedAt = now;
+
+      if (entryAcc && nextEntryAccCents !== null) {
+        entryAcc.balance = centsToEur(nextEntryAccCents);
+        entryAcc.updatedAt = now;
+      }
+
+      if (sibling) {
+        sibling.amount = centsToEur(newAmountCents);
+        sibling.date = date;
+        sibling.note = note;
+        sibling.updatedAt = now;
+        if (siblingAcc && nextSiblingAccCents !== null) {
+          siblingAcc.balance = centsToEur(nextSiblingAccCents);
+          siblingAcc.updatedAt = now;
+        }
+      }
+    } else {
+      if (input.type !== 'deposit' && input.type !== 'withdrawal') {
+        throw new Error('Entry type must be deposit or withdrawal.');
+      }
+
+      const acc = next.accounts.find((a) => a.id === entry.accountId);
+      if (!acc) {
+        throw new Error('Associated account not found.');
+      }
+
+      const diff =
+        entrySignedCents(input.type, newAmountCents) -
+        entrySignedCents(entry.type, Math.round(entry.amount * 100));
+      const nextBalanceCents = Math.round(acc.balance * 100) + diff;
+      if (Math.abs(nextBalanceCents) > MAX_EUR_CENTS) {
+        throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+      }
+
+      entry.type = input.type;
+      entry.amount = centsToEur(newAmountCents);
+      entry.date = date;
+      entry.note = note;
+      entry.updatedAt = now;
+
+      acc.balance = centsToEur(nextBalanceCents);
+      acc.updatedAt = now;
+    }
+
+    this.commitEnvelope(next);
+    return { ok: true };
+  }
+
+  async deleteEntry(entryId: string): Promise<{ ok: boolean }> {
+    const next = this.cloneEnvelope();
+    const entry = next.entries.find((e) => e.id === entryId);
+    if (!entry) {
+      throw new Error('Ledger entry not found.');
+    }
+
+    const sibling =
+      entry.isTransfer && entry.transferGroupId
+        ? next.entries.find(
+            (e) => e.transferGroupId === entry.transferGroupId && e.id !== entry.id
+          )
+        : undefined;
+
+    const entryAcc = next.accounts.find((a) => a.id === entry.accountId);
+    let nextEntryAccCents: number | null = null;
+    if (entryAcc) {
+      const reverse = -entrySignedCents(entry.type, Math.round(entry.amount * 100));
+      nextEntryAccCents = Math.round(entryAcc.balance * 100) + reverse;
+      if (Math.abs(nextEntryAccCents) > MAX_EUR_CENTS) {
+        throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+      }
+    }
+
+    const siblingAcc = sibling
+      ? next.accounts.find((a) => a.id === sibling.accountId)
+      : undefined;
+    let nextSiblingAccCents: number | null = null;
+    if (sibling && siblingAcc) {
+      const sibReverse = -entrySignedCents(sibling.type, Math.round(sibling.amount * 100));
+      nextSiblingAccCents = Math.round(siblingAcc.balance * 100) + sibReverse;
+      if (Math.abs(nextSiblingAccCents) > MAX_EUR_CENTS) {
+        throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+      }
+    }
+
+    const now = new Date().toISOString();
+    const idsToDelete = new Set<string>([entry.id]);
+    if (sibling) {
+      idsToDelete.add(sibling.id);
+    }
+
+    next.entries = next.entries.filter((e) => !idsToDelete.has(e.id));
+
+    if (entryAcc && nextEntryAccCents !== null) {
+      entryAcc.balance = centsToEur(nextEntryAccCents);
+      entryAcc.updatedAt = now;
+    }
+    if (siblingAcc && nextSiblingAccCents !== null) {
+      siblingAcc.balance = centsToEur(nextSiblingAccCents);
+      siblingAcc.updatedAt = now;
+    }
+
+    this.commitEnvelope(next);
+    return { ok: true };
+  }
+
+  async createTransfer(input: CreateTransferInput): Promise<CreateTransferResult> {
+    const fromAccountId = typeof input.fromAccountId === 'string' ? input.fromAccountId : '';
+    const toAccountId = typeof input.toAccountId === 'string' ? input.toAccountId : '';
+    if (!fromAccountId || !toAccountId) {
+      throw new Error('Source and destination accounts are required.');
+    }
+    if (fromAccountId === toAccountId) {
+      throw new Error('Source and destination accounts must be different.');
+    }
+
+    const amountCents = eurToCents(input.amount, false, false);
+    const date = validateDate(input.date);
+    const note = validateNote(input.note);
+
+    const next = this.cloneEnvelope();
+    if (next.entries.length + 2 > VALIDATION_LIMITS.SYNC_MAX_ENTRIES) {
+      throw new Error(
+        `Guest Mode supports up to ${VALIDATION_LIMITS.SYNC_MAX_ENTRIES} local ledger entries. Sign in to add more.`
+      );
+    }
+
+    const fromAcc = next.accounts.find((a) => a.id === fromAccountId);
+    const toAcc = next.accounts.find((a) => a.id === toAccountId);
+    if (!fromAcc || !toAcc) {
+      throw new Error('Source or destination account not found.');
+    }
+
+    const nextFromCents = Math.round(fromAcc.balance * 100) - amountCents;
+    const nextToCents = Math.round(toAcc.balance * 100) + amountCents;
+    if (Math.abs(nextFromCents) > MAX_EUR_CENTS || Math.abs(nextToCents) > MAX_EUR_CENTS) {
+      throw new Error('Resulting account balance exceeds permitted EUR bounds.');
+    }
+
+    const now = new Date().toISOString();
+    const transferGroupId = crypto.randomUUID();
+    const amountEur = centsToEur(amountCents);
+
+    const outEntry: LedgerEntry = {
+      id: crypto.randomUUID(),
+      accountId: fromAcc.id,
+      accountName: fromAcc.name,
+      scope: 'personal',
+      ownerId: GUEST_OWNER_ID,
+      familyId: '',
+      type: 'transfer_out',
+      amount: amountEur,
+      date,
+      note: note || `Transfer to ${toAcc.name}`,
+      isTransfer: true,
+      transferGroupId,
+      counterpartyAccountId: toAcc.id,
+      counterpartyAccountName: toAcc.name,
+      createdByUid: GUEST_OWNER_ID,
+      createdByName: GUEST_DISPLAY_NAME,
+      visibleToFamily: false,
+      sharedFamilyId: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const inEntry: LedgerEntry = {
+      id: crypto.randomUUID(),
+      accountId: toAcc.id,
+      accountName: toAcc.name,
+      scope: 'personal',
+      ownerId: GUEST_OWNER_ID,
+      familyId: '',
+      type: 'transfer_in',
+      amount: amountEur,
+      date,
+      note: note || `Transfer from ${fromAcc.name}`,
+      isTransfer: true,
+      transferGroupId,
+      counterpartyAccountId: fromAcc.id,
+      counterpartyAccountName: fromAcc.name,
+      createdByUid: GUEST_OWNER_ID,
+      createdByName: GUEST_DISPLAY_NAME,
+      visibleToFamily: false,
+      sharedFamilyId: '',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    fromAcc.balance = centsToEur(nextFromCents);
+    fromAcc.updatedAt = now;
+    toAcc.balance = centsToEur(nextToCents);
+    toAcc.updatedAt = now;
+
+    next.entries.push(outEntry, inEntry);
+    this.commitEnvelope(next);
+
+    return {
+      fromName: fromAcc.name,
+      toName: toAcc.name,
+      amount: amountEur,
+    };
+  }
+}

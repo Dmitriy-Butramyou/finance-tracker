@@ -860,3 +860,692 @@ test(
     }
   }
 );
+
+test(
+  'Guest data sync: security gates, transfer integrity, additive merge, idempotency, validation & deletion cascade',
+  { skip: !DATABASE_URL && 'DATABASE_URL not set; skipping PostgreSQL integration test' },
+  async () => {
+    const pool = createPool(DATABASE_URL);
+    await runMigrations(pool);
+
+    // Verify 003_guest_sync_idempotency.sql is idempotent if re-executed directly
+    const mig003Sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'server/migrations/003_guest_sync_idempotency.sql'),
+      'utf8'
+    );
+    await pool.query(mig003Sql);
+
+    await pool.query(
+      'TRUNCATE guest_sync_batches, entries, accounts, family_members, families, sessions, users RESTART IDENTITY CASCADE'
+    );
+
+    const app = createApp(pool);
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // Register Alice (auto-approved Admin), Bob (pending), and Eve (rejected)
+      const aliceReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'alice.sync@family.eu', password: 'password123', displayName: 'Alice Sync' },
+      });
+      assert.equal(aliceReg.status, 201);
+      const aliceUid = aliceReg.body.user.uid as string;
+      const aliceCookie = aliceReg.cookie!;
+
+      const bobReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'bob.sync@family.eu', password: 'password123', displayName: 'Bob Pending' },
+      });
+      assert.equal(bobReg.status, 201);
+      const bobUid = bobReg.body.user.uid as string;
+      const bobCookie = bobReg.cookie!;
+
+      const eveReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'eve.sync@family.eu', password: 'password123', displayName: 'Eve Rejected' },
+      });
+      assert.equal(eveReg.status, 201);
+      const eveUid = eveReg.body.user.uid as string;
+      const eveCookie = eveReg.cookie!;
+
+      const rejectEve = await apiCall(baseUrl, `/api/admin/users/${eveUid}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'rejected', role: 'user' },
+      });
+      assert.equal(rejectEve.status, 200);
+
+      const minimalValidPayload = {
+        syncId: 'sync-gate-test-0001',
+        accounts: [
+          {
+            clientId: 'cli-acc-gate-1',
+            name: 'Gate Bank',
+            category: 'bank',
+            balance: 100,
+          },
+        ],
+        entries: [
+          {
+            clientId: 'cli-ent-gate-1',
+            accountClientId: 'cli-acc-gate-1',
+            type: 'deposit',
+            amount: 100,
+            date: '2026-12-01',
+            note: 'Opening account balance',
+            isTransfer: false,
+            transferGroupClientId: '',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: '',
+          },
+        ],
+      };
+
+      // 1. Security Gates: 401 unauthenticated, 403 missing CSRF, 403 pending, 403 rejected
+      const unauthSync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        body: minimalValidPayload,
+      });
+      assert.equal(unauthSync.status, 401);
+
+      const csrfSync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: aliceCookie,
+        skipCsrf: true,
+        body: minimalValidPayload,
+      });
+      assert.equal(csrfSync.status, 403);
+
+      const pendingSync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: minimalValidPayload,
+      });
+      assert.equal(pendingSync.status, 403);
+
+      const rejectedSync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: eveCookie,
+        body: minimalValidPayload,
+      });
+      assert.equal(rejectedSync.status, 403);
+
+      // Zero rows inserted by blocked requests
+      const blockedCounts = await pool.query<{ accs: number; ents: number; batches: number }>(`
+        SELECT
+          (SELECT COUNT(*)::int FROM accounts) AS accs,
+          (SELECT COUNT(*)::int FROM entries) AS ents,
+          (SELECT COUNT(*)::int FROM guest_sync_batches) AS batches
+      `);
+      assert.deepEqual(blockedCounts.rows[0], { accs: 0, ents: 0, batches: 0 });
+
+      // Body size limit check: >100kb rejected on standard route, >2MiB rejected on /api/sync/guest-data
+      const oversizedNormal = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'X'.repeat(110 * 1024), category: 'bank', scope: 'personal', initialBalance: 0 },
+      });
+      assert.equal(oversizedNormal.status, 413);
+      assert.equal(oversizedNormal.body.error, 'Request payload exceeds the maximum permitted size.');
+
+      const oversizedSync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { syncId: 'sync-too-big-0001', accounts: [], entries: [], pad: 'A'.repeat(2_200_000) },
+      });
+      assert.equal(oversizedSync.status, 413);
+      assert.equal(oversizedSync.body.error, 'Request payload exceeds the maximum permitted size.');
+
+      // 2. Happy Path, Ownership Enforcement & Transfer Integrity (paired + orphaned leg)
+      // Bank: +500.25 deposit - 45.10 withdrawal - 120.00 transfer_out + 30.00 orphaned transfer_in = 365.15
+      // Cash: +120.00 transfer_in - 20.00 withdrawal = 100.00
+      const happySyncPayload = {
+        syncId: '550e8400-e29b-41d4-a716-446655440000',
+        accounts: [
+          {
+            clientId: '11111111-1111-4111-8111-111111111111',
+            name: 'BNP Paribas',
+            category: 'bank',
+            balance: 365.15,
+            createdAt: '2026-12-01T10:00:00.000Z',
+            updatedAt: '2026-12-05T14:20:00.000Z',
+            // Forged fields that server MUST ignore
+            scope: 'family',
+            ownerId: bobUid,
+            familyId: 'fam_forged',
+            visibleToFamily: true,
+            sharedFamilyId: 'fam_forged',
+          },
+          {
+            clientId: '22222222-2222-4222-8222-222222222222',
+            name: 'Pocket Cash',
+            category: 'cash',
+            balance: 100,
+            createdAt: '2026-12-02T09:00:00.000Z',
+            updatedAt: '2026-12-05T15:00:00.000Z',
+          },
+        ],
+        entries: [
+          {
+            clientId: 'ent-cli-1',
+            accountClientId: '11111111-1111-4111-8111-111111111111',
+            type: 'deposit',
+            amount: 500.25,
+            date: '2026-12-01',
+            note: 'Opening account balance',
+            isTransfer: false,
+            transferGroupClientId: '',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: '',
+            createdAt: '2026-12-01T10:00:00.000Z',
+            updatedAt: '2026-12-01T10:00:00.000Z',
+          },
+          {
+            clientId: 'ent-cli-2',
+            accountClientId: '11111111-1111-4111-8111-111111111111',
+            type: 'withdrawal',
+            amount: 45.1,
+            date: '2026-12-02',
+            note: 'Groceries',
+            isTransfer: false,
+            transferGroupClientId: '',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: '',
+          },
+          {
+            clientId: 'ent-cli-3',
+            accountClientId: '11111111-1111-4111-8111-111111111111',
+            type: 'transfer_out',
+            amount: 120,
+            date: '2026-12-03',
+            note: 'ATM withdrawal',
+            isTransfer: true,
+            transferGroupClientId: 'trf-cli-paired-1',
+            counterpartyAccountClientId: '22222222-2222-4222-8222-222222222222',
+            counterpartyAccountName: 'Pocket Cash',
+          },
+          {
+            clientId: 'ent-cli-4',
+            accountClientId: '22222222-2222-4222-8222-222222222222',
+            type: 'transfer_in',
+            amount: 120,
+            date: '2026-12-03',
+            note: 'ATM withdrawal',
+            isTransfer: true,
+            transferGroupClientId: 'trf-cli-paired-1',
+            counterpartyAccountClientId: '11111111-1111-4111-8111-111111111111',
+            counterpartyAccountName: 'BNP Paribas',
+          },
+          {
+            clientId: 'ent-cli-5',
+            accountClientId: '22222222-2222-4222-8222-222222222222',
+            type: 'withdrawal',
+            amount: 20,
+            date: '2026-12-04',
+            note: 'Coffee & bakery',
+            isTransfer: false,
+            transferGroupClientId: '',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: '',
+          },
+          {
+            clientId: 'ent-cli-6',
+            accountClientId: '11111111-1111-4111-8111-111111111111',
+            type: 'transfer_in',
+            amount: 30,
+            date: '2026-12-05',
+            note: 'Transfer from Deleted Wallet',
+            isTransfer: true,
+            transferGroupClientId: 'trf-cli-orphan-1',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: 'Deleted Wallet',
+          },
+        ],
+      };
+
+      const happySync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: happySyncPayload,
+      });
+      assert.equal(happySync.status, 200);
+      assert.equal(happySync.body.ok, true);
+      assert.equal(happySync.body.alreadySynced, false);
+      assert.equal(happySync.body.accountsImported, 2);
+      assert.equal(happySync.body.entriesImported, 6);
+      const bankServerId = happySync.body.accountIdMap['11111111-1111-4111-8111-111111111111'] as string;
+      const cashServerId = happySync.body.accountIdMap['22222222-2222-4222-8222-222222222222'] as string;
+      assert.ok(bankServerId.startsWith('acc_'));
+      assert.ok(cashServerId.startsWith('acc_'));
+
+      const stateAfterHappy = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+      assert.equal(stateAfterHappy.status, 200);
+      assert.equal(stateAfterHappy.body.personalAccounts.length, 2);
+      assert.equal(stateAfterHappy.body.personalEntries.length, 6);
+
+      const importedBank = stateAfterHappy.body.personalAccounts.find((a: any) => a.id === bankServerId);
+      const importedCash = stateAfterHappy.body.personalAccounts.find((a: any) => a.id === cashServerId);
+      assert.ok(importedBank && importedCash);
+      assert.equal(importedBank.balance, 365.15);
+      assert.equal(importedBank.scope, 'personal');
+      assert.equal(importedBank.ownerId, aliceUid);
+      assert.equal(importedBank.familyId, '');
+      assert.equal(importedBank.visibleToFamily, false);
+      assert.equal(importedBank.sharedFamilyId, '');
+      assert.equal(importedBank.createdAt, '2026-12-01T10:00:00.000Z');
+      assert.equal(importedCash.balance, 100);
+
+      const pairedOut = stateAfterHappy.body.personalEntries.find(
+        (e: any) => e.isTransfer && e.type === 'transfer_out'
+      );
+      const pairedIn = stateAfterHappy.body.personalEntries.find(
+        (e: any) => e.isTransfer && e.type === 'transfer_in' && e.accountId === cashServerId
+      );
+      const orphanedLeg = stateAfterHappy.body.personalEntries.find(
+        (e: any) => e.isTransfer && e.type === 'transfer_in' && e.accountId === bankServerId
+      );
+      assert.ok(pairedOut && pairedIn && orphanedLeg);
+      assert.ok(pairedOut.transferGroupId.startsWith('trf_'));
+      assert.equal(pairedOut.transferGroupId, pairedIn.transferGroupId);
+      assert.equal(pairedOut.counterpartyAccountId, cashServerId);
+      assert.equal(pairedIn.counterpartyAccountId, bankServerId);
+      assert.equal(orphanedLeg.counterpartyAccountId, '');
+      assert.equal(orphanedLeg.counterpartyAccountName, 'Deleted Wallet');
+      assert.ok(orphanedLeg.transferGroupId.startsWith('trf_'));
+      assert.notEqual(orphanedLeg.transferGroupId, pairedOut.transferGroupId);
+
+      // Editing imported paired transfer adjusts BOTH imported accounts atomically (120 -> 150)
+      const editImportedTransfer = await apiCall(baseUrl, `/api/entries/${pairedOut.id}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { amount: 150, date: '2026-12-03', note: 'ATM withdrawal adjusted' },
+      });
+      assert.equal(editImportedTransfer.status, 200);
+
+      const stateAfterTransferEdit = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+      const bankAfterEdit = stateAfterTransferEdit.body.personalAccounts.find(
+        (a: any) => a.id === bankServerId
+      );
+      const cashAfterEdit = stateAfterTransferEdit.body.personalAccounts.find(
+        (a: any) => a.id === cashServerId
+      );
+      assert.equal(bankAfterEdit.balance, 335.15);
+      assert.equal(cashAfterEdit.balance, 130);
+
+      // Deleting imported paired transfer removes BOTH legs and reverses both balances atomically
+      const deleteImportedTransfer = await apiCall(baseUrl, `/api/entries/${pairedOut.id}`, {
+        method: 'DELETE',
+        cookie: aliceCookie,
+      });
+      assert.equal(deleteImportedTransfer.status, 200);
+
+      const stateAfterTransferDelete = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+      assert.equal(stateAfterTransferDelete.body.personalEntries.length, 4);
+      const bankAfterDel = stateAfterTransferDelete.body.personalAccounts.find(
+        (a: any) => a.id === bankServerId
+      );
+      const cashAfterDel = stateAfterTransferDelete.body.personalAccounts.find(
+        (a: any) => a.id === cashServerId
+      );
+      assert.equal(bankAfterDel.balance, 485.15);
+      assert.equal(cashAfterDel.balance, -20);
+
+      // 3. Idempotency: Sequential retry returns alreadySynced: true with identical accountIdMap & zero duplicates
+      const retrySync = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: happySyncPayload,
+      });
+      assert.equal(retrySync.status, 200);
+      assert.equal(retrySync.body.ok, true);
+      assert.equal(retrySync.body.alreadySynced, true);
+      assert.equal(retrySync.body.accountsImported, 2);
+      assert.equal(retrySync.body.entriesImported, 6);
+      assert.deepEqual(retrySync.body.accountIdMap, happySync.body.accountIdMap);
+
+      const stateAfterRetry = await apiCall(baseUrl, '/api/state', { cookie: aliceCookie });
+      assert.equal(stateAfterRetry.body.personalAccounts.length, 2);
+      assert.equal(stateAfterRetry.body.personalEntries.length, 4);
+
+      // 4. Approve Bob, create pre-existing server account, then verify additive merge + concurrent idempotency
+      const approveBob = await apiCall(baseUrl, `/api/admin/users/${bobUid}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'approved', role: 'user' },
+      });
+      assert.equal(approveBob.status, 200);
+
+      const bobPreExisting = await apiCall(baseUrl, '/api/accounts', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          name: 'Main Bank',
+          category: 'bank',
+          scope: 'personal',
+          initialBalance: 1000,
+          visibleToFamily: false,
+        },
+      });
+      assert.equal(bobPreExisting.status, 201);
+
+      const bobAdditivePayload = {
+        syncId: 'sync-bob-additive-001',
+        accounts: [
+          { clientId: 'bob-cli-1', name: 'Main Bank', category: 'bank', balance: 250 },
+          { clientId: 'bob-cli-2', name: 'Cash', category: 'cash', balance: 50 },
+        ],
+        entries: [
+          {
+            clientId: 'bob-ent-1',
+            accountClientId: 'bob-cli-1',
+            type: 'deposit',
+            amount: 250,
+            date: '2026-12-06',
+            note: 'Opening account balance',
+            isTransfer: false,
+            transferGroupClientId: '',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: '',
+          },
+          {
+            clientId: 'bob-ent-2',
+            accountClientId: 'bob-cli-2',
+            type: 'deposit',
+            amount: 50,
+            date: '2026-12-06',
+            note: 'Opening account balance',
+            isTransfer: false,
+            transferGroupClientId: '',
+            counterpartyAccountClientId: '',
+            counterpartyAccountName: '',
+          },
+        ],
+      };
+
+      // Concurrent double-submit via Promise.all with same syncId -> exactly 1 import, 1 alreadySynced
+      const [concurrentA, concurrentB] = await Promise.all([
+        apiCall(baseUrl, '/api/sync/guest-data', {
+          method: 'POST',
+          cookie: bobCookie,
+          body: bobAdditivePayload,
+        }),
+        apiCall(baseUrl, '/api/sync/guest-data', {
+          method: 'POST',
+          cookie: bobCookie,
+          body: bobAdditivePayload,
+        }),
+      ]);
+      assert.equal(concurrentA.status, 200);
+      assert.equal(concurrentB.status, 200);
+      const flags = [concurrentA.body.alreadySynced, concurrentB.body.alreadySynced].sort();
+      assert.deepEqual(flags, [false, true]);
+      assert.deepEqual(concurrentA.body.accountIdMap, concurrentB.body.accountIdMap);
+
+      const bobStateAfterMerge = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobStateAfterMerge.status, 200);
+      assert.equal(bobStateAfterMerge.body.personalAccounts.length, 3);
+      const bobTotal = bobStateAfterMerge.body.personalAccounts.reduce(
+        (sum: number, acc: any) => sum + acc.balance,
+        0
+      );
+      assert.equal(bobTotal, 1300);
+
+      // 5. Validation, Tampering & Atomic Rollback (zero rows inserted for any failure)
+      const countBeforeInvalid = await pool.query<{ accs: number; ents: number; batches: number }>(
+        `SELECT
+           (SELECT COUNT(*)::int FROM accounts WHERE owner_id = $1) AS accs,
+           (SELECT COUNT(*)::int FROM entries WHERE owner_id = $1) AS ents,
+           (SELECT COUNT(*)::int FROM guest_sync_batches WHERE user_id = $1) AS batches`,
+        [bobUid]
+      );
+
+      // 5a. Balance mismatch
+      const mismatchResp = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-invalid-balance-01',
+          accounts: [{ clientId: 'inv-acc-1', name: 'Tampered', category: 'bank', balance: 999 }],
+          entries: [
+            {
+              clientId: 'inv-ent-1',
+              accountClientId: 'inv-acc-1',
+              type: 'deposit',
+              amount: 100,
+              date: '2026-12-07',
+              note: 'Mismatch',
+              isTransfer: false,
+              transferGroupClientId: '',
+              counterpartyAccountClientId: '',
+              counterpartyAccountName: '',
+            },
+          ],
+        },
+      });
+      assert.equal(mismatchResp.status, 400);
+
+      // 5b. Malformed transfer pair: mismatched amounts
+      const badTransferAmount = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-invalid-trf-amt-01',
+          accounts: [
+            { clientId: 't-a1', name: 'A1', category: 'bank', balance: -50 },
+            { clientId: 't-a2', name: 'A2', category: 'cash', balance: 60 },
+          ],
+          entries: [
+            {
+              clientId: 't-e1',
+              accountClientId: 't-a1',
+              type: 'transfer_out',
+              amount: 50,
+              date: '2026-12-07',
+              note: 'Out',
+              isTransfer: true,
+              transferGroupClientId: 'trf-bad-1',
+              counterpartyAccountClientId: 't-a2',
+              counterpartyAccountName: 'A2',
+            },
+            {
+              clientId: 't-e2',
+              accountClientId: 't-a2',
+              type: 'transfer_in',
+              amount: 60,
+              date: '2026-12-07',
+              note: 'In',
+              isTransfer: true,
+              transferGroupClientId: 'trf-bad-1',
+              counterpartyAccountClientId: 't-a1',
+              counterpartyAccountName: 'A1',
+            },
+          ],
+        },
+      });
+      assert.equal(badTransferAmount.status, 400);
+
+      // 5c. Malformed transfer pair: duplicate transfer_out
+      const dupTransferOut = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-invalid-trf-dup-01',
+          accounts: [
+            { clientId: 't-b1', name: 'B1', category: 'bank', balance: -50 },
+            { clientId: 't-b2', name: 'B2', category: 'cash', balance: -50 },
+          ],
+          entries: [
+            {
+              clientId: 't-be1',
+              accountClientId: 't-b1',
+              type: 'transfer_out',
+              amount: 50,
+              date: '2026-12-07',
+              note: 'Out 1',
+              isTransfer: true,
+              transferGroupClientId: 'trf-bad-2',
+              counterpartyAccountClientId: 't-b2',
+              counterpartyAccountName: 'B2',
+            },
+            {
+              clientId: 't-be2',
+              accountClientId: 't-b2',
+              type: 'transfer_out',
+              amount: 50,
+              date: '2026-12-07',
+              note: 'Out 2',
+              isTransfer: true,
+              transferGroupClientId: 'trf-bad-2',
+              counterpartyAccountClientId: 't-b1',
+              counterpartyAccountName: 'B1',
+            },
+          ],
+        },
+      });
+      assert.equal(dupTransferOut.status, 400);
+
+      // 5d. Self-transfer
+      const selfTransfer = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-invalid-trf-self-1',
+          accounts: [{ clientId: 't-s1', name: 'S1', category: 'bank', balance: 0 }],
+          entries: [
+            {
+              clientId: 't-se1',
+              accountClientId: 't-s1',
+              type: 'transfer_out',
+              amount: 50,
+              date: '2026-12-07',
+              note: 'Self out',
+              isTransfer: true,
+              transferGroupClientId: 'trf-bad-3',
+              counterpartyAccountClientId: 't-s1',
+              counterpartyAccountName: 'S1',
+            },
+            {
+              clientId: 't-se2',
+              accountClientId: 't-s1',
+              type: 'transfer_in',
+              amount: 50,
+              date: '2026-12-07',
+              note: 'Self in',
+              isTransfer: true,
+              transferGroupClientId: 'trf-bad-3',
+              counterpartyAccountClientId: 't-s1',
+              counterpartyAccountName: 'S1',
+            },
+          ],
+        },
+      });
+      assert.equal(selfTransfer.status, 400);
+
+      // 5e. Entry referencing nonexistent accountClientId
+      const orphanEntry = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-invalid-orphan-01',
+          accounts: [{ clientId: 'o-a1', name: 'Valid', category: 'bank', balance: 0 }],
+          entries: [
+            {
+              clientId: 'o-e1',
+              accountClientId: 'missing-acc-id',
+              type: 'deposit',
+              amount: 10,
+              date: '2026-12-07',
+              note: 'Orphan',
+              isTransfer: false,
+              transferGroupClientId: '',
+              counterpartyAccountClientId: '',
+              counterpartyAccountName: '',
+            },
+          ],
+        },
+      });
+      assert.equal(orphanEntry.status, 400);
+
+      // 5f. Batch exceeding SYNC_MAX_ACCOUNTS (101 accounts)
+      const tooManyAccounts = Array.from({ length: 101 }, (_, i) => ({
+        clientId: `cap-acc-${i}`,
+        name: `Account ${i}`,
+        category: 'bank',
+        balance: 0,
+      }));
+      const capExceeded = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-invalid-cap-0001',
+          accounts: tooManyAccounts,
+          entries: [],
+        },
+      });
+      assert.equal(capExceeded.status, 400);
+
+      // 5g. Empty batch -> 200 no-op, zero guest_sync_batches rows created
+      const emptyBatch = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: {
+          syncId: 'sync-empty-noop-0001',
+          accounts: [],
+          entries: [],
+        },
+      });
+      assert.equal(emptyBatch.status, 200);
+      assert.deepEqual(emptyBatch.body, {
+        ok: true,
+        alreadySynced: false,
+        accountsImported: 0,
+        entriesImported: 0,
+        accountIdMap: {},
+      });
+
+      const countAfterInvalid = await pool.query<{ accs: number; ents: number; batches: number }>(
+        `SELECT
+           (SELECT COUNT(*)::int FROM accounts WHERE owner_id = $1) AS accs,
+           (SELECT COUNT(*)::int FROM entries WHERE owner_id = $1) AS ents,
+           (SELECT COUNT(*)::int FROM guest_sync_batches WHERE user_id = $1) AS batches`,
+        [bobUid]
+      );
+      assert.deepEqual(countAfterInvalid.rows[0], countBeforeInvalid.rows[0]);
+
+      // 6. Account Deletion Cascade: DELETE /api/user removes guest_sync_batches for that user
+      const bobBatchBefore = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM guest_sync_batches WHERE user_id = $1',
+        [bobUid]
+      );
+      assert.equal(bobBatchBefore.rows[0].cnt, 1);
+
+      const bobDelete = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: bobCookie,
+      });
+      assert.equal(bobDelete.status, 200);
+      assert.equal(bobDelete.body.ok, true);
+
+      const bobBatchAfter = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM guest_sync_batches WHERE user_id = $1',
+        [bobUid]
+      );
+      assert.equal(bobBatchAfter.rows[0].cnt, 0);
+
+      // Alice's sync batch remains unaffected
+      const aliceBatchAfter = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM guest_sync_batches WHERE user_id = $1',
+        [aliceUid]
+      );
+      assert.equal(aliceBatchAfter.rows[0].cnt, 1);
+    } finally {
+      server.close();
+      await pool.end();
+    }
+  }
+);
+

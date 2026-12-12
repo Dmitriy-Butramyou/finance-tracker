@@ -3,6 +3,8 @@ import type {
   ApprovalStatus,
   FamilyWorkspace,
   FinanceAccount,
+  GuestSyncRequest,
+  GuestSyncResponse,
   LedgerEntry,
   UserProfile,
   UserRole,
@@ -215,5 +217,11 @@ export const api = {
   deleteUserAccount: () =>
     request<{ ok: boolean; deletedFamily: boolean }>('/api/user', {
       method: 'DELETE',
+    }),
+
+  syncGuestData: (payload: GuestSyncRequest) =>
+    request<GuestSyncResponse>('/api/sync/guest-data', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 };
