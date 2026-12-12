@@ -77,14 +77,41 @@ Enable HTTPS with Certbot (`sudo certbot --nginx -d finance.example.com`) so ses
 
 ---
 
-## 4. Optional Google Sign-In Setup
+## 4. Optional Google Sign-In & Sign-Up Setup
 
-Email & Password authentication works out of the box (the very first user who registers automatically becomes the approved Admin).
+Email & Password authentication works out of the box (the very first user who registers automatically becomes the approved Admin; all subsequent sign-ups start `pending` until approved). The same first-user-only Admin bootstrap and approval gate apply identically to Google Sign-Up.
 
-To also enable **Continue with Google**:
-1. In Google Cloud Console → **APIs & Services → Credentials**, create an **OAuth 2.0 Client ID** (Web application).
-2. Add Authorized Redirect URI: `https://finance.example.com/api/auth/google/callback` (matching `APP_URL`).
-3. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `APP_URL` in `/var/www/patrimoine-eur/.env` and restart the service.
+To enable **Sign in with Google** and **Sign up with Google** (OAuth 2.0 Authorization Code flow with PKCE `S256`):
+
+1. **Configure the OAuth Consent Screen** in Google Cloud Console → **APIs & Services → OAuth consent screen**:
+   - Choose **External** (or **Internal** for Google Workspace), then enter the app name (`FinTrack`), user support email, and developer contact email.
+   - Add scopes: `openid`, `.../auth/userinfo.email`, and `.../auth/userinfo.profile`.
+   - Publish the app (or add allowed test users while in Testing mode).
+2. **Create an OAuth 2.0 Web Client** in Google Cloud Console → **APIs & Services → Credentials → Create Credentials → OAuth client ID**:
+   - Application type: **Web application**.
+   - **Authorized JavaScript origins:**
+     - Production: `https://finance.example.com` (replace with your public domain)
+     - Local dev (optional): `http://localhost:3000`
+   - **Authorized redirect URIs:**
+     - Production: `https://finance.example.com/api/auth/google/callback`
+     - Local dev (optional): `http://localhost:3000/api/auth/google/callback`
+3. **Update `/var/www/patrimoine-eur/.env` (`chmod 600`):**
+   ```env
+   APP_URL="https://finance.example.com"
+   GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+   GOOGLE_CLIENT_SECRET="your-client-secret"
+   ```
+   - For local development with Vite (`npm run dev` on port `3000` proxying `/api` to `127.0.0.1:3001`), set `APP_URL="http://localhost:3000"` in your local `.env`.
+4. **Reverse Proxy Notes (Nginx & Caddy):**
+   - **Nginx:** Keep `proxy_set_header Host $host;` and `proxy_set_header X-Forwarded-Proto $scheme;` (as shown in Section 3).
+   - **Caddy:** `reverse_proxy 127.0.0.1:3001` forwards `Host` and `X-Forwarded-Proto` automatically.
+   - Setting `APP_URL` explicitly in `.env` is still strongly recommended so the OAuth callback URI stays canonical even behind multi-hop proxies or CDNs.
+5. **Restart and verify:**
+   ```bash
+   sudo systemctl restart patrimoine-eur
+   journalctl -u patrimoine-eur -n 20 --no-pager
+   # Expect: Google OAuth: enabled (callback https://finance.example.com/api/auth/google/callback)
+   ```
 
 ---
 

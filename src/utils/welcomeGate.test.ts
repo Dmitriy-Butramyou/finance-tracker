@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  AUTH_ERROR_MESSAGES,
+  buildGoogleAuthUrl,
+  getAuthErrorMessage,
+  parseOAuthReturnParams,
   resolveAppEntryGate,
   validateEmailAuthInput,
 } from './welcomeGate.ts';
@@ -271,4 +275,127 @@ test('validateEmailAuthInput validates password bounds without requiring display
     }),
     null
   );
+});
+
+test('getAuthErrorMessage returns exact friendly copy for all 8 OAuth error codes and fallback for unknown codes', () => {
+  const expected: Record<string, string> = {
+    google_not_configured: 'Google Sign-In is not enabled on this server yet.',
+    google_access_denied: 'Google Sign-In was cancelled. You can try again or use email and password.',
+    invalid_oauth_state: 'Google Sign-In session expired or was invalid. Please try again.',
+    google_token_exchange_failed: 'Could not complete Google Sign-In. Please try again.',
+    google_missing_token: 'Google Sign-In did not return an access token.',
+    google_userinfo_failed: 'Could not verify your Google profile. Please try again.',
+    google_unverified_email: 'Your Google account email must be verified to sign in.',
+    google_account_conflict:
+      'This email is already linked to a different Google account. Sign in with your email and password or contact the administrator.',
+  };
+
+  assert.deepEqual(Object.keys(AUTH_ERROR_MESSAGES).sort(), Object.keys(expected).sort());
+
+  for (const [code, message] of Object.entries(expected)) {
+    assert.equal(getAuthErrorMessage(code), message);
+  }
+
+  assert.equal(getAuthErrorMessage('unknown_code'), 'Authentication failed. Please try again.');
+  assert.equal(getAuthErrorMessage(''), 'Authentication failed. Please try again.');
+  assert.equal(getAuthErrorMessage('toString'), 'Authentication failed. Please try again.');
+  assert.equal(getAuthErrorMessage('__proto__'), 'Authentication failed. Please try again.');
+});
+
+test('buildGoogleAuthUrl builds encoded mode, invite, and currency query params and omits blank values', () => {
+  assert.equal(buildGoogleAuthUrl({ mode: 'signin' }), '/api/auth/google?mode=signin');
+  assert.equal(buildGoogleAuthUrl({ mode: 'signup' }), '/api/auth/google?mode=signup');
+
+  assert.equal(
+    buildGoogleAuthUrl({
+      mode: 'signup',
+      inviteCode: 'FAM12345',
+      currencySymbol: '$',
+    }),
+    '/api/auth/google?mode=signup&invite=FAM12345&currency=%24'
+  );
+
+  assert.equal(
+    buildGoogleAuthUrl({
+      mode: 'signin',
+      inviteCode: '  FAM_99  ',
+      currencySymbol: ' € ',
+    }),
+    '/api/auth/google?mode=signin&invite=FAM_99&currency=%E2%82%AC'
+  );
+
+  assert.equal(
+    buildGoogleAuthUrl({
+      mode: 'signup',
+      inviteCode: '   ',
+      currencySymbol: '',
+    }),
+    '/api/auth/google?mode=signup'
+  );
+
+  assert.equal(
+    buildGoogleAuthUrl({
+      mode: 'signin',
+      inviteCode: null,
+      currencySymbol: undefined,
+    }),
+    '/api/auth/google?mode=signin'
+  );
+});
+
+test('parseOAuthReturnParams extracts auth_error and auth_mode while preserving invite and other query params', () => {
+  assert.deepEqual(parseOAuthReturnParams(''), {
+    errorCode: null,
+    errorMessage: null,
+    authMode: 'signin',
+    cleanedSearch: '',
+  });
+
+  assert.deepEqual(parseOAuthReturnParams('?invite=FAM12345&ref=welcome'), {
+    errorCode: null,
+    errorMessage: null,
+    authMode: 'signin',
+    cleanedSearch: '?invite=FAM12345&ref=welcome',
+  });
+
+  assert.deepEqual(
+    parseOAuthReturnParams('?auth_error=google_access_denied&auth_mode=signup'),
+    {
+      errorCode: 'google_access_denied',
+      errorMessage: AUTH_ERROR_MESSAGES.google_access_denied,
+      authMode: 'signup',
+      cleanedSearch: '',
+    }
+  );
+
+  assert.deepEqual(
+    parseOAuthReturnParams(
+      '?invite=FAM12345&auth_error=google_account_conflict&auth_mode=signin&utm=test'
+    ),
+    {
+      errorCode: 'google_account_conflict',
+      errorMessage: AUTH_ERROR_MESSAGES.google_account_conflict,
+      authMode: 'signin',
+      cleanedSearch: '?invite=FAM12345&utm=test',
+    }
+  );
+
+  // Invalid or missing auth_mode defaults safely to 'signin'
+  assert.deepEqual(
+    parseOAuthReturnParams('?auth_error=invalid_oauth_state&auth_mode=admin&invite=CODE1'),
+    {
+      errorCode: 'invalid_oauth_state',
+      errorMessage: AUTH_ERROR_MESSAGES.invalid_oauth_state,
+      authMode: 'signin',
+      cleanedSearch: '?invite=CODE1',
+    }
+  );
+
+  // Unknown error code maps to fallback copy while still cleaning query params
+  assert.deepEqual(parseOAuthReturnParams('?auth_error=unexpected_err&auth_mode=SIGNUP'), {
+    errorCode: 'unexpected_err',
+    errorMessage: 'Authentication failed. Please try again.',
+    authMode: 'signup',
+    cleanedSearch: '',
+  });
 });

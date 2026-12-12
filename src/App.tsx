@@ -32,7 +32,6 @@ import { AnalyticsCharts } from './components/AnalyticsCharts';
 import {
   ApprovalGateScreen,
   AuthModal,
-  getAuthErrorMessage,
 } from './components/AuthAndApprovalGate';
 import { CurrencyModal } from './components/CurrencySettings';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -60,6 +59,7 @@ import { LocalStorageRepository } from './repositories/localStorageRepository';
 import {
   AccountCategory,
   ApprovalStatus,
+  AuthMode,
   FamilyWorkspace,
   FinanceAccount,
   GuestDataSummary,
@@ -76,7 +76,7 @@ import {
   normalizeCurrencySymbol,
   roundAmount,
 } from './utils/formatters';
-import { resolveAppEntryGate } from './utils/welcomeGate';
+import { parseOAuthReturnParams, resolveAppEntryGate } from './utils/welcomeGate';
 
 const INVITE_CODE_STORAGE_KEY = 'fintrack_invite_code';
 const LEGACY_INVITE_CODE_STORAGE_KEY = 'patrimoine_invite_code';
@@ -112,6 +112,7 @@ function MainFinanceTracker() {
   );
   const [guestModeEntered, setGuestModeEntered] = useState(false);
   const [oauthAuthError, setOauthAuthError] = useState<string | null>(null);
+  const [oauthAuthMode, setOauthAuthMode] = useState<AuthMode | undefined>(undefined);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'error'>('idle');
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const syncInFlightRef = useRef(false);
@@ -126,7 +127,7 @@ function MainFinanceTracker() {
 
   // Auth modal & Clear local guest data confirmation state
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
+  const [authModalMode, setAuthModalMode] = useState<AuthMode>('signin');
   const [authModalInitialError, setAuthModalInitialError] = useState<string | undefined>(undefined);
   const [clearGuestConfirmOpen, setClearGuestConfirmOpen] = useState(false);
 
@@ -207,7 +208,7 @@ function MainFinanceTracker() {
     }
   }, [localRepository]);
 
-  const openAuthModal = useCallback((mode: 'signin' | 'signup', initialError?: string) => {
+  const openAuthModal = useCallback((mode: AuthMode, initialError?: string) => {
     setAuthModalMode(mode);
     setAuthModalInitialError(initialError);
     setAuthModalOpen(true);
@@ -216,6 +217,7 @@ function MainFinanceTracker() {
   const handleEnterGuestMode = useCallback(() => {
     setGuestModeEntered(true);
     setOauthAuthError(null);
+    setOauthAuthMode(undefined);
   }, []);
 
   const resetCollections = useCallback(() => {
@@ -252,6 +254,7 @@ function MainFinanceTracker() {
     setAuthModalInitialError(undefined);
     setGuestModeEntered(false);
     setOauthAuthError(null);
+    setOauthAuthMode(undefined);
     setSyncStatus('idle');
     setSyncErrorMessage(null);
     setErrorBanner(null);
@@ -300,19 +303,21 @@ function MainFinanceTracker() {
     setPendingInviteCode(null);
   }, []);
 
-  // Parse ?auth_error=... from URL query string on mount and strip it from the address bar
+  // Parse ?auth_error=... and ?auth_mode=... from URL query string on mount and strip them from the address bar
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const authErrorCode = params.get('auth_error');
-    if (authErrorCode) {
-      params.delete('auth_error');
-      const nextSearch = params.toString();
-      window.history.replaceState(
-        {},
-        '',
-        `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
-      );
-      setOauthAuthError(getAuthErrorMessage(authErrorCode));
+    const rawParams = new URLSearchParams(window.location.search);
+    if (!rawParams.has('auth_error') && !rawParams.has('auth_mode')) {
+      return;
+    }
+    const parsed = parseOAuthReturnParams(window.location.search);
+    window.history.replaceState(
+      {},
+      '',
+      `${window.location.pathname}${parsed.cleanedSearch}${window.location.hash}`
+    );
+    if (parsed.errorMessage) {
+      setOauthAuthError(parsed.errorMessage);
+      setOauthAuthMode(parsed.authMode);
     }
   }, []);
 
@@ -324,12 +329,14 @@ function MainFinanceTracker() {
       return;
     }
     if (entryGate === 'workspace' && isGuestMode) {
-      openAuthModal('signin', oauthAuthError);
+      openAuthModal(oauthAuthMode ?? 'signin', oauthAuthError);
       setOauthAuthError(null);
+      setOauthAuthMode(undefined);
       return;
     }
     setOauthAuthError(null);
-  }, [authReady, entryGate, isGuestMode, oauthAuthError, openAuthModal]);
+    setOauthAuthMode(undefined);
+  }, [authReady, entryGate, isGuestMode, oauthAuthError, oauthAuthMode, openAuthModal]);
 
   const refreshWorkspaceState = useCallback(
     async (repoOverride?: FinanceRepository) => {
@@ -565,6 +572,7 @@ function MainFinanceTracker() {
       setAuthModalOpen(false);
       setAuthModalInitialError(undefined);
       setOauthAuthError(null);
+      setOauthAuthMode(undefined);
       setErrorBanner(null);
       setUserProfile(user);
       if (user.status === 'approved') {
@@ -1080,10 +1088,14 @@ function MainFinanceTracker() {
         guestSummary={guestSummary}
         pendingInviteCode={pendingInviteCode}
         currencySymbol={activeCurrencySymbol}
+        initialMode={oauthAuthMode}
         initialError={oauthAuthError ?? undefined}
         noticeMessage={errorBanner}
         onDismissNotice={() => setErrorBanner(null)}
-        onClearInitialError={() => setOauthAuthError(null)}
+        onClearInitialError={() => {
+          setOauthAuthError(null);
+          setOauthAuthMode(undefined);
+        }}
         onContinueAsGuest={handleEnterGuestMode}
         onAuthSuccess={handleAuthSuccess}
       />

@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
 import { createApp } from '../dist-server/server/app.js';
-import { createSession, SESSION_COOKIE_NAME } from '../dist-server/server/auth.js';
+import {
+  createSession,
+  OAUTH_STATE_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+} from '../dist-server/server/auth.js';
 import { createPool, runMigrations } from '../dist-server/server/db.js';
 
 const DATABASE_URL = process.env.DATABASE_URL;
@@ -1758,6 +1763,700 @@ test(
       assert.equal(zeroEntry.body.error, 'Amount must be greater than 0.');
       assert.doesNotMatch(String(zeroEntry.body.error), /EUR|€0\.00/);
     } finally {
+      server.close();
+      await pool.end();
+    }
+  }
+);
+
+test(
+  'Google OAuth 2.0: providers, PKCE S256, sign-up, login, linking, conflict & error handling',
+  { skip: !DATABASE_URL && 'DATABASE_URL not set; skipping PostgreSQL integration test' },
+  async () => {
+    const prevEnv = {
+      GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+      GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+      APP_URL: process.env.APP_URL,
+      COOKIE_SECURE: process.env.COOKIE_SECURE,
+    };
+
+    const restoreEnvKey = (key: keyof typeof prevEnv) => {
+      if (prevEnv[key] === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prevEnv[key];
+      }
+    };
+
+    const pool = createPool(DATABASE_URL);
+    await runMigrations(pool);
+    await pool.query(
+      'TRUNCATE guest_sync_batches, entries, accounts, family_members, families, sessions, users RESTART IDENTITY CASCADE'
+    );
+
+    type MockOAuthHandler = (
+      input: string | URL | Request,
+      init?: RequestInit
+    ) => Promise<Response>;
+
+    let activeOAuthHandler: MockOAuthHandler = async () => {
+      throw new Error('Unexpected oauthFetch call');
+    };
+    let oauthFetchCalls = 0;
+
+    const mockOAuthFetch: typeof fetch = async (input, init) => {
+      oauthFetchCalls += 1;
+      return activeOAuthHandler(input, init);
+    };
+
+    const app = createApp(pool, { oauthFetch: mockOAuthFetch });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const findSetCookie = (setCookies: string[], name: string): string | undefined =>
+      setCookies.find((entry) => entry.startsWith(`${name}=`));
+
+    const cookiePair = (setCookieHeader: string | undefined): string =>
+      setCookieHeader ? setCookieHeader.split(';')[0] : '';
+
+    const isClearedCookie = (setCookieHeader: string | undefined): boolean =>
+      Boolean(
+        setCookieHeader &&
+          (setCookieHeader.includes('Expires=Thu, 01 Jan 1970') ||
+            setCookieHeader.includes('Max-Age=0') ||
+            setCookieHeader.startsWith(`${OAUTH_STATE_COOKIE_NAME}=;`))
+      );
+
+    const startOAuthFlow = async (
+      query = '',
+      extraHeaders: Record<string, string> = {}
+    ): Promise<{
+      status: number;
+      location: string;
+      authUrl: URL;
+      state: string;
+      codeChallenge: string;
+      stateCookieHeader: string;
+      stateCookiePair: string;
+    }> => {
+      const resp = await fetch(`${baseUrl}/api/auth/google${query}`, {
+        redirect: 'manual',
+        headers: { Accept: 'text/html', ...extraHeaders },
+      });
+      assert.equal(resp.status, 302);
+      const location = resp.headers.get('location') || '';
+      const authUrl = new URL(location);
+      const stateCookieHeader = findSetCookie(resp.headers.getSetCookie(), OAUTH_STATE_COOKIE_NAME);
+      assert.ok(stateCookieHeader, 'Expected OAuth state cookie to be set');
+      return {
+        status: resp.status,
+        location,
+        authUrl,
+        state: authUrl.searchParams.get('state') || '',
+        codeChallenge: authUrl.searchParams.get('code_challenge') || '',
+        stateCookieHeader,
+        stateCookiePair: cookiePair(stateCookieHeader),
+      };
+    };
+
+    try {
+      // -----------------------------------------------------------------------
+      // 1. Unconfigured & whitespace env vars
+      // -----------------------------------------------------------------------
+      delete process.env.GOOGLE_CLIENT_ID;
+      delete process.env.GOOGLE_CLIENT_SECRET;
+      delete process.env.APP_URL;
+      delete process.env.COOKIE_SECURE;
+
+      const providersUnset = await apiCall(baseUrl, '/api/auth/providers');
+      assert.equal(providersUnset.status, 200);
+      assert.deepEqual(providersUnset.body, { googleEnabled: false });
+
+      process.env.GOOGLE_CLIENT_ID = '   ';
+      process.env.GOOGLE_CLIENT_SECRET = '\t \n';
+      const providersWhitespace = await apiCall(baseUrl, '/api/auth/providers');
+      assert.equal(providersWhitespace.status, 200);
+      assert.deepEqual(providersWhitespace.body, { googleEnabled: false });
+
+      // Partial config (only one set) must also report false
+      process.env.GOOGLE_CLIENT_ID = 'only-client-id';
+      process.env.GOOGLE_CLIENT_SECRET = '   ';
+      const providersPartial = await apiCall(baseUrl, '/api/auth/providers');
+      assert.equal(providersPartial.status, 200);
+      assert.deepEqual(providersPartial.body, { googleEnabled: false });
+
+      // HTML browser navigation when unconfigured -> 302 redirect preserving mode & invite
+      const unconfiguredHtmlDefault = await fetch(`${baseUrl}/api/auth/google`, {
+        redirect: 'manual',
+        headers: { Accept: 'text/html,application/xhtml+xml' },
+      });
+      assert.equal(unconfiguredHtmlDefault.status, 302);
+      assert.equal(
+        unconfiguredHtmlDefault.headers.get('location'),
+        '/?auth_error=google_not_configured'
+      );
+
+      const unconfiguredHtmlSignup = await fetch(
+        `${baseUrl}/api/auth/google?mode=signup&invite=fam12345`,
+        {
+          redirect: 'manual',
+          headers: { Accept: 'text/html' },
+        }
+      );
+      assert.equal(unconfiguredHtmlSignup.status, 302);
+      assert.equal(
+        unconfiguredHtmlSignup.headers.get('location'),
+        '/?auth_error=google_not_configured&auth_mode=signup&invite=FAM12345'
+      );
+
+      // JSON caller when unconfigured -> 501 JSON error
+      const unconfiguredJson = await fetch(`${baseUrl}/api/auth/google`, {
+        redirect: 'manual',
+        headers: { Accept: 'application/json' },
+      });
+      assert.equal(unconfiguredJson.status, 501);
+      const unconfiguredJsonBody = (await unconfiguredJson.json()) as { error?: string };
+      assert.equal(unconfiguredJsonBody.error, 'Google Sign-In is not configured on this server.');
+
+      // Callback when unconfigured -> 302 redirect
+      const unconfiguredCallback = await fetch(`${baseUrl}/api/auth/google/callback?code=x&state=y`, {
+        redirect: 'manual',
+      });
+      assert.equal(unconfiguredCallback.status, 302);
+      assert.equal(
+        unconfiguredCallback.headers.get('location'),
+        '/?auth_error=google_not_configured'
+      );
+
+      // -----------------------------------------------------------------------
+      // 2. Authorization redirect, PKCE S256 & multi-proxy X-Forwarded-* headers
+      // -----------------------------------------------------------------------
+      process.env.GOOGLE_CLIENT_ID = '  test-client-id.apps.googleusercontent.com  ';
+      process.env.GOOGLE_CLIENT_SECRET = '  test-client-secret  ';
+      delete process.env.APP_URL;
+
+      const providersEnabled = await apiCall(baseUrl, '/api/auth/providers');
+      assert.equal(providersEnabled.status, 200);
+      assert.deepEqual(providersEnabled.body, { googleEnabled: true });
+
+      const multiProxyStart = await startOAuthFlow('?mode=signup&invite=FAM12345&currency=$', {
+        'X-Forwarded-Proto': 'https, http',
+        'X-Forwarded-Host': 'finance.example.com, internal.local:3001',
+      });
+      assert.equal(multiProxyStart.authUrl.origin, 'https://accounts.google.com');
+      assert.equal(multiProxyStart.authUrl.pathname, '/o/oauth2/v2/auth');
+      assert.equal(
+        multiProxyStart.authUrl.searchParams.get('client_id'),
+        'test-client-id.apps.googleusercontent.com'
+      );
+      assert.equal(
+        multiProxyStart.authUrl.searchParams.get('redirect_uri'),
+        'https://finance.example.com/api/auth/google/callback'
+      );
+      assert.equal(multiProxyStart.authUrl.searchParams.get('response_type'), 'code');
+      assert.equal(multiProxyStart.authUrl.searchParams.get('scope'), 'openid email profile');
+      assert.equal(multiProxyStart.authUrl.searchParams.get('prompt'), 'select_account');
+      assert.equal(multiProxyStart.authUrl.searchParams.get('code_challenge_method'), 'S256');
+      assert.ok(multiProxyStart.state.length >= 24);
+      assert.ok(multiProxyStart.codeChallenge.length >= 40);
+      assert.match(multiProxyStart.stateCookieHeader, /HttpOnly/i);
+      assert.match(multiProxyStart.stateCookieHeader, /SameSite=Lax/i);
+      assert.match(multiProxyStart.stateCookieHeader, /Secure/i);
+
+      // APP_URL overrides X-Forwarded-* and strips trailing slashes
+      process.env.APP_URL = '  https://canonical.fintrack.eu///  ';
+      const canonicalStart = await startOAuthFlow('?mode=signin', {
+        'X-Forwarded-Proto': 'http',
+        'X-Forwarded-Host': 'spoofed.example.com',
+      });
+      assert.equal(
+        canonicalStart.authUrl.searchParams.get('redirect_uri'),
+        'https://canonical.fintrack.eu/api/auth/google/callback'
+      );
+      process.env.APP_URL = baseUrl;
+
+      // -----------------------------------------------------------------------
+      // 3. First-user Google Sign-Up (Admin Bootstrap + Currency + Invite + PKCE check)
+      // -----------------------------------------------------------------------
+      const firstStart = await startOAuthFlow('?mode=signup&invite=FAM12345&currency=$');
+      let capturedCodeVerifier = '';
+      let capturedTokenParams: URLSearchParams | null = null;
+      let capturedAuthHeader = '';
+
+      activeOAuthHandler = async (input, init) => {
+        const url = String(input);
+        if (url === 'https://oauth2.googleapis.com/token') {
+          capturedTokenParams = new URLSearchParams(String(init?.body || ''));
+          capturedCodeVerifier = capturedTokenParams.get('code_verifier') || '';
+          return new Response(JSON.stringify({ access_token: 'mock-access-token-1' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === 'https://openidconnect.googleapis.com/v1/userinfo') {
+          const headers = new Headers(init?.headers);
+          capturedAuthHeader = headers.get('authorization') || '';
+          return new Response(
+            JSON.stringify({
+              sub: 'google-sub-admin-1',
+              email: 'Alice.Google@Example.COM',
+              email_verified: true,
+              name: 'Alice Google',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      };
+
+      const firstCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=auth-code-1&state=${encodeURIComponent(firstStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: firstStart.stateCookiePair },
+        }
+      );
+      assert.equal(firstCb.status, 302);
+      assert.equal(firstCb.headers.get('location'), '/?invite=FAM12345');
+
+      const firstCbCookies = firstCb.headers.getSetCookie();
+      assert.ok(isClearedCookie(findSetCookie(firstCbCookies, OAUTH_STATE_COOKIE_NAME)));
+      const adminSessionHeader = findSetCookie(firstCbCookies, SESSION_COOKIE_NAME);
+      assert.ok(adminSessionHeader);
+      assert.match(adminSessionHeader, /HttpOnly/i);
+      const adminCookie = cookiePair(adminSessionHeader);
+
+      // Verify PKCE S256 challenge matches SHA-256(code_verifier)
+      assert.ok(capturedCodeVerifier.length >= 40);
+      const computedChallenge = crypto
+        .createHash('sha256')
+        .update(capturedCodeVerifier)
+        .digest('base64url');
+      assert.equal(computedChallenge, firstStart.codeChallenge);
+      assert.equal(capturedTokenParams!.get('client_id'), 'test-client-id.apps.googleusercontent.com');
+      assert.equal(capturedTokenParams!.get('client_secret'), 'test-client-secret');
+      assert.equal(capturedTokenParams!.get('grant_type'), 'authorization_code');
+      assert.equal(capturedTokenParams!.get('code'), 'auth-code-1');
+      assert.equal(capturedTokenParams!.get('redirect_uri'), `${baseUrl}/api/auth/google/callback`);
+      assert.equal(capturedAuthHeader, 'Bearer mock-access-token-1');
+
+      const adminMe = await apiCall(baseUrl, '/api/auth/me', { cookie: adminCookie });
+      assert.equal(adminMe.status, 200);
+      assert.equal(adminMe.body.user.email, 'alice.google@example.com');
+      assert.equal(adminMe.body.user.displayName, 'Alice Google');
+      assert.equal(adminMe.body.user.role, 'admin');
+      assert.equal(adminMe.body.user.status, 'approved');
+      assert.equal(adminMe.body.user.hasGoogle, true);
+      assert.equal(adminMe.body.user.hasPassword, false);
+      assert.equal(adminMe.body.user.currencySymbol, '$');
+
+      const adminState = await apiCall(baseUrl, '/api/state', { cookie: adminCookie });
+      assert.equal(adminState.status, 200);
+      assert.equal(adminState.body.profile.currencySymbol, '$');
+
+      // -----------------------------------------------------------------------
+      // 4. Second-user Google Sign-Up (Pending Approval Gate + invalid currency fallback)
+      // -----------------------------------------------------------------------
+      const secondStart = await startOAuthFlow('?mode=signup&currency=12345');
+      activeOAuthHandler = async (input) => {
+        const url = String(input);
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-token-2' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'google-sub-pending-2',
+            email: 'bob.google@example.com',
+            email_verified: true,
+            name: 'Bob Google',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const secondCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=auth-code-2&state=${encodeURIComponent(secondStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: secondStart.stateCookiePair },
+        }
+      );
+      assert.equal(secondCb.status, 302);
+      assert.equal(secondCb.headers.get('location'), '/');
+
+      const bobSessionCookie = cookiePair(
+        findSetCookie(secondCb.headers.getSetCookie(), SESSION_COOKIE_NAME)
+      );
+      assert.ok(bobSessionCookie);
+
+      const bobMe = await apiCall(baseUrl, '/api/auth/me', { cookie: bobSessionCookie });
+      assert.equal(bobMe.status, 200);
+      assert.equal(bobMe.body.user.role, 'user');
+      assert.equal(bobMe.body.user.status, 'pending');
+      assert.equal(bobMe.body.user.hasGoogle, true);
+      assert.equal(bobMe.body.user.hasPassword, false);
+      assert.equal(bobMe.body.user.currencySymbol, '€');
+
+      const bobState = await apiCall(baseUrl, '/api/state', { cookie: bobSessionCookie });
+      assert.equal(bobState.status, 403);
+
+      // -----------------------------------------------------------------------
+      // 5. Returning Google Sign-In (google_sub match even after email change)
+      // -----------------------------------------------------------------------
+      const adminEmailChange = await apiCall(baseUrl, '/api/user/email', {
+        method: 'PATCH',
+        cookie: adminCookie,
+        body: { email: 'alice.ledger@example.com' },
+      });
+      assert.equal(adminEmailChange.status, 200);
+
+      const returningStart = await startOAuthFlow('?mode=signin&currency=£');
+      activeOAuthHandler = async (input) => {
+        const url = String(input);
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-token-3' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'google-sub-admin-1',
+            email: 'alice.google@example.com',
+            email_verified: true,
+            name: 'Alice Google Renamed',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const returningCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=auth-code-3&state=${encodeURIComponent(returningStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: returningStart.stateCookiePair },
+        }
+      );
+      assert.equal(returningCb.status, 302);
+      assert.equal(returningCb.headers.get('location'), '/');
+      const returningCookie = cookiePair(
+        findSetCookie(returningCb.headers.getSetCookie(), SESSION_COOKIE_NAME)
+      );
+      assert.ok(returningCookie);
+
+      const returningMe = await apiCall(baseUrl, '/api/auth/me', { cookie: returningCookie });
+      assert.equal(returningMe.status, 200);
+      assert.equal(returningMe.body.user.uid, adminMe.body.user.uid);
+      assert.equal(returningMe.body.user.email, 'alice.ledger@example.com');
+      assert.equal(returningMe.body.user.currencySymbol, '$');
+
+      const userCountAfterReturn = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM users'
+      );
+      assert.equal(userCountAfterReturn.rows[0].cnt, 2);
+
+      // -----------------------------------------------------------------------
+      // 6. Existing Email/Password Account Linking & google_sub Conflict Protection
+      // -----------------------------------------------------------------------
+      const claraReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: {
+          email: 'clara@example.com',
+          password: 'clarapassword123',
+          displayName: 'Clara Password',
+          currencySymbol: '£',
+        },
+      });
+      assert.equal(claraReg.status, 201);
+      assert.equal(claraReg.body.user.hasPassword, true);
+      assert.equal(claraReg.body.user.hasGoogle, false);
+      const claraUid = claraReg.body.user.uid as string;
+
+      // Link Google sub to Clara's existing email/password account
+      const linkStart = await startOAuthFlow('?mode=signin&currency=$');
+      activeOAuthHandler = async (input) => {
+        const url = String(input);
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-token-link' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'google-sub-clara-1',
+            email: 'CLARA@example.com',
+            email_verified: true,
+            name: 'Clara Google',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const linkCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=auth-code-link&state=${encodeURIComponent(linkStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: linkStart.stateCookiePair },
+        }
+      );
+      assert.equal(linkCb.status, 302);
+      assert.equal(linkCb.headers.get('location'), '/');
+      const claraLinkedCookie = cookiePair(
+        findSetCookie(linkCb.headers.getSetCookie(), SESSION_COOKIE_NAME)
+      );
+      assert.ok(claraLinkedCookie);
+
+      const claraMe = await apiCall(baseUrl, '/api/auth/me', { cookie: claraLinkedCookie });
+      assert.equal(claraMe.status, 200);
+      assert.equal(claraMe.body.user.uid, claraUid);
+      assert.equal(claraMe.body.user.hasPassword, true);
+      assert.equal(claraMe.body.user.hasGoogle, true);
+      assert.equal(claraMe.body.user.currencySymbol, '£');
+
+      // Different Google sub attempting to claim Clara's already-linked email -> conflict
+      const conflictStart = await startOAuthFlow('?mode=signup');
+      activeOAuthHandler = async (input) => {
+        const url = String(input);
+        if (url === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-token-conflict' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            sub: 'google-sub-different-attacker',
+            email: 'clara@example.com',
+            email_verified: true,
+            name: 'Conflict Attacker',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const conflictCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=auth-code-conflict&state=${encodeURIComponent(conflictStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: conflictStart.stateCookiePair },
+        }
+      );
+      assert.equal(conflictCb.status, 302);
+      assert.equal(
+        conflictCb.headers.get('location'),
+        '/?auth_error=google_account_conflict&auth_mode=signup'
+      );
+      assert.equal(
+        findSetCookie(conflictCb.headers.getSetCookie(), SESSION_COOKIE_NAME),
+        undefined,
+        'Conflict must not issue a session cookie'
+      );
+
+      const claraDbSub = await pool.query<{ google_sub: string | null }>(
+        'SELECT google_sub FROM users WHERE uid = $1',
+        [claraUid]
+      );
+      assert.equal(claraDbSub.rows[0].google_sub, 'google-sub-clara-1');
+
+      // -----------------------------------------------------------------------
+      // 7. Security & Error Paths
+      // -----------------------------------------------------------------------
+      // 7a. Tampered state & missing cookie -> invalid_oauth_state, clears cookie, zero upstream fetches
+      const tamperedStart = await startOAuthFlow('?mode=signup');
+      oauthFetchCalls = 0;
+      const tamperedCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=abc&state=tampered-state-value`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: tamperedStart.stateCookiePair },
+        }
+      );
+      assert.equal(tamperedCb.status, 302);
+      assert.equal(tamperedCb.headers.get('location'), '/?auth_error=invalid_oauth_state');
+      assert.ok(isClearedCookie(findSetCookie(tamperedCb.headers.getSetCookie(), OAUTH_STATE_COOKIE_NAME)));
+      assert.equal(oauthFetchCalls, 0);
+
+      const missingCookieCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=abc&state=${encodeURIComponent(tamperedStart.state)}`,
+        { redirect: 'manual' }
+      );
+      assert.equal(missingCookieCb.status, 302);
+      assert.equal(missingCookieCb.headers.get('location'), '/?auth_error=invalid_oauth_state');
+      assert.equal(oauthFetchCalls, 0);
+
+      // 7b. User cancelled (?error=access_denied) with valid state vs invalid state
+      const cancelStart = await startOAuthFlow('?mode=signup&invite=FAM99999');
+      const cancelValidCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?error=access_denied&state=${encodeURIComponent(cancelStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: cancelStart.stateCookiePair },
+        }
+      );
+      assert.equal(cancelValidCb.status, 302);
+      assert.equal(
+        cancelValidCb.headers.get('location'),
+        '/?auth_error=google_access_denied&auth_mode=signup&invite=FAM99999'
+      );
+      assert.ok(
+        isClearedCookie(findSetCookie(cancelValidCb.headers.getSetCookie(), OAUTH_STATE_COOKIE_NAME))
+      );
+      assert.equal(oauthFetchCalls, 0);
+
+      const cancelBadStateCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?error=access_denied&state=wrong-state`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: cancelStart.stateCookiePair },
+        }
+      );
+      assert.equal(cancelBadStateCb.status, 302);
+      assert.equal(cancelBadStateCb.headers.get('location'), '/?auth_error=invalid_oauth_state');
+
+      // 7c. Unverified email: boolean false AND string "true"
+      for (const badVerifiedValue of [false, 'true'] as const) {
+        const unverifiedStart = await startOAuthFlow('?mode=signup');
+        activeOAuthHandler = async (input) => {
+          const url = String(input);
+          if (url === 'https://oauth2.googleapis.com/token') {
+            return new Response(JSON.stringify({ access_token: 'mock-access-unverified' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              sub: `google-sub-unverified-${String(badVerifiedValue)}`,
+              email: 'unverified@example.com',
+              email_verified: badVerifiedValue,
+              name: 'Unverified User',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        };
+
+        const unverifiedCb = await fetch(
+          `${baseUrl}/api/auth/google/callback?code=code-unv&state=${encodeURIComponent(unverifiedStart.state)}`,
+          {
+            redirect: 'manual',
+            headers: { Cookie: unverifiedStart.stateCookiePair },
+          }
+        );
+        assert.equal(unverifiedCb.status, 302);
+        assert.equal(
+          unverifiedCb.headers.get('location'),
+          '/?auth_error=google_unverified_email&auth_mode=signup'
+        );
+        assert.equal(findSetCookie(unverifiedCb.headers.getSetCookie(), SESSION_COOKIE_NAME), undefined);
+      }
+
+      const unverifiedCount = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM users WHERE email = $1',
+        ['unverified@example.com']
+      );
+      assert.equal(unverifiedCount.rows[0].cnt, 0);
+
+      // 7d. Upstream token failures (HTTP 500, rejected fetch promise, missing access_token)
+      const token500Start = await startOAuthFlow('?mode=signin');
+      activeOAuthHandler = async () => new Response('upstream error', { status: 500 });
+      const token500Cb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-t500&state=${encodeURIComponent(token500Start.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: token500Start.stateCookiePair },
+        }
+      );
+      assert.equal(token500Cb.status, 302);
+      assert.equal(token500Cb.headers.get('location'), '/?auth_error=google_token_exchange_failed');
+
+      const tokenRejectStart = await startOAuthFlow('?mode=signup');
+      activeOAuthHandler = async () => {
+        throw new Error('ECONNRESET');
+      };
+      const tokenRejectCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-trej&state=${encodeURIComponent(tokenRejectStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: tokenRejectStart.stateCookiePair },
+        }
+      );
+      assert.equal(tokenRejectCb.status, 302);
+      assert.equal(
+        tokenRejectCb.headers.get('location'),
+        '/?auth_error=google_token_exchange_failed&auth_mode=signup'
+      );
+
+      const missingTokenStart = await startOAuthFlow('?mode=signin');
+      activeOAuthHandler = async () =>
+        new Response(JSON.stringify({ token_type: 'Bearer' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      const missingTokenCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-mtok&state=${encodeURIComponent(missingTokenStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: missingTokenStart.stateCookiePair },
+        }
+      );
+      assert.equal(missingTokenCb.status, 302);
+      assert.equal(missingTokenCb.headers.get('location'), '/?auth_error=google_missing_token');
+
+      // 7e. Upstream userinfo failures (HTTP 500 and rejected fetch promise)
+      const userinfo500Start = await startOAuthFlow('?mode=signin');
+      activeOAuthHandler = async (input) => {
+        if (String(input) === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-ui500' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('userinfo error', { status: 500 });
+      };
+      const userinfo500Cb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-ui500&state=${encodeURIComponent(userinfo500Start.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: userinfo500Start.stateCookiePair },
+        }
+      );
+      assert.equal(userinfo500Cb.status, 302);
+      assert.equal(userinfo500Cb.headers.get('location'), '/?auth_error=google_userinfo_failed');
+
+      const userinfoRejectStart = await startOAuthFlow('?mode=signup');
+      activeOAuthHandler = async (input) => {
+        if (String(input) === 'https://oauth2.googleapis.com/token') {
+          return new Response(JSON.stringify({ access_token: 'mock-access-uirej' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        throw new Error('ETIMEDOUT');
+      };
+      const userinfoRejectCb = await fetch(
+        `${baseUrl}/api/auth/google/callback?code=code-uirej&state=${encodeURIComponent(userinfoRejectStart.state)}`,
+        {
+          redirect: 'manual',
+          headers: { Cookie: userinfoRejectStart.stateCookiePair },
+        }
+      );
+      assert.equal(userinfoRejectCb.status, 302);
+      assert.equal(
+        userinfoRejectCb.headers.get('location'),
+        '/?auth_error=google_userinfo_failed&auth_mode=signup'
+      );
+    } finally {
+      restoreEnvKey('GOOGLE_CLIENT_ID');
+      restoreEnvKey('GOOGLE_CLIENT_SECRET');
+      restoreEnvKey('APP_URL');
+      restoreEnvKey('COOKIE_SECURE');
       server.close();
       await pool.end();
     }

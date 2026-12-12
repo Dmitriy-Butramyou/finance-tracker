@@ -5,6 +5,11 @@ export type WorkspaceScope = 'personal' | 'family';
 export type WorkspaceView = 'personal' | 'family' | 'combined';
 export type EntryType = 'deposit' | 'withdrawal' | 'transfer_in' | 'transfer_out';
 export type TimeRange = '1M' | '3M' | '1Y' | 'ALL';
+export type AuthMode = 'signin' | 'signup';
+
+export interface AuthProvidersResponse {
+  googleEnabled: boolean;
+}
 
 export const DEFAULT_CURRENCY_SYMBOL = '€' as const;
 

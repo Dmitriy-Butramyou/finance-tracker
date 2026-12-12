@@ -107,10 +107,17 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return cookies;
 }
 
+function getFirstForwardedHeader(req: Request, name: string): string {
+  const raw = req.get(name);
+  if (!raw) return '';
+  return raw.split(',')[0]?.trim() || '';
+}
+
 export function shouldUseSecureCookies(req: Request): boolean {
   if (process.env.COOKIE_SECURE === 'true') return true;
   if (process.env.COOKIE_SECURE === 'false') return false;
-  return req.secure || req.get('x-forwarded-proto') === 'https';
+  const forwardedProto = getFirstForwardedHeader(req, 'x-forwarded-proto').toLowerCase();
+  return req.secure || forwardedProto === 'https';
 }
 
 export function setSessionCookie(req: Request, res: Response, rawToken: string): void {
@@ -205,14 +212,34 @@ export async function shouldBootstrapAdmin(client: DbClient): Promise<boolean> {
   return Number(countRes.rows[0]?.count || '0') === 0;
 }
 
+export function getGoogleOAuthCredentials(): { clientId: string; clientSecret: string } | null {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+  if (!clientId || !clientSecret) return null;
+  return { clientId, clientSecret };
+}
+
 export function isGoogleOAuthConfigured(): boolean {
-  return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
+  return getGoogleOAuthCredentials() !== null;
+}
+
+export function generatePkcePair(): { codeVerifier: string; codeChallenge: string } {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return { codeVerifier, codeChallenge };
+}
+
+export function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 export function getPublicAppUrl(req: Request): string {
   const configured = process.env.APP_URL?.trim().replace(/\/+$/, '');
   if (configured) return configured;
-  const proto = req.get('x-forwarded-proto') || req.protocol || 'http';
-  const host = req.get('x-forwarded-host') || req.get('host') || 'localhost:3001';
+  const proto = getFirstForwardedHeader(req, 'x-forwarded-proto').toLowerCase() || req.protocol || 'http';
+  const host = getFirstForwardedHeader(req, 'x-forwarded-host') || req.get('host') || 'localhost:3001';
   return `${proto}://${host}`;
 }

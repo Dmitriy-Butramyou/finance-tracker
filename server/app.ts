@@ -8,8 +8,10 @@ import {
   createSession,
   deleteSessionByRawToken,
   generateInviteCode,
+  generatePkcePair,
   generateServerId,
   getAuthenticatedUser,
+  getGoogleOAuthCredentials,
   getPublicAppUrl,
   hashPassword,
   isGoogleOAuthConfigured,
@@ -17,6 +19,7 @@ import {
   OAUTH_STATE_COOKIE_NAME,
   parseCookies,
   rotateUserSessions,
+  safeEqualStrings,
   SESSION_COOKIE_NAME,
   setOAuthStateCookie,
   setSessionCookie,
@@ -286,12 +289,55 @@ const ENTRY_SELECT = `
     LEFT JOIN accounts ca ON ca.id = e.counterparty_account_id
 `;
 
+function sanitizeOAuthMode(raw: unknown): 'signin' | 'signup' {
+  return raw === 'signup' ? 'signup' : 'signin';
+}
+
+function sanitizeOAuthInvite(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().toUpperCase();
+  if (
+    !trimmed ||
+    trimmed.length > VALIDATION_LIMITS.FAMILY_ID_MAX_LENGTH ||
+    !VALIDATION_LIMITS.ID_PATTERN.test(trimmed)
+  ) {
+    return '';
+  }
+  return trimmed;
+}
+
+function sanitizeOAuthCurrency(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_CURRENCY_SYMBOL;
+  try {
+    return validateCurrencySymbol(raw);
+  } catch {
+    return DEFAULT_CURRENCY_SYMBOL;
+  }
+}
+
+function buildOAuthErrorRedirect(
+  errorCode: string,
+  opts: { mode?: 'signin' | 'signup'; invite?: string } = {}
+): string {
+  const params = new URLSearchParams({ auth_error: errorCode });
+  if (opts.mode === 'signup') {
+    params.set('auth_mode', 'signup');
+  }
+  const safeInvite = sanitizeOAuthInvite(opts.invite);
+  if (safeInvite) {
+    params.set('invite', safeInvite);
+  }
+  return `/?${params.toString()}`;
+}
+
 export interface CreateAppOptions {
   staticDir?: string;
+  oauthFetch?: typeof fetch;
 }
 
 export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
   const app = express();
+  const oauthFetch: typeof fetch = options.oauthFetch ?? globalThis.fetch;
   app.set('trust proxy', 1);
 
   // Security headers
@@ -494,7 +540,18 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
   // GOOGLE OAUTH 2.0 (ENABLED WHEN GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET SET)
   // ===========================================================================
   app.get('/api/auth/google', (req, res) => {
-    if (!isGoogleOAuthConfigured()) {
+    const mode = sanitizeOAuthMode(req.query.mode);
+    const safeInvite = sanitizeOAuthInvite(req.query.invite);
+    const safeCurrencySymbol = sanitizeOAuthCurrency(req.query.currency);
+
+    const creds = getGoogleOAuthCredentials();
+    if (!creds) {
+      if (req.accepts(['html', 'json']) === 'html') {
+        res.redirect(
+          buildOAuthErrorRedirect('google_not_configured', { mode, invite: safeInvite })
+        );
+        return;
+      }
       res.status(501).json({
         error: 'Google Sign-In is not configured on this server.',
       });
@@ -502,18 +559,25 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
     }
 
     const nonce = crypto.randomBytes(24).toString('base64url');
-    const inviteRaw = typeof req.query.invite === 'string' ? req.query.invite.trim().toUpperCase() : '';
-    const safeInvite = VALIDATION_LIMITS.ID_PATTERN.test(inviteRaw) ? inviteRaw : '';
-    const stateCookie = JSON.stringify({ nonce, invite: safeInvite });
+    const { codeVerifier, codeChallenge } = generatePkcePair();
+    const stateCookie = JSON.stringify({
+      nonce,
+      codeVerifier,
+      invite: safeInvite,
+      mode,
+      currencySymbol: safeCurrencySymbol,
+    });
     setOAuthStateCookie(req, res, stateCookie);
 
     const redirectUri = `${getPublicAppUrl(req)}/api/auth/google/callback`;
     const params = new URLSearchParams({
-      client_id: process.env.GOOGLE_CLIENT_ID!,
+      client_id: creds.clientId,
       redirect_uri: redirectUri,
       response_type: 'code',
       scope: 'openid email profile',
       state: nonce,
+      code_challenge: codeChallenge,
+      code_challenge_method: 'S256',
       prompt: 'select_account',
     });
 
@@ -523,113 +587,241 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
   app.get(
     '/api/auth/google/callback',
     asyncHandler(async (req, res) => {
-      if (!isGoogleOAuthConfigured()) {
-        res.redirect('/?auth_error=google_not_configured');
-        return;
-      }
-
-      const code = typeof req.query.code === 'string' ? req.query.code : '';
-      const returnedState = typeof req.query.state === 'string' ? req.query.state : '';
       const cookies = parseCookies(req.headers.cookie);
       const rawStateCookie = cookies[OAUTH_STATE_COOKIE_NAME];
       clearOAuthStateCookie(req, res);
 
-      let parsedState: { nonce?: string; invite?: string } | null = null;
+      const creds = getGoogleOAuthCredentials();
+      if (!creds) {
+        res.redirect(buildOAuthErrorRedirect('google_not_configured'));
+        return;
+      }
+
+      let parsedState: {
+        nonce?: unknown;
+        codeVerifier?: unknown;
+        invite?: unknown;
+        mode?: unknown;
+        currencySymbol?: unknown;
+      } | null = null;
       try {
-        parsedState = rawStateCookie ? JSON.parse(rawStateCookie) : null;
+        const rawParsed: unknown = rawStateCookie ? JSON.parse(rawStateCookie) : null;
+        if (rawParsed && typeof rawParsed === 'object' && !Array.isArray(rawParsed)) {
+          parsedState = rawParsed as {
+            nonce?: unknown;
+            codeVerifier?: unknown;
+            invite?: unknown;
+            mode?: unknown;
+            currencySymbol?: unknown;
+          };
+        }
       } catch {
         parsedState = null;
       }
 
-      if (!code || !returnedState || !parsedState?.nonce || parsedState.nonce !== returnedState) {
-        res.redirect('/?auth_error=invalid_oauth_state');
+      const stateNonce = typeof parsedState?.nonce === 'string' ? parsedState.nonce : '';
+      const codeVerifier =
+        typeof parsedState?.codeVerifier === 'string' ? parsedState.codeVerifier : '';
+      const safeMode = sanitizeOAuthMode(parsedState?.mode);
+      const safeInvite = sanitizeOAuthInvite(parsedState?.invite);
+      const safeCurrencySymbol = sanitizeOAuthCurrency(parsedState?.currencySymbol);
+
+      const returnedState = typeof req.query.state === 'string' ? req.query.state : '';
+      const stateMatches =
+        Boolean(stateNonce) &&
+        Boolean(returnedState) &&
+        safeEqualStrings(stateNonce, returnedState);
+
+      if (req.query.error !== undefined) {
+        if (stateMatches) {
+          res.redirect(
+            buildOAuthErrorRedirect('google_access_denied', {
+              mode: safeMode,
+              invite: safeInvite,
+            })
+          );
+          return;
+        }
+        res.redirect(buildOAuthErrorRedirect('invalid_oauth_state'));
         return;
       }
 
+      const code = typeof req.query.code === 'string' ? req.query.code : '';
+      if (!code || !stateMatches || !codeVerifier) {
+        res.redirect(buildOAuthErrorRedirect('invalid_oauth_state'));
+        return;
+      }
+
+      const errorOpts = { mode: safeMode, invite: safeInvite };
       const redirectUri = `${getPublicAppUrl(req)}/api/auth/google/callback`;
-      const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          code,
-          client_id: process.env.GOOGLE_CLIENT_ID!,
-          client_secret: process.env.GOOGLE_CLIENT_SECRET!,
-          redirect_uri: redirectUri,
-          grant_type: 'authorization_code',
-        }),
-      });
+
+      let tokenResp: globalThis.Response;
+      try {
+        tokenResp = await oauthFetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            code,
+            client_id: creds.clientId,
+            client_secret: creds.clientSecret,
+            redirect_uri: redirectUri,
+            grant_type: 'authorization_code',
+            code_verifier: codeVerifier,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch {
+        res.redirect(buildOAuthErrorRedirect('google_token_exchange_failed', errorOpts));
+        return;
+      }
 
       if (!tokenResp.ok) {
-        res.redirect('/?auth_error=google_token_exchange_failed');
+        res.redirect(buildOAuthErrorRedirect('google_token_exchange_failed', errorOpts));
         return;
       }
 
-      const tokenJson = (await tokenResp.json()) as { access_token?: string };
-      if (!tokenJson.access_token) {
-        res.redirect('/?auth_error=google_missing_token');
+      let tokenJson: { access_token?: unknown };
+      try {
+        tokenJson = (await tokenResp.json()) as { access_token?: unknown };
+      } catch {
+        res.redirect(buildOAuthErrorRedirect('google_token_exchange_failed', errorOpts));
         return;
       }
 
-      const userInfoResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-      });
+      if (typeof tokenJson?.access_token !== 'string' || !tokenJson.access_token.trim()) {
+        res.redirect(buildOAuthErrorRedirect('google_missing_token', errorOpts));
+        return;
+      }
+
+      let userInfoResp: globalThis.Response;
+      try {
+        userInfoResp = await oauthFetch('https://openidconnect.googleapis.com/v1/userinfo', {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+          signal: AbortSignal.timeout(10_000),
+        });
+      } catch {
+        res.redirect(buildOAuthErrorRedirect('google_userinfo_failed', errorOpts));
+        return;
+      }
+
       if (!userInfoResp.ok) {
-        res.redirect('/?auth_error=google_userinfo_failed');
+        res.redirect(buildOAuthErrorRedirect('google_userinfo_failed', errorOpts));
         return;
       }
 
-      const info = (await userInfoResp.json()) as {
-        sub?: string;
-        email?: string;
-        email_verified?: boolean;
-        name?: string;
+      let info: {
+        sub?: unknown;
+        email?: unknown;
+        email_verified?: unknown;
+        name?: unknown;
       };
-
-      if (!info.sub || !info.email || !info.email_verified) {
-        res.redirect('/?auth_error=google_unverified_email');
+      try {
+        info = (await userInfoResp.json()) as {
+          sub?: unknown;
+          email?: unknown;
+          email_verified?: unknown;
+          name?: unknown;
+        };
+      } catch {
+        res.redirect(buildOAuthErrorRedirect('google_userinfo_failed', errorOpts));
         return;
       }
 
-      const normalizedEmail = info.email.trim().toLowerCase().slice(0, 254);
-      const displayName = (info.name?.trim() || normalizedEmail.split('@')[0] || 'Account Holder').slice(
-        0,
-        100
-      );
+      const googleSub = typeof info?.sub === 'string' ? info.sub.trim() : '';
+      const normalizedEmail =
+        typeof info?.email === 'string' ? info.email.trim().toLowerCase() : '';
+      if (
+        !googleSub ||
+        info?.email_verified !== true ||
+        !normalizedEmail ||
+        normalizedEmail.length > VALIDATION_LIMITS.EMAIL_MAX_LENGTH ||
+        !VALIDATION_LIMITS.EMAIL_PATTERN.test(normalizedEmail)
+      ) {
+        res.redirect(buildOAuthErrorRedirect('google_unverified_email', errorOpts));
+        return;
+      }
 
-      const sessionToken = await withTransaction(pool, async (client) => {
-        const bySub = await client.query<UserRow>('SELECT * FROM users WHERE google_sub = $1', [
-          info.sub,
-        ]);
+      const rawDisplayName =
+        typeof info?.name === 'string' && info.name.trim()
+          ? info.name.trim()
+          : normalizedEmail.split('@')[0] || 'Account Holder';
+      const displayName = rawDisplayName.slice(0, VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH);
+
+      type OAuthTxResult =
+        | { ok: true; sessionToken: string }
+        | { ok: false; errorCode: 'google_account_conflict' };
+
+      const resolveExistingUser = async (client: DbClient): Promise<OAuthTxResult | null> => {
+        // Path A: Returning Google user matched by google_sub
+        const bySub = await client.query<UserRow>(
+          'SELECT * FROM users WHERE google_sub = $1 FOR UPDATE',
+          [googleSub]
+        );
         if (bySub.rows[0]) {
-          return createSession(client, bySub.rows[0].uid);
+          const token = await createSession(client, bySub.rows[0].uid);
+          return { ok: true, sessionToken: token };
         }
 
-        const byEmail = await client.query<UserRow>('SELECT * FROM users WHERE LOWER(email) = $1', [
-          normalizedEmail,
-        ]);
+        // Path B: Existing email user linking (only when google_sub IS NULL)
+        const byEmail = await client.query<UserRow>(
+          'SELECT * FROM users WHERE LOWER(email) = $1 FOR UPDATE',
+          [normalizedEmail]
+        );
         if (byEmail.rows[0]) {
-          await client.query(
-            'UPDATE users SET google_sub = $1, updated_at = NOW() WHERE uid = $2',
-            [info.sub, byEmail.rows[0].uid]
-          );
-          return createSession(client, byEmail.rows[0].uid);
+          const existing = byEmail.rows[0];
+          if (existing.google_sub === null) {
+            await client.query(
+              'UPDATE users SET google_sub = $1, updated_at = NOW() WHERE uid = $2',
+              [googleSub, existing.uid]
+            );
+            const token = await createSession(client, existing.uid);
+            return { ok: true, sessionToken: token };
+          }
+          if (existing.google_sub !== googleSub) {
+            return { ok: false, errorCode: 'google_account_conflict' };
+          }
+          const token = await createSession(client, existing.uid);
+          return { ok: true, sessionToken: token };
+        }
+
+        return null;
+      };
+
+      const txResult = await withTransaction<OAuthTxResult>(pool, async (client) => {
+        const existingResult = await resolveExistingUser(client);
+        if (existingResult) {
+          return existingResult;
+        }
+
+        // Path C: New User Sign-Up (serialized via advisory lock 72839104)
+        const isAdminBootstrap = await shouldBootstrapAdmin(client);
+
+        // Re-check under advisory lock to make simultaneous duplicate callbacks race-free
+        const racedResult = await resolveExistingUser(client);
+        if (racedResult) {
+          return racedResult;
         }
 
         const uid = generateServerId('usr');
-        const isAdminBootstrap = await shouldBootstrapAdmin(client);
         const role: UserRole = isAdminBootstrap ? 'admin' : 'user';
         const status: ApprovalStatus = isAdminBootstrap ? 'approved' : 'pending';
 
         await client.query(
-          `INSERT INTO users (uid, email, google_sub, display_name, role, status)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [uid, normalizedEmail, info.sub, displayName, role, status]
+          `INSERT INTO users (uid, email, password_hash, google_sub, display_name, role, status, currency_symbol)
+           VALUES ($1, $2, NULL, $3, $4, $5, $6, $7)`,
+          [uid, normalizedEmail, googleSub, displayName, role, status, safeCurrencySymbol]
         );
-        return createSession(client, uid);
+        const token = await createSession(client, uid);
+        return { ok: true, sessionToken: token };
       });
 
-      setSessionCookie(req, res, sessionToken);
-      const nextUrl = parsedState.invite ? `/?invite=${encodeURIComponent(parsedState.invite)}` : '/';
+      if (!txResult.ok) {
+        res.redirect(buildOAuthErrorRedirect(txResult.errorCode, errorOpts));
+        return;
+      }
+
+      setSessionCookie(req, res, txResult.sessionToken);
+      const nextUrl = safeInvite ? `/?invite=${encodeURIComponent(safeInvite)}` : '/';
       res.redirect(nextUrl);
     })
   );
