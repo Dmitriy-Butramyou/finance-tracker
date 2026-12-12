@@ -3,15 +3,18 @@ import { AlertTriangle, ArrowRight, Check, HardDrive } from 'lucide-react';
 import { api } from '../api';
 import {
   VALIDATION_LIMITS,
+  type AuthMode,
   type GuestDataSummary,
   type UserProfile,
 } from '../types/finance';
 import { validateEmailAuthInput } from '../utils/welcomeGate';
+import { GoogleAuthButton } from './GoogleAuthButton';
 
 export interface WelcomeEntryScreenProps {
   guestSummary: GuestDataSummary;
   pendingInviteCode: string | null;
   currencySymbol?: string;
+  initialMode?: AuthMode;
   initialError?: string;
   noticeMessage?: string | null;
   onDismissNotice?: () => void;
@@ -24,6 +27,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
   guestSummary,
   pendingInviteCode,
   currencySymbol,
+  initialMode,
   initialError,
   noticeMessage,
   onDismissNotice,
@@ -31,13 +35,23 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
   onContinueAsGuest,
   onAuthSuccess,
 }) => {
-  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [mode, setMode] = useState<AuthMode>(initialMode ?? 'signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
+  const [providersLoading, setProvidersLoading] = useState(true);
   const [googleEnabled, setGoogleEnabled] = useState(false);
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(initialError || null);
+
+  const isBusy = loading || googleRedirecting;
+
+  useEffect(() => {
+    if (initialMode) {
+      setMode(initialMode);
+    }
+  }, [initialMode]);
 
   useEffect(() => {
     if (initialError) {
@@ -55,30 +69,34 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
         }
       })
       .catch(() => {
-        // Default cleanly to email/password only when provider check fails
+        // Default cleanly to unconfigured Google state when provider check fails
+      })
+      .finally(() => {
+        if (mounted) {
+          setProvidersLoading(false);
+        }
       });
     return () => {
       mounted = false;
     };
   }, []);
 
-  const handleModeToggle = (nextMode: 'signin' | 'signup') => {
+  const handleModeToggle = (nextMode: AuthMode) => {
+    if (isBusy) return;
     setMode(nextMode);
     setErrorMsg(null);
     onClearInitialError?.();
   };
 
-  const handleGoogleLogin = () => {
+  const handleGoogleRedirectStart = () => {
     setErrorMsg(null);
     onClearInitialError?.();
-    const inviteQuery = pendingInviteCode
-      ? `?invite=${encodeURIComponent(pendingInviteCode)}`
-      : '';
-    window.location.href = `/api/auth/google${inviteQuery}`;
+    setGoogleRedirecting(true);
   };
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isBusy) return;
 
     const validationError = validateEmailAuthInput({
       mode,
@@ -206,7 +224,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
 
               <button
                 type="button"
-                disabled={loading}
+                disabled={isBusy}
                 onClick={onContinueAsGuest}
                 className="mt-7 w-full py-3 px-4 rounded-lg bg-[#0F5338] hover:bg-[#0A3D28] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
@@ -258,7 +276,21 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
                 </div>
               )}
 
-              <form onSubmit={handleSubmit} noValidate className="mt-6 space-y-4">
+              <div className="mt-6">
+                <GoogleAuthButton
+                  mode={mode}
+                  googleEnabled={googleEnabled}
+                  providersLoading={providersLoading}
+                  disabled={isBusy}
+                  redirecting={googleRedirecting}
+                  inviteCode={pendingInviteCode}
+                  currencySymbol={currencySymbol}
+                  variant="rounded"
+                  onRedirectStart={handleGoogleRedirectStart}
+                />
+              </div>
+
+              <form onSubmit={handleSubmit} noValidate className="space-y-4">
                 {mode === 'signup' && (
                   <div>
                     <label
@@ -273,7 +305,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
                       required
                       autoComplete="name"
                       maxLength={VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH}
-                      disabled={loading}
+                      disabled={isBusy}
                       value={displayName}
                       onChange={(e) => setDisplayName(e.target.value)}
                       placeholder="e.g. Clara Beaumont"
@@ -295,7 +327,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
                     required
                     autoComplete="email"
                     maxLength={VALIDATION_LIMITS.EMAIL_MAX_LENGTH}
-                    disabled={loading}
+                    disabled={isBusy}
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     placeholder="name@example.com"
@@ -317,7 +349,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
                     autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                     minLength={mode === 'signup' ? VALIDATION_LIMITS.PASSWORD_MIN_LENGTH : 1}
                     maxLength={VALIDATION_LIMITS.PASSWORD_MAX_LENGTH}
-                    disabled={loading}
+                    disabled={isBusy}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder={mode === 'signup' ? 'Minimum 8 characters' : '••••••••'}
@@ -327,7 +359,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
 
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={isBusy}
                   className="w-full py-3 px-4 rounded-lg bg-[#0F5338] hover:bg-[#0A3D28] text-white text-sm font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {loading ? (
@@ -341,50 +373,13 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
                 </button>
               </form>
 
-              {googleEnabled && (
-                <>
-                  <div className="relative flex py-1 items-center my-5">
-                    <div className="flex-grow border-t border-[#E5E0D8]" />
-                    <span className="flex-shrink mx-3 text-xs text-[#78716C]">or</span>
-                    <div className="flex-grow border-t border-[#E5E0D8]" />
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={handleGoogleLogin}
-                    disabled={loading}
-                    className="w-full py-2.5 px-4 rounded-lg bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium inline-flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                      <path
-                        fill="#4285F4"
-                        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                      />
-                      <path
-                        fill="#34A853"
-                        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                      />
-                      <path
-                        fill="#FBBC05"
-                        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                      />
-                      <path
-                        fill="#EA4335"
-                        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                      />
-                    </svg>
-                    <span>Continue with Google</span>
-                  </button>
-                </>
-              )}
-
               <p className="mt-5 text-center text-xs text-[#57534E]">
                 {mode === 'signin' ? (
                   <>
                     Don&apos;t have an account?
                     <button
                       type="button"
-                      disabled={loading}
+                      disabled={isBusy}
                       onClick={() => handleModeToggle('signup')}
                       className="ml-1 font-semibold text-[#0F5338] hover:underline cursor-pointer disabled:opacity-50"
                     >
@@ -396,7 +391,7 @@ export const WelcomeEntryScreen: React.FC<WelcomeEntryScreenProps> = ({
                     Already have an account?
                     <button
                       type="button"
-                      disabled={loading}
+                      disabled={isBusy}
                       onClick={() => handleModeToggle('signin')}
                       className="ml-1 font-semibold text-[#0F5338] hover:underline cursor-pointer disabled:opacity-50"
                     >

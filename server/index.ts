@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
+import { isGoogleOAuthConfigured } from './auth.js';
 import { createPool, runMigrations } from './db.js';
 
 function loadDotEnvIfPresent(): void {
@@ -9,8 +10,11 @@ function loadDotEnvIfPresent(): void {
   if (!fs.existsSync(envPath)) return;
   const content = fs.readFileSync(envPath, 'utf8');
   for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    let line = rawLine.trim();
     if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('export ') || line.startsWith('export\t')) {
+      line = line.slice(6).trim();
+    }
     const eq = line.indexOf('=');
     if (eq === -1) continue;
     const key = line.slice(0, eq).trim();
@@ -52,6 +56,15 @@ async function main() {
         staticDir ? ` (serving SPA from ${staticDir})` : ' (API-only mode)'
       }`
     );
+    const publicBaseUrl =
+      process.env.APP_URL?.trim().replace(/\/+$/, '') || `http://${host}:${port}`;
+    if (isGoogleOAuthConfigured()) {
+      console.log(`Google OAuth: enabled (callback ${publicBaseUrl}/api/auth/google/callback)`);
+    } else {
+      console.log(
+        'Google OAuth: disabled (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable)'
+      );
+    }
   });
 
   // Periodic expired session cleanup (every 6 hours)

@@ -1,6 +1,7 @@
 import type {
   AccountCategory,
   ApprovalStatus,
+  AuthProvidersResponse,
   FamilyWorkspace,
   FinanceAccount,
   GuestSyncRequest,
@@ -69,7 +70,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  getAuthProviders: () => request<{ googleEnabled: boolean }>('/api/auth/providers'),
+  getAuthProviders: () => request<AuthProvidersResponse>('/api/auth/providers'),
 
   getMe: () => request<{ user: UserProfile | null }>('/api/auth/me'),
 

@@ -1,464 +1,356 @@
-# Feature Specification: Rebrand to FinTrack, Remove "EUR" Branding & Customizable Currency Symbol
+# Technical Specification: Google Sign-In & Sign-Up on Login and Sign-Up Pages
 
-## 1. Goal & Scope
+**Branch:** `feat/google-oauth-signin`  
+**Status:** Proposed  
+**Base Version:** `v2.4.0`
 
-### Goal
-1. **Rebrand the application** from **Patrimoine EUR** to **FinTrack** across all user-facing UI, HTML metadata, server logs, package metadata, and project documentation.
-2. **Remove hardcoded "EUR" / "(EUR)" / "€" labels everywhere** in the UI, charts, modals, validation errors, empty states, and copy (e.g., `Cash Savings (EUR)` → `Cash Savings`, `Bank Accounts (EUR)` → `Bank Accounts`, `Savings Vaults (EUR)` → `Savings Vaults`, `Personal Net Balance (EUR)` → `Personal Net Balance`, `Transfer EUR` → `Transfer`, `+ Log EUR Entry` → `+ Log Entry`).
-3. **Introduce a customizable display currency symbol setting**:
-   - Defaults to **`€`**, always positioned **before** the numeric value (e.g., `€1,234.50`, `-€50.00`, `+€25.00`).
-   - Allows users (both authenticated and Guest Mode) to switch to another currency symbol (such as `$`, `£`, `CHF`, `¥`, `zł`, `CA$`, etc., or any valid custom symbol of 1–5 characters) via an intuitive UI setting.
-   - Persists per-user in PostgreSQL (`users.currency_symbol`) for authenticated users and in `localStorage` (`fintrack_currency_symbol_v1`) for Guest Mode users.
+---
+
+## 1. Root-Cause Diagnosis
+
+Inspection of the current codebase reveals that partial Google OAuth 2.0 backend endpoints and frontend buttons already exist, **but Google Sign-In and Sign-Up appear missing on the login and sign-up pages** due to the following design and implementation gaps:
+
+1. **Buttons Completely Hidden When Unconfigured:** Both `src/components/WelcomeEntryScreen.tsx` (`{googleEnabled && ...}`) and `src/components/AuthAndApprovalGate.tsx` (`{googleEnabled && ...}`) omit the Google button entirely whenever `GET /api/auth/providers` returns `{ googleEnabled: false }` (the default whenever `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are unset or blank in `.env`), or while the provider check is in flight.
+2. **Generic Single Label & Inconsistent Placement:** Even when enabled, the button always displays `"Continue with Google"` rather than mode-specific `"Sign in with Google"` / `"Sign up with Google"`, has no redirecting/disabled guard against double-clicks, and sits below the form on `WelcomeEntryScreen` vs. above the form in `AuthModal`.
+3. **Browser Navigation Bug When Unconfigured:** `GET /api/auth/google` returns raw JSON `501` even for browser HTML navigations instead of redirecting back to `/?auth_error=google_not_configured`.
+4. **OAuth 2.0 Security & Reliability Gaps (`server/auth.ts`, `server/app.ts`):**
+   - Missing **PKCE (`S256`)** (`code_challenge` / `code_verifier`) on the Authorization Code exchange.
+   - Non-constant-time CSRF `state` nonce comparison (`!==` instead of `crypto.timingSafeEqual`).
+   - Cancelling on Google's consent screen (`?error=access_denied`) falls through to `invalid_oauth_state` instead of a dedicated `google_access_denied` error.
+   - `fetch()` calls to Google's token and userinfo endpoints lack timeouts (`AbortSignal.timeout`) and `try/catch`, exposing raw `500` JSON on transient upstream network failures.
+   - `info.email_verified` uses a truthy check instead of strict `info.email_verified === true`; email-based linking does not use `FOR UPDATE` or guard against overwriting an already-linked differing `google_sub`.
+   - `isGoogleOAuthConfigured()` treats whitespace-only strings as configured; `getPublicAppUrl()` and `shouldUseSecureCookies()` do not handle comma-separated multi-proxy `X-Forwarded-Proto` / `X-Forwarded-Host` headers.
+   - Google Sign-Up ignores the Guest Mode `currencySymbol` preference and loses the user's selected `signin`/`signup` tab if an OAuth error redirect occurs.
+   - Zero PostgreSQL integration tests currently cover Google OAuth in `server/app.test.ts`.
+
+---
+
+## 2. Goal & Scope
+
+### In Scope
+- Render a dedicated, consistent Google authentication button on **both Login (`Sign In`) and Sign-Up (`Create Account`) views** across `WelcomeEntryScreen`, `AuthModal`, and `AuthScreen`:
+  - Mode-aware labels: **`Sign in with Google`** on Login views and **`Sign up with Google`** on Sign-Up views.
+  - Active OAuth flow when the server has `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` configured (`googleEnabled: true`).
+  - Clear, non-broken, discoverable disabled state with a concise inline note when server credentials are not yet configured (`googleEnabled: false`), so the feature never mysteriously disappears and never dumps raw JSON.
+- Harden the backend Google OAuth 2.0 Authorization Code flow with **PKCE (`S256`)**, constant-time CSRF `state` verification, strict `email_verified === true` enforcement, `google_sub` conflict protection, transactional concurrency safety, `access_denied` handling, upstream timeout/error recovery, multi-proxy `X-Forwarded-*` parsing, and Guest Mode `currencySymbol` + `?invite=` + `auth_mode` preservation.
+- Add non-secret startup diagnostics in `server/index.ts` showing whether Google OAuth is enabled and the exact callback URI.
+- Update `security_spec.md`, `DEPLOYMENT.md`, and `.env.example` with complete Google Cloud Console + Caddy/Nginx + `.env` setup instructions.
+- Add comprehensive unit tests (`src/utils/welcomeGate.test.ts`) and end-to-end PostgreSQL API integration tests (`server/app.test.ts`).
 
 ### Explicit Non-Goals
-- **No FX conversion or multi-currency accounting**: Changing the currency symbol changes **display formatting only**. Stored integer-cent values (`balance_cents`, `amount_cents`) in PostgreSQL and `localStorage` are never converted or recalculated.
-- **No per-account heterogeneous currencies**: One active display currency symbol applies uniformly across the user's Personal, Family, and Combined views.
-- **No breaking infrastructure/deployment renames** *(subject to Open Decision #1)*:
-  - Do **not** edit already-applied SQL migrations (`001_init.sql`, `002_user_account_deletion.sql`, `003_guest_sync_idempotency.sql`).
-  - Keep `deploy/patrimoine-eur.service` filename and `/var/www/patrimoine-eur` deployment path unchanged (updating only `Description=` inside the unit file) so existing Linux production servers, GitHub Actions secrets (`DEPLOY_PATH`, `DEPLOY_POST_CMD`), and `sudoers` rules continue working with zero downtime.
-  - Keep internal cookie names (`patrimoine_session`, `patrimoine_oauth_state`) unchanged so existing authenticated users are not forcibly logged out on deploy.
-  - Keep `GUEST_STORAGE_KEY = 'patrimoine_eur_guest_v1'` unchanged so existing Guest Mode users do not lose their browser-local accounts and entries.
-- **No new npm dependencies** in `package.json`.
+- Adding other OAuth providers (GitHub, Apple, Microsoft).
+- Unlinking/re-linking Google accounts from inside the authenticated User Panel (existing `hasGoogle` badge and password-setting flow in `UserPanelSection.tsx` remain intact).
+- Auto-approving subsequent Google users — Security Invariant #1 (first-user-only Admin bootstrap; all subsequent users start `pending`) MUST remain strictly enforced.
+- Adding external OAuth npm dependencies (the server runtime stays strictly `express` + `pg` + Node built-in `node:crypto` & `fetch`).
 
 ---
 
-## 2. Target File Plan & Strictly Non-Overlapping Engineer Slices
+## 3. Target File Plan & Parallel Ownership Slices
 
-Work is organized into **Wave 1** (shared foundation, executed first) followed by **Wave 2** (3 strictly disjoint slices that can run in parallel with zero file overlap).
+Work is partitioned into **two strictly non-overlapping slices** with zero compile-time cross-dependencies so two `engineer` subagents can execute safely in parallel:
 
-### Wave 1 — Foundation (Shared Types, Formatters & SQL Migration)
-| File | Action | Responsibility |
+### Slice 1 — Backend OAuth 2.0 Hardening, Docs & API Integration Tests
+| File | Action | Responsibilities |
 | --- | --- | --- |
-| `src/types/finance.ts` | Modify | Add `DEFAULT_CURRENCY_SYMBOL`, `CURRENCY_PRESETS`, `CurrencyPreset`, `CURRENCY_SYMBOL_MIN_LENGTH`, `CURRENCY_SYMBOL_MAX_LENGTH`, `CURRENCY_SYMBOL_PATTERN`; rename `MAX_EUR_AMOUNT` → `MAX_AMOUNT`; add `currencySymbol: string` to `UserProfile`. |
-| `src/utils/formatters.ts` | Modify | Replace `formatEUR` / `formatCompactEUR` / `roundEUR` with `formatCurrency`, `formatCompactCurrency`, `roundAmount`, `isValidCurrencySymbol`, and `normalizeCurrencySymbol`; remove `EUR` comments. |
-| `src/utils/formatters.test.ts` | Modify | Update tests for `roundAmount`, `formatCurrency`, `formatCompactCurrency`, `isValidCurrencySymbol`, `normalizeCurrencySymbol` across `€`, `$`, `£`, `CHF`, `zł`, negative/positive/zero/compact/invalid-fallback cases. |
-| `server/migrations/004_user_currency_preference.sql` | Create | Idempotent PostgreSQL migration adding `users.currency_symbol TEXT NOT NULL DEFAULT '€'` with `CHECK` constraint synchronized with `VALIDATION_LIMITS`. |
+| `server/auth.ts` | Modify | Add `getGoogleOAuthCredentials()`, trim-safe `isGoogleOAuthConfigured()`, `generatePkcePair()`, `safeEqualStrings()`, and comma-safe `shouldUseSecureCookies()` / `getPublicAppUrl()`. |
+| `server/app.ts` | Modify | Add optional `oauthFetch?: typeof fetch` to `CreateAppOptions`; harden `GET /api/auth/google` and `GET /api/auth/google/callback` (PKCE S256, `state` constant-time check, `mode`/`currencySymbol`/`invite` in state cookie, `access_denied`, timeouts + `try/catch`, strict `email_verified === true`, `FOR UPDATE` + `google_sub` conflict check, HTML redirect vs JSON 501 when unconfigured). |
+| `server/index.ts` | Modify | Support optional leading `export ` in `loadDotEnvIfPresent()`; log non-secret Google OAuth enabled/disabled status and callback URL on startup. |
+| `server/app.test.ts` | Modify | Add end-to-end PostgreSQL integration test suite covering `/api/auth/providers`, `/api/auth/google`, and `/api/auth/google/callback` (all success, linking, security, and error paths). |
+| `security_spec.md` | Modify | Update Google OAuth 2.0 invariant to document PKCE (`S256`), constant-time CSRF `state` verification, `email_verified === true`, and `google_sub` conflict protection. |
+| `DEPLOYMENT.md` | Modify | Expand Section 4 with step-by-step Google Cloud Console OAuth consent + Web Client setup, Caddy & Nginx notes, local dev `APP_URL`, and `journalctl` verification. |
+| `.env.example` | Modify | Clarify `APP_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, Authorized JS origin, and Redirect URI comments. |
 
-### Wave 2 — Slice A: Backend & PostgreSQL Integration Tests
-| File | Action | Responsibility |
+### Slice 2 — Shared Types, Frontend Utilities, Google Auth UI & Unit Tests
+| File | Action | Responsibilities |
 | --- | --- | --- |
-| `server/auth.ts` | Modify | Add `currency_symbol: string` to `UserRow`; map `currencySymbol: row.currency_symbol || DEFAULT_CURRENCY_SYMBOL` in `mapUserRow`. |
-| `server/app.ts` | Modify | Add `validateCurrencySymbol`, `PATCH /api/user/preferences`, optional `currencySymbol` on `POST /api/auth/register`; rename internal `centsToEur`/`eurToCents` → `centsToAmount`/`amountToCents`; update `VALIDATION_LIMITS.MAX_AMOUNT` references; remove all `"EUR"` and `"€0.00"` strings from API error messages. |
-| `server/index.ts` | Modify | Update startup & failure log strings from `Patrimoine EUR` to `FinTrack`. |
-| `server/app.test.ts` | Modify | Verify `004_user_currency_preference.sql` direct re-execution idempotency; add end-to-end tests for default `currencySymbol: '€'`, `PATCH /api/user/preferences` (auth, CSRF, valid presets & custom symbols, invalid symbol rejections, persistence across `/api/auth/me` & `/api/state`), and optional `currencySymbol` on registration. |
-
-### Wave 2 — Slice B: API Client, Repositories & UI Components
-| File | Action | Responsibility |
-| --- | --- | --- |
-| `src/api.ts` | Modify | Add `updatePreferences: (data: { currencySymbol: string }) => request<{ user: UserProfile }>('/api/user/preferences', ...)` and optional `currencySymbol?: string` on `api.register`. |
-| `src/repositories/financeRepository.ts` | Modify | Export `GUEST_CURRENCY_STORAGE_KEY = 'fintrack_currency_symbol_v1'` (preserve `GUEST_STORAGE_KEY = 'patrimoine_eur_guest_v1'`). |
-| `src/repositories/localStorageRepository.ts` | Modify | Add `getCurrencySymbol()` and `setCurrencySymbol(symbol)` with degraded-storage fallback; replace `roundEUR` → `roundAmount`, `MAX_EUR_AMOUNT` → `MAX_AMOUNT`, remove `"EUR"` / `"€0.00"` from error messages. |
-| `src/repositories/localStorageRepository.test.ts` | Modify | Update error regex assertion (`/greater than 0/i`) and `MAX_AMOUNT` reference; add tests for `getCurrencySymbol` / `setCurrencySymbol` (default `€`, valid persistence, invalid rejection, degraded storage, preserved across `clearGuestData`, cross-tab reload). |
-| `src/components/CurrencySettings.tsx` | Create | Reusable `CurrencySettingsCard` (for User Panel & Guest User Panel) and `CurrencyModal` (quick-switcher modal opened from the workspace toolbar), featuring curated presets, custom symbol input (1–5 chars), live formatted preview, inline validation, and `role="dialog"` / `Escape` / backdrop dismissal. |
-| `src/components/AccountAndEntryModals.tsx` | Modify | Accept `currencySymbol: string` on `AccountModal`, `EntryModal`, `TransferModal`; replace all `formatEUR` → `formatCurrency(..., currencySymbol)` and `roundEUR` → `roundAmount`; replace hardcoded `€` prefix spans with flex prefix containers rendering `{currencySymbol}`; strip all `EUR` / `(EUR)` / `(EUR €)` labels and error copy. |
-| `src/components/AnalyticsCharts.tsx` | Modify | Accept `currencySymbol: string`; replace `formatEUR`/`formatCompactEUR` with `formatCurrency`/`formatCompactCurrency`; widen Y-axis for multi-char symbols (`currencySymbol.length > 1 ? 84 : 68`); rename gradient ID `eurBalanceFill` → `balanceFill`; remove `(EUR)` / `(+ EUR)` / `(- EUR)` copy. |
-| `src/components/AuthAndApprovalGate.tsx` | Modify | Replace `Patrimoine EUR` → `FinTrack` and remove `EUR` / `Euro` copy in `AuthModal`, `AuthScreen`, and `ApprovalGateScreen`; pass optional `currencySymbol?: string` to `AuthModal` (forwarded to `api.register`) and `ApprovalGateScreen` (formats `guestSummary.totalBalance`). |
-| `src/components/FamilyAndAdminViews.tsx` | Modify | Accept `currencySymbol: string` on `FamilyWorkspaceSection`; replace `formatEUR` → `formatCurrency(..., currencySymbol)`; remove `EUR` copy (`shared EUR accounts` → `shared family accounts`, placeholder `EUR7K9M2` → `FAM7K9M2`). |
-| `src/components/GuestModeViews.tsx` | Modify | Accept `currencySymbol: string` and `onUpdateCurrencySymbol: (symbol: string) => Promise<void>` on `GuestUserPanelSection`; embed `<CurrencySettingsCard />`; replace `formatEUR` → `formatCurrency(..., currencySymbol)`; remove all `EUR` / `(EUR €)` copy. |
-| `src/components/UserPanelSection.tsx` | Modify | Accept `onUpdateCurrencySymbol: (symbol: string) => Promise<void>`; embed `<CurrencySettingsCard />`; show active currency in overview card; remove `EUR` copy from account deletion text and `name@domain.eu` placeholder. |
-| `src/components/WelcomeEntryScreen.tsx` | Modify | Replace `Patrimoine EUR` header wordmark with `FinTrack`; accept optional `currencySymbol?: string` and pass it to `api.register` on signup. |
-
-### Wave 2 — Slice C: Main App Orchestration, HTML, Metadata & Docs
-| File | Action | Responsibility |
-| --- | --- | --- |
-| `src/App.tsx` | Modify | Replace all `Patrimoine EUR` → `FinTrack` and delete all `EUR` / `(EUR)` / `(EUR €)` labels; manage `activeCurrencySymbol` state (`userProfile?.currencySymbol ?? guestCurrencySymbol`); add `handleUpdateCurrencySymbol`; sync `GUEST_CURRENCY_STORAGE_KEY` on cross-tab `storage` events; add compact Currency button in workspace toolbar + `<CurrencyModal />`; pass `currencySymbol` and `onUpdateCurrencySymbol` to all child components; migrate `sessionStorage` invite key to `'fintrack_invite_code'` with legacy fallback read of `'patrimoine_invite_code'`. |
-| `index.html` | Modify | Update `<title>`, `meta[name="description"]`, `og:title`, `og:description` to **FinTrack** and remove European/EUR branding. |
-| `package.json` | Modify | Update `"name"` to `"fintrack"`. |
-| `README.md` | Modify | Rebrand to **FinTrack**, remove EUR-only framing, document Display Currency setting and `PATCH /api/user/preferences`. |
-| `AGENTS.md` | Modify | Update project title/references to **FinTrack**, update formatter/constant names (`formatCurrency`, `roundAmount`, `MAX_AMOUNT`), note migration `004_user_currency_preference.sql`. |
-| `security_spec.md` | Modify | Replace `"All EUR balances and amounts"` with `"All monetary balances and amounts"`, document `/api/user/preferences` CSRF + auth + `CHECK` constraint parity. |
-| `deploy/patrimoine-eur.service` | Modify | Update `Description=FinTrack Personal & Family Finance Tracker` only (keep unit filename and `/var/www/patrimoine-eur` paths intact). |
+| `src/types/finance.ts` | Modify | Export `AuthMode = 'signin' \| 'signup'` and `AuthProvidersResponse = { googleEnabled: boolean }`. |
+| `src/api.ts` | Modify | Type `api.getAuthProviders()` with `AuthProvidersResponse`. |
+| `src/utils/welcomeGate.ts` | Modify | Add pure helpers `AUTH_ERROR_MESSAGES`, `getAuthErrorMessage()`, `buildGoogleAuthUrl()`, and `parseOAuthReturnParams()`. |
+| `src/utils/welcomeGate.test.ts` | Modify | Add unit tests for all new OAuth URL builder, return-param parser, and error message mapping helpers. |
+| `src/components/GoogleAuthButton.tsx` | Create | Reusable warm-editorial Google Sign-In / Sign-Up CTA component with mode-aware copy, redirecting lock, and graceful unconfigured state. |
+| `src/components/WelcomeEntryScreen.tsx` | Modify | Accept `initialMode?: AuthMode`; track `providersLoading` and `googleRedirecting`; render `GoogleAuthButton` in both `Sign In` and `Create Account` views. |
+| `src/components/AuthAndApprovalGate.tsx` | Modify | Re-export `AUTH_ERROR_MESSAGES` / `getAuthErrorMessage` from `welcomeGate.ts`; render `GoogleAuthButton` in `AuthFormContent` (`AuthModal` & `AuthScreen`); disable form/dismissal while redirecting. |
+| `src/App.tsx` | Modify | Parse both `auth_error` and `auth_mode` via `parseOAuthReturnParams()`; preserve active tab when routing OAuth errors to `WelcomeEntryScreen` or `AuthModal`. |
 
 ---
 
-## 3. Data Model & Migrations
+## 4. Data Model & Migrations
 
-### New Migration: `server/migrations/004_user_currency_preference.sql`
-*(Existing migrations: `001_init.sql`, `002_user_account_deletion.sql`, `003_guest_sync_idempotency.sql`. Never modify prior migrations.)*
+**No new SQL migration is required.**
 
-```sql
--- Per-user display currency symbol preference (display-only, default '€')
-
-ALTER TABLE users
-  ADD COLUMN IF NOT EXISTS currency_symbol TEXT NOT NULL DEFAULT '€';
-
-UPDATE users
-   SET currency_symbol = '€'
- WHERE currency_symbol IS NULL
-    OR char_length(currency_symbol) NOT BETWEEN 1 AND 5
-    OR btrim(currency_symbol) <> currency_symbol;
-
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1
-      FROM pg_constraint
-     WHERE conname = 'chk_users_currency_symbol'
-       AND conrelid = 'users'::regclass
-  ) THEN
-    ALTER TABLE users
-      ADD CONSTRAINT chk_users_currency_symbol
-      CHECK (
-        char_length(currency_symbol) BETWEEN 1 AND 5
-        AND btrim(currency_symbol) = currency_symbol
-        AND currency_symbol !~ '[[:space:][:cntrl:]0-9+<>"''`-]'
-        AND strpos(currency_symbol, '\') = 0
-      );
-  END IF;
-END $$;
-```
-
-**Properties:**
-- **100% Idempotent**: Safe to run repeatedly on fresh or existing databases (`ADD COLUMN IF NOT EXISTS` + `pg_constraint` guard).
-- **Backward Compatible**: All existing `users` rows immediately receive `'€'`.
-- **Cent-Precision Preserved**: `accounts.balance_cents` (`BIGINT`) and `entries.amount_cents` (`BIGINT`) remain completely unchanged.
+The existing PostgreSQL schema (`server/migrations/001_init.sql` and `004_user_currency_preference.sql`) already contains all required columns and constraints:
+- `users.google_sub TEXT UNIQUE` — links a Google OIDC subject identifier (`sub`) uniquely to one FinTrack user.
+- `users.password_hash TEXT` — nullable, allowing Google-only users (`hasGoogle: true, hasPassword: false`) as well as dual-method users (`hasGoogle: true, hasPassword: true`).
+- `users.email TEXT NOT NULL UNIQUE` — normalized lowercase email for account lookup/linking.
+- `users.currency_symbol TEXT NOT NULL DEFAULT '€'` with `chk_users_currency_symbol` — populated from Guest Mode preference on first-time Google Sign-Up (validated before insert).
 
 ---
 
-## 4. Interfaces, Validation & API Contracts
+## 5. Interfaces & API Contracts
 
-### 4.1 Shared Types & Constants (`src/types/finance.ts`)
-
+### 5.1 Shared Types (`src/types/finance.ts`)
 ```ts
-export const DEFAULT_CURRENCY_SYMBOL = '€' as const;
+export type AuthMode = 'signin' | 'signup';
 
-export interface CurrencyPreset {
-  symbol: string;
-  code: string;
-  label: string;
-}
-
-export const CURRENCY_PRESETS: readonly CurrencyPreset[] = [
-  { symbol: '€', code: 'EUR', label: 'Euro' },
-  { symbol: '$', code: 'USD', label: 'US Dollar' },
-  { symbol: '£', code: 'GBP', label: 'British Pound' },
-  { symbol: 'CHF', code: 'CHF', label: 'Swiss Franc' },
-  { symbol: '¥', code: 'JPY', label: 'Yen / Yuan' },
-  { symbol: 'CA$', code: 'CAD', label: 'Canadian Dollar' },
-  { symbol: 'A$', code: 'AUD', label: 'Australian Dollar' },
-  { symbol: 'zł', code: 'PLN', label: 'Polish Złoty' },
-  { symbol: 'kr', code: 'SEK', label: 'Krona / Krone' },
-  { symbol: '₹', code: 'INR', label: 'Indian Rupee' },
-  { symbol: '₴', code: 'UAH', label: 'Ukrainian Hryvnia' },
-  { symbol: '₺', code: 'TRY', label: 'Turkish Lira' },
-  { symbol: 'R$', code: 'BRL', label: 'Brazilian Real' },
-  { symbol: '₩', code: 'KRW', label: 'South Korean Won' },
-] as const;
-
-export const VALIDATION_LIMITS = {
-  // ...existing limits unchanged...
-  CURRENCY_SYMBOL_MIN_LENGTH: 1,
-  CURRENCY_SYMBOL_MAX_LENGTH: 5,
-  CURRENCY_SYMBOL_PATTERN: /^[^\s\u0000-\u001F\u007F-\u009F0-9+<>"'`\\-]{1,5}$/,
-  MAX_AMOUNT: 1_000_000_000, // renamed from MAX_EUR_AMOUNT
-  // ...existing sync limits unchanged...
-} as const;
-```
-
-Update `UserProfile`:
-```ts
-export interface UserProfile {
-  uid: string;
-  email: string;
-  displayName: string;
-  role: UserRole;
-  status: ApprovalStatus;
-  familyId: string;
-  currencySymbol: string;
-  hasPassword: boolean;
-  hasGoogle: boolean;
-  createdAt: string;
-  updatedAt: string;
+export interface AuthProvidersResponse {
+  googleEnabled: boolean;
 }
 ```
 
-### 4.2 Formatting & Currency Utilities (`src/utils/formatters.ts`)
-
+### 5.2 Frontend API Client (`src/api.ts`)
 ```ts
-const decimalFormatter = new Intl.NumberFormat('en-IE', {
-  style: 'decimal',
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
-});
-
-const compactDecimalFormatter = new Intl.NumberFormat('en-IE', {
-  style: 'decimal',
-  notation: 'compact',
-  maximumFractionDigits: 1,
-});
-
-export function isValidCurrencySymbol(value: unknown): value is string {
-  if (typeof value !== 'string') return false;
-  const trimmed = value.trim();
-  if (trimmed !== value) return false;
-  const codePointLen = Array.from(trimmed).length;
-  return (
-    codePointLen >= VALIDATION_LIMITS.CURRENCY_SYMBOL_MIN_LENGTH &&
-    codePointLen <= VALIDATION_LIMITS.CURRENCY_SYMBOL_MAX_LENGTH &&
-    VALIDATION_LIMITS.CURRENCY_SYMBOL_PATTERN.test(trimmed)
-  );
-}
-
-export function normalizeCurrencySymbol(symbol?: string | null): string {
-  if (typeof symbol !== 'string') return DEFAULT_CURRENCY_SYMBOL;
-  const trimmed = symbol.trim();
-  return isValidCurrencySymbol(trimmed) ? trimmed : DEFAULT_CURRENCY_SYMBOL;
-}
-
-function getCurrencyPrefix(symbol?: string | null): string {
-  const safeSymbol = normalizeCurrencySymbol(symbol);
-  // Add a narrow space after letter-ending symbols (e.g. "CHF 1,234.50", "zł 50.00")
-  // Keep tight prefix for glyph symbols (e.g. "€1,234.50", "$1,234.50", "CA$50.00")
-  return /\p{L}$/u.test(safeSymbol) ? `${safeSymbol} ` : safeSymbol;
-}
-
-export function roundAmount(value: number): number {
-  const rounded = Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
-  return Object.is(rounded, -0) ? 0 : rounded;
-}
-
-export function formatCurrency(
-  amount: number,
-  currencySymbol: string = DEFAULT_CURRENCY_SYMBOL,
-  showPlusSign = false
-): string {
-  const safe = roundAmount(amount);
-  const prefix = getCurrencyPrefix(currencySymbol);
-  const formattedAbs = `${prefix}${decimalFormatter.format(Math.abs(safe))}`;
-  if (safe < 0) {
-    return `-${formattedAbs}`;
-  }
-  if (showPlusSign && safe > 0) {
-    return `+${formattedAbs}`;
-  }
-  return formattedAbs;
-}
-
-export function formatCompactCurrency(
-  amount: number,
-  currencySymbol: string = DEFAULT_CURRENCY_SYMBOL
-): string {
-  const safe = Number.isFinite(amount) ? (Object.is(amount, -0) ? 0 : amount) : 0;
-  const prefix = getCurrencyPrefix(currencySymbol);
-  const formattedAbs = `${prefix}${compactDecimalFormatter.format(Math.abs(safe))}`;
-  return safe < 0 ? `-${formattedAbs}` : formattedAbs;
-}
+getAuthProviders: () => request<AuthProvidersResponse>('/api/auth/providers'),
 ```
 
-**Formatted Output Examples:**
-| Call | Output |
+### 5.3 Pure Frontend Utilities (`src/utils/welcomeGate.ts`)
+```ts
+export const AUTH_ERROR_MESSAGES: Record<string, string> = {
+  google_not_configured: 'Google Sign-In is not enabled on this server yet.',
+  google_access_denied: 'Google Sign-In was cancelled. You can try again or use email and password.',
+  invalid_oauth_state: 'Google Sign-In session expired or was invalid. Please try again.',
+  google_token_exchange_failed: 'Could not complete Google Sign-In. Please try again.',
+  google_missing_token: 'Google Sign-In did not return an access token.',
+  google_userinfo_failed: 'Could not verify your Google profile. Please try again.',
+  google_unverified_email: 'Your Google account email must be verified to sign in.',
+  google_account_conflict:
+    'This email is already linked to a different Google account. Sign in with your email and password or contact the administrator.',
+};
+
+export function getAuthErrorMessage(code: string): string;
+
+export function buildGoogleAuthUrl(params: {
+  mode: AuthMode;
+  inviteCode?: string | null;
+  currencySymbol?: string | null;
+}): string;
+// Produces `/api/auth/google?mode=signin|signup[&invite=CODE][&currency=SYMBOL]`
+// Omits empty/whitespace inviteCode or currencySymbol; always encodes query params via URLSearchParams.
+
+export interface OAuthReturnParams {
+  errorCode: string | null;
+  errorMessage: string | null;
+  authMode: AuthMode;
+  cleanedSearch: string;
+}
+
+export function parseOAuthReturnParams(search: string): OAuthReturnParams;
+// Extracts `auth_error` and `auth_mode` ('signin' | 'signup', defaulting to 'signin'),
+// strips ONLY `auth_error` and `auth_mode` (preserving `invite` and any other params),
+// and returns `cleanedSearch` (e.g., `?invite=ABCD1234` or `""`).
+```
+
+### 5.4 Backend REST Endpoints (`server/app.ts`)
+
+#### `GET /api/auth/providers`
+- **Auth:** Public (unauthenticated allowed).
+- **Response (`200 OK`):** `{ "googleEnabled": boolean }`
+- Returns `true` if and only if both `process.env.GOOGLE_CLIENT_ID?.trim()` and `process.env.GOOGLE_CLIENT_SECRET?.trim()` are non-empty. Never leaks client ID, secret, or internal server URLs.
+
+#### `GET /api/auth/google`
+- **Auth:** Public (browser top-level navigation).
+- **Query Params (all optional, strictly sanitized):**
+  - `mode`: `'signin' | 'signup'` (defaults to `'signin'`).
+  - `invite`: trimmed uppercase string matching `VALIDATION_LIMITS.ID_PATTERN` and `length <= VALIDATION_LIMITS.FAMILY_ID_MAX_LENGTH` (otherwise `''`).
+  - `currency`: validated via `validateCurrencySymbol`; invalid or omitted falls back to `DEFAULT_CURRENCY_SYMBOL`.
+- **When Google OAuth is NOT configured:**
+  - If the client accepts HTML (`req.accepts(['html', 'json']) === 'html'`): `302 Found` redirect to `/?auth_error=google_not_configured[&auth_mode=signup][&invite=CODE]`.
+  - Otherwise (API/JSON caller): `501 Not Implemented` with `{ "error": "Google Sign-In is not configured on this server." }`.
+- **When Google OAuth IS configured:**
+  - Generates 24-byte random `nonce` (`base64url`) and PKCE pair (`codeVerifier` = 32 random bytes `base64url`; `codeChallenge` = `SHA-256(codeVerifier)` `base64url`).
+  - Stores JSON `{ nonce, codeVerifier, invite, mode, currencySymbol }` in `HttpOnly`, `SameSite=Lax`, `Secure` (under HTTPS), 10-minute `patrimoine_oauth_state` cookie.
+  - Redirects (`302`) to `https://accounts.google.com/o/oauth2/v2/auth` with:
+    - `client_id`
+    - `redirect_uri = ${getPublicAppUrl(req)}/api/auth/google/callback`
+    - `response_type = 'code'`
+    - `scope = 'openid email profile'`
+    - `state = nonce`
+    - `code_challenge = codeChallenge`
+    - `code_challenge_method = 'S256'`
+    - `prompt = 'select_account'`
+
+#### `GET /api/auth/google/callback`
+- **Auth:** Public (OAuth redirect target from Google).
+- **Cookie cleanup:** Always clears `patrimoine_oauth_state` immediately upon reading it (single-use).
+- **Error redirect helper:** Only redirects to relative path `/` with strictly sanitized query parameters (`auth_error`, optional `auth_mode`, optional `invite`). Never accepts client-supplied redirect targets.
+- **Step-by-step flow:**
+  1. If unconfigured -> redirect `/?auth_error=google_not_configured`.
+  2. Parse `patrimoine_oauth_state` cookie (`nonce`, `codeVerifier`, `invite`, `mode`, `currencySymbol`).
+  3. If `req.query.error` is present (e.g. `access_denied`):
+     - Verify `state` matches cookie nonce (if valid) and redirect `/?auth_error=google_access_denied[&auth_mode=...][&invite=...]`. If state is missing/invalid, redirect `invalid_oauth_state`.
+  4. Validate `code`, `returnedState`, `parsedState?.nonce`, `parsedState?.codeVerifier`, and constant-time equality `safeEqualStrings(parsedState.nonce, returnedState)`. On failure -> redirect `invalid_oauth_state`.
+  5. Exchange authorization code via `POST https://oauth2.googleapis.com/token` (10s timeout via `AbortSignal.timeout(10_000)`, wrapped in `try/catch`) including `code`, `client_id`, `client_secret`, `redirect_uri`, `grant_type=authorization_code`, and **`code_verifier: parsedState.codeVerifier`**.
+     - Network error or non-2xx -> redirect `google_token_exchange_failed`.
+     - Missing `access_token` -> redirect `google_missing_token`.
+  6. Fetch user profile via `GET https://openidconnect.googleapis.com/v1/userinfo` with `Authorization: Bearer <access_token>` (10s timeout, wrapped in `try/catch`).
+     - Network error or non-2xx -> redirect `google_userinfo_failed`.
+  7. Strictly validate OIDC claims:
+     - `typeof info.sub === 'string' && info.sub.trim().length > 0`
+     - `typeof info.email === 'string'`
+     - `info.email_verified === true` (strict boolean `true`)
+     - `normalizedEmail = info.email.trim().toLowerCase()` matches `VALIDATION_LIMITS.EMAIL_PATTERN` and `<= VALIDATION_LIMITS.EMAIL_MAX_LENGTH`.
+     - On failure -> redirect `google_unverified_email`.
+  8. Transactional login / linking / sign-up inside `withTransaction(pool, ...)`:
+     - **Path A (Returning Google User):** `SELECT * FROM users WHERE google_sub = $1 FOR UPDATE`. If found -> create session and return.
+     - **Path B (Existing Email User Linking):** `SELECT * FROM users WHERE LOWER(email) = $1 FOR UPDATE`. If found:
+       - If `row.google_sub === null`: `UPDATE users SET google_sub = $1, updated_at = NOW() WHERE uid = $2`, create session and return.
+       - If `row.google_sub !== info.sub`: abort and redirect `google_account_conflict` (never overwrite another Google identity).
+     - **Path C (New User Sign-Up):**
+       - Call `shouldBootstrapAdmin(client)` (acquires `pg_advisory_xact_lock(72839104)`).
+       - Re-check `google_sub` and `LOWER(email)` under the advisory lock to make simultaneous duplicate callbacks race-free (if now found, follow Path A/B).
+       - Otherwise insert new user (`role = isAdminBootstrap ? 'admin' : 'user'`, `status = isAdminBootstrap ? 'approved' : 'pending'`, `password_hash = NULL`, `google_sub = info.sub`, `display_name`, `currency_symbol = safeCurrencySymbol`) and create session.
+  9. Set `HttpOnly` session cookie (`setSessionCookie(req, res, sessionToken)`) and redirect `302` to `/` (or `/?invite=<encodedInvite>` if `parsedState.invite` is present).
+
+### 5.5 Testability Hook (`server/app.ts`)
+```ts
+export interface CreateAppOptions {
+  staticDir?: string;
+  oauthFetch?: typeof fetch;
+}
+```
+Defaults to `globalThis.fetch` in production; allows deterministic end-to-end Google OAuth integration testing in `server/app.test.ts` without touching live external Google servers or mutating global `fetch`.
+
+---
+
+## 6. Frontend UX & Visual Specification
+
+### 6.1 Shared Component (`src/components/GoogleAuthButton.tsx`)
+- Renders across **all three auth surfaces** (`WelcomeEntryScreen`, `AuthModal`, `AuthScreen`) and **both modes** (`Sign In` and `Create Account`).
+- **Placement:** Rendered **above** the email/password form on `WelcomeEntryScreen`, `AuthModal`, and `AuthScreen`, followed by a subtle horizontal divider (`or continue with email`).
+- **Mode-Aware Button Copy:**
+  - `mode === 'signin'`: **`Sign in with Google`** (when redirecting: `Redirecting to Google...`)
+  - `mode === 'signup'`: **`Sign up with Google`** (when redirecting: `Redirecting to Google...`)
+- **Visual Design (Warm Editorial Palette):**
+  - Full-width button with official 4-color Google `"G"` SVG (`16×16`).
+  - Configured (`googleEnabled === true`): `bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium` (`rounded-lg` on `WelcomeEntryScreen`, sharp editorial borders on `AuthModal`/`AuthScreen`).
+  - Loading providers (`providersLoading === true`): rendered visibly in disabled neutral state (`opacity-60 cursor-wait`) to prevent layout jump.
+  - Unconfigured (`!providersLoading && !googleEnabled`): rendered visibly as `disabled` with muted warm styling (`bg-[#FAF8F5] border border-[#E5E0D8] text-[#57534E] opacity-75 cursor-not-allowed`) and `aria-describedby` linked to a calm inline caption directly below:
+    > `Google Sign-In is not configured on this server yet.`
+- **Redirecting Lock:** Clicking an enabled Google button immediately invokes `onRedirectStart()` so all form inputs, submit buttons, mode toggles, guest CTA, and modal close controls (`Escape`/backdrop/X) lock during browser navigation.
+- **Accessibility:** Semantic `<button type="button">`, `aria-hidden="true"` on the SVG icon, `aria-describedby` linking to the unconfigured caption when disabled, and `role="alert"` on all returned OAuth error banners.
+
+### 6.2 Post-OAuth User Journeys
+1. **First User on Fresh Server (`Sign up with Google` or `Sign in with Google`):**
+   - Server bootstraps `role = 'admin', status = 'approved'`.
+   - Browser returns to `/`, `bootstrapSession()` loads `user`, automatically syncs any local Guest Mode data (`POST /api/sync/guest-data`), and enters the Dashboard.
+2. **Subsequent New User (`Sign up with Google`):**
+   - Server creates `role = 'user', status = 'pending'`.
+   - Browser returns to `/`, `App.tsx` routes to `ApprovalGateScreen` while preserving any local Guest Mode data untouched until Admin approval.
+3. **Returning Approved User (`Sign in with Google`):**
+   - Server matches `google_sub` (or links matching verified email if `google_sub IS NULL`).
+   - Browser returns to `/`, syncs any local Guest Mode data automatically, and opens Dashboard (or Family Space if `?invite=CODE` was preserved and user has no family yet).
+4. **OAuth Error / User Cancellation:**
+   - Browser returns to `/?auth_error=<code>&auth_mode=<signin|signup>[&invite=CODE]`.
+   - `App.tsx` strips `auth_error` and `auth_mode` from the address bar via `history.replaceState` (preserving `invite`), and displays the localized error inline on `WelcomeEntryScreen` (or inside `AuthModal` when in Guest Dashboard) on the exact `Sign In` / `Create Account` tab the user started from.
+
+---
+
+## 7. Security & Concurrency Rules
+
+1. **PKCE (`S256`) + CSRF `state`:** Every OAuth round-trip binds a 192-bit random `state` nonce and a 256-bit PKCE `code_verifier` inside an `HttpOnly`, `SameSite=Lax`, 10-minute cookie (`Secure` when `req.secure` or first `X-Forwarded-Proto` hop is `https`), verified with `crypto.timingSafeEqual` and cleared immediately on callback.
+2. **Verified Email Requirement:** Strictly requires `info.email_verified === true` (boolean) and valid email format before linking or creating any user.
+3. **Account Takeover / Conflict Prevention:** Email-based linking only populates `google_sub` when `google_sub IS NULL`. If the email already belongs to a different `google_sub`, callback fails closed with `google_account_conflict`.
+4. **Admin Bootstrap & Approval Gate Invariant:** Only the very first user in `users` becomes an approved Admin (serialized via `pg_advisory_xact_lock(72839104)`). All subsequent Google sign-ups start `status = 'pending'`, and financial APIs remain blocked with `403 Forbidden` until approved.
+5. **Deadlock & Race-Free Concurrency:** Existing-user lookups use `FOR UPDATE`; new-user creation acquires advisory lock `72839104` only when no row locks are held, then re-checks `google_sub` and `LOWER(email)` before `INSERT` to prevent concurrent double-callback unique violations (`23505`).
+6. **No Open Redirects & No Secret Leakage:** Callback redirects exclusively to `/` with allowlisted error codes and validated `auth_mode`/`invite`. `GET /api/auth/providers` exposes only `{ googleEnabled: boolean }`. Startup logs never print `GOOGLE_CLIENT_ID` or `GOOGLE_CLIENT_SECRET`.
+7. **Reverse Proxy URL Accuracy:** `getPublicAppUrl(req)` prefers trimmed `APP_URL` (with trailing slashes stripped); otherwise uses the first comma-delimited value of `X-Forwarded-Proto` and `X-Forwarded-Host` (falling back to `req.protocol` and `Host`), ensuring accurate redirect URIs behind Caddy or Nginx.
+
+---
+
+## 8. Edge Cases & Error Handling
+
+| Scenario | Expected Behavior |
 | --- | --- |
-| `formatCurrency(1234.5)` | `€1,234.50` |
-| `formatCurrency(50, '€', true)` | `+€50.00` |
-| `formatCurrency(-50, '€', true)` | `-€50.00` |
-| `formatCurrency(0, '€', true)` | `€0.00` |
-| `formatCurrency(1234.5, '$')` | `$1,234.50` |
-| `formatCurrency(-50, '$', true)` | `-$50.00` |
-| `formatCurrency(1234.5, 'CHF')` | `CHF 1,234.50` |
-| `formatCurrency(-50, 'CHF', true)` | `-CHF 50.00` |
-| `formatCurrency(100, 'zł')` | `zł 100.00` |
-| `formatCompactCurrency(-12500, '$')` | `-$12.5K` |
-| `formatCompactCurrency(12500, 'CHF')` | `CHF 12.5K` |
-
-### 4.3 REST API Endpoints (`server/app.ts`)
-
-#### `PATCH /api/user/preferences`
-- **Auth & CSRF**: `withAuth(...)` (any authenticated user; returns `401` if unauthenticated). Requires `X-Requested-With: fetch` (returns `403` if missing).
-- **Request JSON**:
-  ```json
-  { "currencySymbol": "$" }
-  ```
-- **Validation**:
-  - Trims `req.body?.currencySymbol`.
-  - Validates `codePointLen` between `1` and `5` and matches `VALIDATION_LIMITS.CURRENCY_SYMBOL_PATTERN`.
-  - On invalid input: `400 { "error": "Currency symbol must be 1–5 valid non-numeric characters (e.g. €, $, £, CHF)." }`.
-- **Database Update**:
-  ```sql
-  UPDATE users
-     SET currency_symbol = $1,
-         updated_at = NOW()
-   WHERE uid = $2
-   RETURNING *
-  ```
-- **Response `200 OK`**:
-  ```json
-  { "user": { /* full UserProfile including updated currencySymbol */ } }
-  ```
-
-#### `POST /api/auth/register` (Backward-Compatible Enhancement)
-- **Optional field**: `currencySymbol?: string`.
-- If omitted or `undefined`, defaults to `'€'` (DB default).
-- If provided, trimmed and validated with the exact same `validateCurrencySymbol` helper (`400` if invalid) and inserted into `users.currency_symbol`.
-- Allows a Guest Mode user who already selected `$` (or another symbol) to carry that preference directly into their newly created account.
-
-#### Existing Endpoints Returning `UserProfile`
-Because `mapUserRow` maps `currencySymbol: row.currency_symbol || DEFAULT_CURRENCY_SYMBOL`, all existing user-returning routes (`GET /api/auth/me`, `POST /api/auth/login`, `GET /api/state`, `PATCH /api/user/profile`, `PATCH /api/user/email`, `PATCH /api/user/password`, `PATCH /api/admin/users/:uid`) automatically include `currencySymbol`.
-
-### 4.4 Frontend API Client (`src/api.ts`)
-```ts
-register: (data: {
-  email: string;
-  password: string;
-  displayName: string;
-  currencySymbol?: string;
-}) =>
-  request<{ user: UserProfile }>('/api/auth/register', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  }),
-
-updatePreferences: (data: { currencySymbol: string }) =>
-  request<{ user: UserProfile }>('/api/user/preferences', {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  }),
-```
-
-### 4.5 Guest Mode Currency Storage (`src/repositories/localStorageRepository.ts`)
-- Storage key: `GUEST_CURRENCY_STORAGE_KEY = 'fintrack_currency_symbol_v1'` (defined in `src/repositories/financeRepository.ts`).
-- Methods on `LocalStorageRepository`:
-  - `getCurrencySymbol(): string` — returns current validated in-memory/localStorage symbol (default `'€'`).
-  - `setCurrencySymbol(symbol: string): string` — trims & validates via `isValidCurrencySymbol` (throws descriptive `Error` on invalid input), persists to `localStorage` if available (falls back cleanly to in-memory if storage is degraded), and returns the saved symbol.
-  - `reloadFromStorage()` — also reloads `GUEST_CURRENCY_STORAGE_KEY` so cross-tab `storage` events synchronize Guest Mode currency immediately across tabs.
-  - `clearGuestData()` — clears `GUEST_STORAGE_KEY` (accounts/entries) while **preserving** the user's display currency preference in `GUEST_CURRENCY_STORAGE_KEY`.
+| `GOOGLE_CLIENT_ID` or `GOOGLE_CLIENT_SECRET` missing or whitespace-only | `GET /api/auth/providers` returns `{ googleEnabled: false }`. UI displays disabled Google button + helper caption. Direct HTML hit to `/api/auth/google` redirects to `/?auth_error=google_not_configured`; JSON client receives `501`. |
+| User clicks Cancel on Google consent screen (`?error=access_denied`) | Callback clears state cookie and redirects to `/?auth_error=google_access_denied&auth_mode=...`. UI displays friendly cancellation alert on the original tab. |
+| Missing, expired, or tampered `state` cookie | Callback clears state cookie and redirects to `/?auth_error=invalid_oauth_state`. No token exchange attempted. |
+| Google token endpoint or userinfo endpoint returns 4xx/5xx or times out (>10s) | Caught cleanly; redirects to `/?auth_error=google_token_exchange_failed` or `google_userinfo_failed`. Never renders raw `500` JSON. |
+| Google returns `email_verified: false` (or non-boolean) | Rejects with `/?auth_error=google_unverified_email`. No user created, no account linked, no session issued. |
+| Existing email/password user signs in with Google (same verified email, `google_sub IS NULL`) | Links `google_sub`, preserves `password_hash`, `role`, `status`, and `currency_symbol`, signs user in (`hasGoogle: true, hasPassword: true`). |
+| Existing email user already linked to a different `google_sub` | Rejects with `/?auth_error=google_account_conflict`. Existing `google_sub` is not overwritten; no session issued. |
+| Returning Google user changes ledger email in User Panel, then signs in with Google again | Matched by `google_sub` (Path A) — signs in seamlessly without creating a duplicate account. |
+| Guest user with custom currency (`$`) signs up with Google | `currency=$` stored in state cookie, validated server-side, saved to new user's `currency_symbol`. Ignored for existing users. |
+| Guest user with local `localStorage` accounts signs in with Google | Approved user auto-syncs local records via `POST /api/sync/guest-data`; pending user keeps local records safely preserved until approved. |
+| Family invite `?invite=CODE` active when clicking Google | `invite` preserved across OAuth state cookie -> callback redirect `/?invite=CODE` -> Family tab opens post-approval. |
 
 ---
 
-## 5. UI/UX Design & Copy Audit
+## 9. Server & Google Cloud Console Setup Runbook (for `DEPLOYMENT.md`)
 
-### 5.1 Currency Settings UI (`src/components/CurrencySettings.tsx`)
-Preserve the exact warm editorial aesthetic (`#FAF8F5` canvas, `#FFFFFF` cards, `#E5E0D8` borders, `#0F5338` forest green active/primary accent, `#18181B` ink, `#57534E` secondary ink, `Fraunces` headings, `JetBrains Mono` / `tabular-nums` previews).
+Because Google OAuth 2.0 requires credentials bound to the deployment domain, the server administrator enables live Google Sign-In/Sign-Up with the following one-time steps:
 
-1. **`CurrencySettingsCard`** (embedded in both `UserPanelSection` and `GuestUserPanelSection`):
-   - Heading: `Display Currency` with `Coins` icon + right-aligned current symbol badge.
-   - Subtitle: `Choose the currency symbol shown before amounts across FinTrack. Display only — existing balances are not converted.`
-   - **Curated Preset Grid** (`grid-cols-2 sm:grid-cols-4 md:grid-cols-7 gap-2`): each button renders the symbol in bold `font-mono` and 3-letter code underneath (`€ EUR`, `$ USD`, `£ GBP`, `CHF`, `¥ JPY`, etc.). Selected state uses `bg-[#0F5338] text-white border-[#0F5338]`.
-   - **Custom Symbol Input Row**:
-     - Text input (`id="currency-symbol-input"`, `maxLength={5}`, `placeholder="e.g. ₪, ฿, CZK"`) synced with preset clicks and editable directly for any custom currency symbol.
-     - **Live Format Preview Box** (`bg-[#FAF8F5] border border-[#E5E0D8]`): displays `formatCurrency(1234.56, previewSymbol)`, `formatCurrency(50, previewSymbol, true)`, and `formatCurrency(-25, previewSymbol, true)` in `font-mono tabular-nums`.
-   - **Action Row**: `Save Currency` button (disabled while submitting or when trimmed value equals saved `currencySymbol` or is invalid) + inline `role="alert"` error box.
-   - **Background Refresh Preservation**: Tracks `lastSyncedSymbolRef` (same pattern as `displayName` in `UserPanelSection`) so background `/api/state` refreshes never wipe an unsaved custom draft.
-
-2. **`CurrencyModal`** (opened from compact Currency button in the workspace toolbar in `src/App.tsx`):
-   - Trigger button in workspace toolbar (next to `New Account` and `Transfer`): displays `Coins` icon + `Currency: {activeCurrencySymbol}` in `bg-[#FAF8F5] border border-[#E5E0D8] hover:bg-[#F3F0EA]`.
-   - Modal obeys all `AGENTS.md` modal invariants: `role="dialog"`, `aria-modal="true"`, `aria-labelledby="currency-modal-title"`, `Escape` & backdrop dismissal when idle, inline error display, no input wipe on background refresh.
-   - Reuses the same preset grid + custom symbol input + live preview + Save button.
-
-### 5.2 Modal Amount Input Prefix Fix (`src/components/AccountAndEntryModals.tsx`)
-Replace fixed `absolute left-3` + `pl-8` (which collides with multi-character symbols like `CHF` or `CA$`) in `AccountModal`, `EntryModal`, and `TransferModal` with a flex prefix wrapper:
-```tsx
-<div className="flex items-center bg-[#FAF8F5] border border-[#E5E0D8] focus-within:border-[#0F5338]">
-  <span className="font-mono text-sm text-[#57534E] pl-3 pr-1.5 select-none shrink-0">
-    {currencySymbol}
-  </span>
-  <input
-    type="number"
-    step="0.01"
-    className="w-full py-2 pr-3 bg-transparent text-sm font-mono tabular-nums text-[#18181B] focus:outline-none"
-    ...
-  />
-</div>
-```
-
-### 5.3 Exhaustive Branding & "EUR" Removal Checklist
-| File | Old Copy | New Copy |
-| --- | --- | --- |
-| `index.html` | `Patrimoine EUR — Personal & Family Finance Tracker` | `FinTrack — Personal & Family Finance Tracker` |
-| `index.html` | `Self-hosted European personal and family wealth ledger with EUR accounts...` | `Self-hosted personal and family wealth ledger with customizable currency display...` |
-| `src/App.tsx` | `Patrimoine EUR` (loading, header, footer) | `FinTrack` |
-| `src/App.tsx` | `Patrimoine EUR · Personal & Family Wealth Ledger (EUR €)` | `FinTrack · Personal & Family Wealth Ledger` |
-| `src/App.tsx` | `+ Log EUR Entry` / `Transfer EUR` | `+ Log Entry` / `Transfer` |
-| `src/App.tsx` | `Personal Net Balance (EUR)` / `Family Shared Balance (EUR)` / `Combined Total Balance (EUR)` | `Personal Net Balance` / `Family Shared Balance` / `Combined Total Balance` |
-| `src/App.tsx` | `Bank Accounts (EUR)` / `Cash Savings (EUR)` / `Savings Vaults (EUR)` | `Bank Accounts` / `Cash Savings` / `Savings Vaults` |
-| `src/App.tsx` | `Account Breakdown · EUR (€)` | `Account Breakdown` |
-| `src/App.tsx` | `No EUR accounts exist in this view yet.` / `Create First EUR Account` | `No accounts exist in this view yet.` / `Create First Account` |
-| `src/App.tsx` | `Chronological EUR Movements` / `Log First EUR Entry` / `EUR Deposit` / `EUR Withdrawal` | `Chronological Movements` / `Log First Entry` / `Deposit` / `Withdrawal` |
-| `src/App.tsx` | `Personal & Shared Family Accounts · EUR (€)` / `Managed EUR Accounts` / `Current Balance (EUR)` | `Personal & Shared Family Accounts` / `Managed Accounts` / `Current Balance` |
-| `src/App.tsx` | `EUR Ledger Entries` / `Amount (EUR)` | `Ledger Entries` / `Amount` |
-| `src/App.tsx` | `Created EUR account "..."` | `Created account "..."` |
-| `src/components/AccountAndEntryModals.tsx` | `Create EUR Account` / `Edit EUR Account` / `Opening Balance (EUR €)` | `Create Account` / `Edit Account` / `Opening Balance` |
-| `src/components/AccountAndEntryModals.tsx` | `Log Ledger Entry (EUR)` / `Edit Ledger Entry (EUR)` / `Set New Account Balance (EUR)` | `Log Ledger Entry` / `Edit Ledger Entry` / `Set New Account Balance` |
-| `src/components/AccountAndEntryModals.tsx` | `Amount (EUR €)` / `New Total Balance (EUR €)` / `Transfer Amount (EUR €)` | `Amount` / `New Total Balance` / `Transfer Amount` |
-| `src/components/AccountAndEntryModals.tsx` | `Transfer EUR Between Accounts` / `Execute EUR Transfer` | `Transfer Between Accounts` / `Execute Transfer` |
-| `src/components/AccountAndEntryModals.tsx` | `€0.00 · No change` & hardcoded `€` prefix spans | `{formatCurrency(0, currencySymbol)} · No change` & `{currencySymbol}` |
-| `src/components/AccountAndEntryModals.tsx` | Validation errors mentioning `EUR` / `€0.00` | Currency-agnostic messages / dynamic `${formatCurrency(0, currencySymbol)}` |
-| `src/components/AnalyticsCharts.tsx` | `Historical Valuation (EUR)` / `Net Gain (+ EUR)` / `Net Loss (- EUR)` | `Historical Valuation` / `Net Gain (+)` / `Net Loss (-)` |
-| `src/components/AuthAndApprovalGate.tsx` | `Patrimoine EUR` / `EUR (€)` / `European Wealth` / `Euro ledger` / `EUR dashboard` | `FinTrack` / currency-agnostic copy / `FinTrack dashboard` |
-| `src/components/WelcomeEntryScreen.tsx` | `Patrimoine EUR` | `FinTrack` |
-| `src/components/FamilyAndAdminViews.tsx` | `shared EUR accounts` / `e.g. EUR7K9M2` | `shared family accounts` / `e.g. FAM7K9M2` |
-| `src/components/GuestModeViews.tsx` | `collaborative EUR accounts` / `personal EUR accounts` / `(EUR €)` / `personal EUR ledger` | `collaborative family accounts` / `personal accounts` / clean headings / `personal ledger` |
-| `src/components/UserPanelSection.tsx` | `Personal EUR accounts` | `Personal accounts` |
-| `server/app.ts` & `src/repositories/localStorageRepository.ts` | `EUR amount...` / `greater than €0.00` / `permitted EUR bounds` | `Amount...` / `greater than 0` / `permitted bounds` |
-| `server/index.ts` | `Patrimoine EUR server` | `FinTrack server` |
+1. **Google Cloud Console → APIs & Services → OAuth consent screen**
+   - Choose **External** (or Internal for Google Workspace), enter app name (`FinTrack`), support email, and developer contact email.
+   - Add scopes: `openid`, `.../auth/userinfo.email`, `.../auth/userinfo.profile`.
+   - Publish the app (or add allowed test users while in Testing mode).
+2. **Google Cloud Console → APIs & Services → Credentials → Create Credentials → OAuth client ID**
+   - Application type: **Web application**.
+   - **Authorized JavaScript origins:**
+     - Production: `https://finance.example.com` (e.g. `https://finance.dzmitry-butramyou.com`)
+     - Local dev (optional): `http://localhost:3000`
+   - **Authorized redirect URIs:**
+     - Production: `https://finance.example.com/api/auth/google/callback`
+     - Local dev (optional): `http://localhost:3000/api/auth/google/callback`
+3. **Update `/var/www/patrimoine-eur/.env` (`chmod 600`):**
+   ```env
+   APP_URL="https://finance.example.com"
+   GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+   GOOGLE_CLIENT_SECRET="your-client-secret"
+   ```
+4. **Restart and verify:**
+   ```bash
+   sudo systemctl restart patrimoine-eur
+   journalctl -u patrimoine-eur -n 20 --no-pager
+   # Expect: Google OAuth: enabled (callback https://finance.example.com/api/auth/google/callback)
+   ```
 
 ---
 
-## 6. Security & Concurrency Rules
+## 10. Testing & Acceptance Criteria
 
-- **Auth & CSRF**: `PATCH /api/user/preferences` requires a valid `HttpOnly` session cookie (`withAuth`) and `X-Requested-With: fetch` CSRF header.
-- **Validation Parity**: `CURRENCY_SYMBOL_PATTERN` + code-point length (`1..5`) are enforced identically on frontend (`isValidCurrencySymbol`), backend (`validateCurrencySymbol`), and PostgreSQL (`chk_users_currency_symbol`).
-- **XSS / Injection Defense**: React auto-escapes JSX text; additionally, `<`, `>`, `"`, `'`, `` ` ``, `\`, control characters, whitespace, digits, `+`, and `-` are rejected at both API and DB layers.
-- **User Isolation**: `PATCH /api/user/preferences` strictly updates `WHERE uid = req.authUser.uid` — a user can never modify another user's currency preference.
-- **No Unintended Session Churn**: Changing display currency does NOT rotate sessions (unlike email/password changes).
-- **Locking**: Single-row `UPDATE users SET currency_symbol = $1, updated_at = NOW() WHERE uid = $2 RETURNING *` is atomic in PostgreSQL without multi-row lock ordering concerns.
+### 10.1 Unit Tests (`src/utils/welcomeGate.test.ts` — `npm run test:unit`)
+- `getAuthErrorMessage`: returns exact friendly copy for all 8 error codes (`google_not_configured`, `google_access_denied`, `invalid_oauth_state`, `google_token_exchange_failed`, `google_missing_token`, `google_userinfo_failed`, `google_unverified_email`, `google_account_conflict`) and fallback copy for unknown codes.
+- `buildGoogleAuthUrl`: constructs `/api/auth/google?mode=signin`, `/api/auth/google?mode=signup`, appends encoded `invite` and `currency` when provided, omits blank/null params.
+- `parseOAuthReturnParams`: extracts `auth_error` and `auth_mode` (`signin` / `signup`), defaults invalid `auth_mode` to `'signin'`, strips `auth_error` & `auth_mode` while preserving `?invite=CODE` and other query params.
 
----
+### 10.2 PostgreSQL API Integration Tests (`server/app.test.ts` — `npm run test:api`)
+Add a dedicated test block `"Google OAuth 2.0: providers, PKCE S256, sign-up, login, linking, conflict & error handling"`:
+1. **Unconfigured & whitespace env vars:**
+   - Unset or whitespace-only `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` -> `GET /api/auth/providers` returns `{ googleEnabled: false }`.
+   - `GET /api/auth/google` with `Accept: text/html` -> `302` redirect to `/?auth_error=google_not_configured` (preserving `auth_mode=signup` & `invite`).
+   - `GET /api/auth/google` with `Accept: application/json` -> `501` JSON error.
+2. **Authorization redirect & PKCE (`S256`):**
+   - Configured env vars -> `GET /api/auth/providers` returns `{ googleEnabled: true }`.
+   - `GET /api/auth/google?mode=signup&invite=FAM12345&currency=$` -> `302` to `accounts.google.com/o/oauth2/v2/auth` containing `client_id`, `redirect_uri`, `response_type=code`, `scope=openid email profile`, `state`, `prompt=select_account`, `code_challenge`, `code_challenge_method=S256`, and `HttpOnly` `patrimoine_oauth_state` cookie.
+   - Multi-proxy `X-Forwarded-Proto: https, http` + `X-Forwarded-Host: finance.example.com, internal` resolves `https://finance.example.com/api/auth/google/callback` when `APP_URL` is unset.
+3. **First-user Google Sign-Up (Admin Bootstrap + Currency + Invite + PKCE verification):**
+   - Callback validates PKCE `code_verifier` sent in token request matches `SHA-256(code_verifier) === code_challenge`.
+   - Creates first user as `role: 'admin', status: 'approved', hasGoogle: true, hasPassword: false, currencySymbol: '$'`, sets session cookie, clears OAuth state cookie, redirects to `/?invite=FAM12345`.
+4. **Second-user Google Sign-Up (Pending Approval Gate):**
+   - Creates second user as `role: 'user', status: 'pending'`; `/api/state` returns `403`.
+5. **Returning Google Sign-In (`google_sub` match):**
+   - Signing in again with the same `sub` (even if user changed email) logs into the existing user without creating a duplicate row or overwriting `currencySymbol`.
+6. **Existing Email/Password Account Linking & Conflict Protection:**
+   - Email/password user (`google_sub IS NULL`) signs in with Google (matching verified email) -> links `google_sub`, preserves `hasPassword: true`, sets `hasGoogle: true`, issues valid session.
+   - Another Google `sub` claiming the same already-linked email -> redirects `/?auth_error=google_account_conflict`, does NOT overwrite `google_sub`, issues NO session.
+7. **Security & Error Paths:**
+   - Tampered/missing `state` -> `/?auth_error=invalid_oauth_state`, clears cookie.
+   - User cancelled (`?error=access_denied&state=...`) -> `/?auth_error=google_access_denied&auth_mode=signup`.
+   - Unverified email (`email_verified: false` and string `"true"`) -> `/?auth_error=google_unverified_email`, zero users created.
+   - Upstream token failure (HTTP 500 or rejected fetch promise) -> `/?auth_error=google_token_exchange_failed` (never 500 JSON).
+   - Upstream userinfo failure (HTTP 500 or rejected fetch promise) -> `/?auth_error=google_userinfo_failed`.
 
-## 7. Edge Cases & Error Handling
-
-1. **Corrupted/Tampered `localStorage['fintrack_currency_symbol_v1']`**: `getCurrencySymbol()` validates via `isValidCurrencySymbol()` and silently falls back to `'€'`.
-2. **Degraded `localStorage` (`SecurityError` / Private Browsing)**: `LocalStorageRepository.setCurrencySymbol()` updates in-memory state so Guest Mode users can still switch currencies for the active tab without crashing.
-3. **Cross-Tab Updates (Guest Mode)**: `window.addEventListener('storage', ...)` listens to both `GUEST_STORAGE_KEY` and `GUEST_CURRENCY_STORAGE_KEY`, updating `guestCurrencySymbol` immediately in open tabs.
-4. **Switching Between Guest Mode and Authenticated Account**:
-   - Guest picks `$` → registers a new account → `$` is forwarded in `api.register({ ..., currencySymbol })` so the new account opens in `$`.
-   - Guest picks `$` → signs into an existing account saved with `£` → UI switches immediately to `£` (`userProfile.currencySymbol`).
-   - Authenticated user signs out → UI reverts cleanly to the local browser guest preference (or `'€'` default).
-5. **Multi-Character Symbols (`CHF`, `CA$`, `zł`)**:
-   - Letter-ending symbols insert a space (`CHF 1,234.50`, `-zł 50.00`); glyph-ending symbols stay tight (`€1,234.50`, `CA$1,234.50`).
-   - Modal inputs use flex containers so prefixes never overlap numbers.
-   - Recharts Y-axis expands width (`84px`) for multi-char symbols to prevent tick truncation.
-6. **Zero & Negative-Zero Values**: `formatCurrency(-0, '$', true)` returns `'$0.00'` (never `'-$0.00'` or `'+$0.00'`).
-
----
-
-## 8. Testing & Acceptance Criteria
-
-### 8.1 Unit Tests (`npm run test:unit`)
-- **`src/utils/formatters.test.ts`**:
-  - `roundAmount` handles `10.1 + 20.2 === 30.3`, `NaN -> 0`, `-0 -> 0`.
-  - `formatCurrency` formats default `€`, `$`, `£`, `CA$`, `CHF`, `zł` with positive, negative, `showPlusSign`, zero, and `-0` inputs; falls back to `€` on invalid/empty symbols.
-  - `formatCompactCurrency` formats positive/negative compact values with symbol before value (`€12.5K`, `-$12.5K`, `CHF 12.5K`).
-  - `isValidCurrencySymbol` & `normalizeCurrencySymbol` accept all `CURRENCY_PRESETS` and valid 1–5 char custom symbols; reject empty, whitespace-containing, >5 code points, digits, `+`/`-`, HTML/control chars.
-- **`src/repositories/localStorageRepository.test.ts`**:
-  - Defaults to `'€'`; persists valid symbol changes; rejects invalid symbols; survives `clearGuestData()`; syncs across instances via `reloadFromStorage()`; works in-memory under `SecurityError`.
-
-### 8.2 PostgreSQL API Integration Tests (`server/app.test.ts`, run via `npm run test:api`)
-- Re-executing `server/migrations/004_user_currency_preference.sql` directly is idempotent.
-- Newly registered users default to `currencySymbol: '€'` on `POST /api/auth/register`, `GET /api/auth/me`, and `GET /api/state`.
-- Registration with optional `currencySymbol: '$'` persists `'$'`; registration with invalid `currencySymbol: '123'` returns `400`.
-- `PATCH /api/user/preferences`:
-  - Returns `401` when unauthenticated, `403` when missing `X-Requested-With: fetch`.
-  - Updates to preset (`'$'`, `'CHF'`) and valid custom symbol (`'₪'`) and persists across `GET /api/auth/me` and `GET /api/state`.
-  - Rejects empty string, whitespace, >5 chars, digits, `<script>`, `+`/`-` with `400` without mutating DB state.
-  - Updating User A's preference does not affect User B's preference.
-
-### 8.3 Full Build & Verification Gates
-- `npm run lint` (`tsc --noEmit && tsc -p tsconfig.server.json --noEmit`) passes with 0 errors.
-- `npm test` (`test:unit` + `test:api` against PostgreSQL) passes 100%.
-- `npm run build` compiles client (`dist/`) and server (`dist-server/`) cleanly.
-- Browser E2E checks (Desktop + Mobile):
-  1. Page title, Welcome Screen, Dashboard header/footer, Auth Modal, Approval Gate all display **FinTrack** with zero `Patrimoine EUR` or `EUR` leftovers (e.g., `Cash Savings`, `Bank Accounts`, `Savings Vaults`, `Personal Net Balance`).
-  2. Default currency renders as `€` before value everywhere (`€1,234.50`, `-€50.00`).
-  3. Changing currency to `$` and to `CHF` via both the Workspace Toolbar quick button and User Panel updates KPI cards, account rows, ledger table, charts, and modal input prefixes immediately and persists across page reload (both Guest Mode and authenticated PostgreSQL session).
-  4. Multi-character symbols (`CHF`, `CA$`) display cleanly in modals and Recharts axes with zero overlap or clipping.
+### 10.3 Browser E2E Verification & Acceptance Criteria
+- `npm run lint`, `npm test`, and `npm run build` all pass with zero errors.
+- On `WelcomeEntryScreen` (`Sign In` view): **`Sign in with Google`** button is visibly rendered above the email form.
+- Toggling to `Create Account` on `WelcomeEntryScreen`: button label updates to **`Sign up with Google`**.
+- Entering Guest Mode and opening `AuthModal` via `Sign In` -> **`Sign in with Google`** is visible; switching to `Create Account` tab -> **`Sign up with Google`** is visible.
+- When `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` are NOT set: button renders visibly in disabled state with `"Google Sign-In is not configured on this server yet."` helper note (no hidden feature, no broken navigation).
+- When `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` ARE set: clicking `Sign in with Google` / `Sign up with Google` locks controls (`Redirecting to Google...`) and initiates the `/api/auth/google?mode=...` PKCE OAuth redirect.
+- Returning with `/?auth_error=google_access_denied&auth_mode=signup` strips query params from the URL, opens the `Create Account` tab, and shows the inline alert banner cleanly.
 
 ---
 
-## 9. Open Questions / Decisions for User Approval
+## 11. Open Design Decisions
 
-1. **Deployment & Internal Storage Identifiers** *(Default: Keep intact)*:
-   - Keep `deploy/patrimoine-eur.service` filename, `/var/www/patrimoine-eur`, `patrimoine_session` cookie, and `patrimoine_eur_guest_v1` `localStorage` key unchanged for zero-downtime deploys and zero guest data loss? Or rename infrastructure/service names to `fintrack` as well (requires updating server systemd/sudoers & GitHub Secrets)?
-2. **Currency Preference Scope** *(Default: Per-user display-only)*:
-   - Confirm per-user display-only currency preference (each user chooses their own symbol; no FX conversion) vs. family-wide shared currency or per-account currency.
-3. **Custom Currency Input** *(Default: Presets + custom 1–5 char symbol)*:
-   - Confirm allowing both curated presets and free-text custom symbols (1–5 chars), or restrict strictly to the curated preset list.
+1. **Unconfigured State Presentation (`googleEnabled === false`):** Keep the Google button visibly rendered in a disabled state with the inline caption `"Google Sign-In is not configured on this server yet."` (recommended), OR render it clickable so clicking surfaces an inline setup error banner?
+2. **Button Placement on `WelcomeEntryScreen`:** Place the Google button **above** the email/password form (matching `AuthModal` and standard SaaS login/signup screens, recommended), OR place it **below** the email/password form on `WelcomeEntryScreen`?

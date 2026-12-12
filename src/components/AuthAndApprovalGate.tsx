@@ -16,28 +16,25 @@ import {
 import { api } from '../api';
 import {
   DEFAULT_CURRENCY_SYMBOL,
-  GuestDataSummary,
-  UserProfile,
   VALIDATION_LIMITS,
+  type AuthMode,
+  type GuestDataSummary,
+  type UserProfile,
 } from '../types/finance';
 import { formatCurrency } from '../utils/formatters';
+import {
+  AUTH_ERROR_MESSAGES,
+  getAuthErrorMessage,
+  parseOAuthReturnParams,
+  validateEmailAuthInput,
+} from '../utils/welcomeGate';
+import { GoogleAuthButton } from './GoogleAuthButton';
 
-export const AUTH_ERROR_MESSAGES: Record<string, string> = {
-  google_not_configured: 'Google Sign-In is not enabled on this server yet.',
-  invalid_oauth_state: 'Google Sign-In session expired or was invalid. Please try again.',
-  google_token_exchange_failed: 'Could not complete Google Sign-In. Please try again.',
-  google_missing_token: 'Google Sign-In did not return an access token.',
-  google_userinfo_failed: 'Could not verify your Google profile. Please try again.',
-  google_unverified_email: 'Your Google account email must be verified to sign in.',
-};
-
-export function getAuthErrorMessage(code: string): string {
-  return AUTH_ERROR_MESSAGES[code] || 'Authentication failed. Please try again.';
-}
+export { AUTH_ERROR_MESSAGES, getAuthErrorMessage };
 
 interface AuthFormContentProps {
-  mode: 'signin' | 'signup';
-  onModeChange: (nextMode: 'signin' | 'signup') => void;
+  mode: AuthMode;
+  onModeChange: (nextMode: AuthMode) => void;
   email: string;
   onEmailChange: (value: string) => void;
   password: string;
@@ -46,7 +43,10 @@ interface AuthFormContentProps {
   onDisplayNameChange: (value: string) => void;
   loading: boolean;
   onLoadingChange: (loading: boolean) => void;
+  providersLoading: boolean;
   googleEnabled: boolean;
+  googleRedirecting: boolean;
+  onGoogleRedirectStart: () => void;
   errorMsg: string | null;
   onErrorChange: (msg: string | null) => void;
   pendingInviteCode?: string | null;
@@ -67,7 +67,10 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
   onDisplayNameChange,
   loading,
   onLoadingChange,
+  providersLoading,
   googleEnabled,
+  googleRedirecting,
+  onGoogleRedirectStart,
   errorMsg,
   onErrorChange,
   pendingInviteCode,
@@ -76,50 +79,29 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
   onAuthSuccess,
   showInviteCallout = false,
 }) => {
+  const isBusy = loading || googleRedirecting;
   const hasGuestRecords = Boolean(
     guestSummary && (guestSummary.accountCount > 0 || guestSummary.entryCount > 0)
   );
 
-  const handleGoogleLogin = () => {
-    onErrorChange(null);
-    const inviteQuery = pendingInviteCode
-      ? `?invite=${encodeURIComponent(pendingInviteCode)}`
-      : '';
-    window.location.href = `/api/auth/google${inviteQuery}`;
-  };
-
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBusy) return;
     onErrorChange(null);
+
+    const validationError = validateEmailAuthInput({
+      mode,
+      email,
+      password,
+      displayName,
+    });
+    if (validationError) {
+      onErrorChange(validationError);
+      return;
+    }
 
     const trimmedEmail = email.trim();
     const trimmedName = displayName.trim();
-
-    if (!trimmedEmail || trimmedEmail.length > VALIDATION_LIMITS.EMAIL_MAX_LENGTH) {
-      onErrorChange('Please enter a valid email address.');
-      return;
-    }
-    if (
-      mode === 'signup' &&
-      (password.length < VALIDATION_LIMITS.PASSWORD_MIN_LENGTH ||
-        password.length > VALIDATION_LIMITS.PASSWORD_MAX_LENGTH)
-    ) {
-      onErrorChange(
-        `Password must be between ${VALIDATION_LIMITS.PASSWORD_MIN_LENGTH} and ${VALIDATION_LIMITS.PASSWORD_MAX_LENGTH} characters.`
-      );
-      return;
-    }
-    if (mode === 'signin' && password.length < 1) {
-      onErrorChange('Please enter your password.');
-      return;
-    }
-    if (
-      mode === 'signup' &&
-      (!trimmedName || trimmedName.length > VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH)
-    ) {
-      onErrorChange('Please provide your full name (1–100 characters).');
-      return;
-    }
 
     onLoadingChange(true);
     try {
@@ -149,7 +131,7 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
       <div className="grid grid-cols-2 gap-1 p-1 bg-[#FAF8F5] border border-[#E5E0D8] mb-5">
         <button
           type="button"
-          disabled={loading}
+          disabled={isBusy}
           onClick={() => {
             onModeChange('signin');
             onErrorChange(null);
@@ -164,7 +146,7 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
         </button>
         <button
           type="button"
-          disabled={loading}
+          disabled={isBusy}
           onClick={() => {
             onModeChange('signup');
             onErrorChange(null);
@@ -210,44 +192,6 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
         </div>
       )}
 
-      {/* Google Login CTA (shown when server OAuth is configured) */}
-      {googleEnabled && (
-        <>
-          <button
-            type="button"
-            onClick={handleGoogleLogin}
-            disabled={loading}
-            className="w-full py-2.5 px-4 bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium flex items-center justify-center gap-3 transition-colors cursor-pointer disabled:opacity-50 mb-5"
-          >
-            <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-              <path
-                fill="#4285F4"
-                d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-              />
-              <path
-                fill="#34A853"
-                d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-              />
-              <path
-                fill="#FBBC05"
-                d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-              />
-              <path
-                fill="#EA4335"
-                d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-              />
-            </svg>
-            <span>Continue with Google</span>
-          </button>
-
-          <div className="relative flex py-1.5 items-center mb-5">
-            <div className="flex-grow border-t border-[#E5E0D8]" />
-            <span className="flex-shrink mx-4 text-xs text-[#57534E]">or use email</span>
-            <div className="flex-grow border-t border-[#E5E0D8]" />
-          </div>
-        </>
-      )}
-
       {errorMsg && (
         <div
           role="alert"
@@ -257,7 +201,23 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
         </div>
       )}
 
-      <form onSubmit={handleEmailAuth} className="space-y-4">
+      {/* Google Sign-In / Sign-Up CTA */}
+      <GoogleAuthButton
+        mode={mode}
+        googleEnabled={googleEnabled}
+        providersLoading={providersLoading}
+        disabled={isBusy}
+        redirecting={googleRedirecting}
+        inviteCode={pendingInviteCode}
+        currencySymbol={currencySymbol}
+        variant="editorial"
+        onRedirectStart={() => {
+          onErrorChange(null);
+          onGoogleRedirectStart();
+        }}
+      />
+
+      <form onSubmit={handleEmailAuth} noValidate className="space-y-4">
         {mode === 'signup' && (
           <div>
             <label
@@ -274,10 +234,11 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
                 required
                 autoComplete="name"
                 maxLength={VALIDATION_LIMITS.DISPLAY_NAME_MAX_LENGTH}
+                disabled={isBusy}
                 value={displayName}
                 onChange={(e) => onDisplayNameChange(e.target.value)}
                 placeholder="e.g. Clara Beaumont"
-                className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+                className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338] disabled:opacity-50"
               />
             </div>
           </div>
@@ -298,10 +259,11 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
               required
               autoComplete="email"
               maxLength={VALIDATION_LIMITS.EMAIL_MAX_LENGTH}
+              disabled={isBusy}
               value={email}
               onChange={(e) => onEmailChange(e.target.value)}
               placeholder="name@example.com"
-              className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+              className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338] disabled:opacity-50"
             />
           </div>
         </div>
@@ -322,18 +284,19 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
               autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
               minLength={mode === 'signup' ? VALIDATION_LIMITS.PASSWORD_MIN_LENGTH : 1}
               maxLength={VALIDATION_LIMITS.PASSWORD_MAX_LENGTH}
+              disabled={isBusy}
               value={password}
               onChange={(e) => onPasswordChange(e.target.value)}
               placeholder={mode === 'signup' ? 'Minimum 8 characters' : 'Enter your password'}
-              className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338]"
+              className="w-full pl-9 pr-3 py-2 bg-[#FAF8F5] border border-[#E5E0D8] text-sm text-[#18181B] focus:outline-none focus:border-[#0F5338] disabled:opacity-50"
             />
           </div>
         </div>
 
         <button
           type="submit"
-          disabled={loading}
-          className="w-full py-2.5 px-4 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+          disabled={isBusy}
+          className="w-full py-2.5 px-4 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <span>
             {loading
@@ -351,7 +314,7 @@ const AuthFormContent: React.FC<AuthFormContentProps> = ({
 
 export interface AuthModalProps {
   isOpen: boolean;
-  initialMode: 'signin' | 'signup';
+  initialMode: AuthMode;
   pendingInviteCode?: string;
   guestSummary?: GuestDataSummary;
   currencySymbol?: string;
@@ -370,19 +333,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onClose,
   onAuthSuccess,
 }) => {
-  const [mode, setMode] = useState<'signin' | 'signup'>(initialMode);
+  const [mode, setMode] = useState<AuthMode>(initialMode);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
+  const [providersLoading, setProvidersLoading] = useState(true);
   const [googleEnabled, setGoogleEnabled] = useState(false);
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(initialError || null);
   const wasOpenRef = useRef(false);
+
+  const isBusy = loading || googleRedirecting;
 
   // Reset mode & initial error ONLY when transitioning from closed -> open (never on background refreshes)
   useEffect(() => {
     if (!isOpen) {
       wasOpenRef.current = false;
+      setGoogleRedirecting(false);
       return;
     }
     if (wasOpenRef.current) return;
@@ -390,18 +358,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setMode(initialMode);
     setErrorMsg(initialError || null);
     setPassword('');
+    setGoogleRedirecting(false);
   }, [isOpen, initialMode, initialError]);
 
   useEffect(() => {
     if (!isOpen) return;
     let mounted = true;
+    setProvidersLoading(true);
     api
       .getAuthProviders()
       .then((res) => {
         if (mounted) setGoogleEnabled(Boolean(res.googleEnabled));
       })
       .catch(() => {
-        // Default to email/password only if provider check fails
+        // Default cleanly to unconfigured Google state if provider check fails
+      })
+      .finally(() => {
+        if (mounted) setProvidersLoading(false);
       });
     return () => {
       mounted = false;
@@ -411,13 +384,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !loading) {
+      if (event.key === 'Escape' && !isBusy) {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, loading, onClose]);
+  }, [isOpen, isBusy, onClose]);
 
   if (!isOpen) return null;
 
@@ -427,7 +400,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       aria-modal="true"
       aria-labelledby="auth-modal-title"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !loading) {
+        if (e.target === e.currentTarget && !isBusy) {
           onClose();
         }
       }}
@@ -454,7 +427,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <button
             type="button"
             aria-label="Close modal"
-            disabled={loading}
+            disabled={isBusy}
             onClick={onClose}
             className="text-[#57534E] hover:text-[#18181B] p-1 cursor-pointer disabled:opacity-50 shrink-0"
           >
@@ -473,7 +446,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           onDisplayNameChange={setDisplayName}
           loading={loading}
           onLoadingChange={setLoading}
+          providersLoading={providersLoading}
           googleEnabled={googleEnabled}
+          googleRedirecting={googleRedirecting}
+          onGoogleRedirectStart={() => setGoogleRedirecting(true)}
           errorMsg={errorMsg}
           onErrorChange={setErrorMsg}
           pendingInviteCode={pendingInviteCode}
@@ -500,27 +476,29 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   currencySymbol,
   onAuthSuccess,
 }) => {
-  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [initialOAuthReturn] = useState(() => parseOAuthReturnParams(window.location.search));
+  const [mode, setMode] = useState<AuthMode>(
+    initialOAuthReturn.errorMessage ? initialOAuthReturn.authMode : 'signin'
+  );
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [loading, setLoading] = useState(false);
+  const [providersLoading, setProvidersLoading] = useState(true);
   const [googleEnabled, setGoogleEnabled] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    const code = params.get('auth_error');
-    if (code) {
-      params.delete('auth_error');
-      const nextSearch = params.toString();
-      window.history.replaceState(
-        {},
-        '',
-        `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}`
-      );
-      return getAuthErrorMessage(code);
-    }
-    return null;
-  });
+  const [googleRedirecting, setGoogleRedirecting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(initialOAuthReturn.errorMessage);
+
+  useEffect(() => {
+    const rawParams = new URLSearchParams(window.location.search);
+    if (!rawParams.has('auth_error') && !rawParams.has('auth_mode')) return;
+    const parsed = parseOAuthReturnParams(window.location.search);
+    window.history.replaceState(
+      {},
+      '',
+      `${window.location.pathname}${parsed.cleanedSearch}${window.location.hash}`
+    );
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -530,7 +508,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         if (mounted) setGoogleEnabled(Boolean(res.googleEnabled));
       })
       .catch(() => {
-        // Default to email/password only if provider check fails
+        // Default cleanly to unconfigured Google state if provider check fails
+      })
+      .finally(() => {
+        if (mounted) setProvidersLoading(false);
       });
     return () => {
       mounted = false;
@@ -644,7 +625,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               onDisplayNameChange={setDisplayName}
               loading={loading}
               onLoadingChange={setLoading}
+              providersLoading={providersLoading}
               googleEnabled={googleEnabled}
+              googleRedirecting={googleRedirecting}
+              onGoogleRedirectStart={() => setGoogleRedirecting(true)}
               errorMsg={errorMsg}
               onErrorChange={setErrorMsg}
               pendingInviteCode={pendingInviteCode}

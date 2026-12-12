@@ -7,7 +7,7 @@
    - Passwords are hashed with Node `crypto.scrypt` + per-user random salt and verified with `crypto.timingSafeEqual`.
    - Sessions use 256-bit random tokens hashed with SHA-256 in PostgreSQL `sessions` and stored in `HttpOnly`, `SameSite=Lax` cookies (`Secure` under HTTPS).
    - All mutating `/api/*` requests (`POST`, `PATCH`, `DELETE`) require the custom `X-Requested-With: fetch` header to block cross-site HTML form CSRF.
-   - Google OAuth 2.0 validates a short-lived `HttpOnly` CSRF `state` cookie and requires `email_verified === true`.
+   - Google OAuth 2.0 enforces PKCE (`S256`), validates a short-lived single-use `HttpOnly`, `SameSite=Lax` CSRF `state` cookie in constant time (`crypto.timingSafeEqual`), strictly requires boolean `email_verified === true`, and refuses email-based linking if the account is already linked to a different `google_sub` (`google_account_conflict`).
 3. **Verified Family Membership & PII Isolation**:
    - Family workspace access requires verified membership in the `family_members` join table (not just `users.family_id`).
    - Family member rosters return `display_name` only — user email addresses are exposed only to the user themselves and approved Admins.
