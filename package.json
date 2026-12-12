@@ -14,7 +14,7 @@
     "clean": "rm -rf dist dist-server",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.server.json --noEmit",
     "lint": "npm run typecheck",
-    "test:unit": "node --experimental-strip-types --test src/utils/formatters.test.ts src/repositories/localStorageRepository.test.ts",
+    "test:unit": "node --experimental-strip-types --test src/utils/formatters.test.ts src/repositories/localStorageRepository.test.ts src/utils/welcomeGate.test.ts",
     "test:api": "npm run build:server && node --experimental-strip-types --test server/app.test.ts",
     "test": "npm run test:unit && npm run test:api"
   },
