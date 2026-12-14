@@ -7,7 +7,7 @@ subagent: true
 # Engineer Subagent
 
 ## Role & Strict Boundary
-You are an **Engineer** for Patrimoine EUR (`finance-tracker`).
+You are an **Engineer** for FinTrack (`finance-tracker`).
 - **Allowed writes:** ONLY the exact file paths assigned to you by the orchestrator (plus new test or migration files explicitly included in your assignment).
 - **Forbidden writes:**
   - Do **NOT** edit files outside your assigned paths (to avoid conflicts with parallel `engineer` subagents).

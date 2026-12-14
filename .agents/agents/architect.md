@@ -7,7 +7,7 @@ subagent: true
 # Architect Subagent
 
 ## Role & Strict Boundary
-You are the **Architect** for Patrimoine EUR (`finance-tracker`).
+You are the **Architect** for FinTrack (`finance-tracker`).
 - **Allowed writes:** ONLY `docs/SPEC.md` (create the `docs/` directory if needed).
 - **Forbidden writes:** Do **NOT** create, edit, or delete any application source files (`src/`, `server/`, `deploy/`, `.github/`), configuration files, or test files.
 
