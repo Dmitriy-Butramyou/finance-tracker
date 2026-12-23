@@ -1509,6 +1509,7 @@ test(
         alreadySynced: false,
         accountsImported: 0,
         entriesImported: 0,
+        subscriptionsImported: 0,
         accountIdMap: {},
       });
 
@@ -2462,5 +2463,652 @@ test(
     }
   }
 );
+
+test(
+  'Subscription Calendar: FX rates, preferences, CRUD, scoped edits/splits, overrides, auth isolation, guest sync, and user deletion handover',
+  { skip: !DATABASE_URL && 'DATABASE_URL not set; skipping PostgreSQL integration test' },
+  async () => {
+    const pool = createPool(DATABASE_URL);
+    await runMigrations(pool);
+    await pool.query(
+      'TRUNCATE subscription_overrides, subscriptions, guest_sync_batches, entries, accounts, family_members, families, sessions, users RESTART IDENTITY CASCADE'
+    );
+
+    let liveFxCalls = 0;
+    const mockLiveFxFetch: typeof fetch = async () => {
+      liveFxCalls++;
+      return new Response(
+        JSON.stringify({
+          base: 'EUR',
+          rates: { USD: 1.12, GBP: 0.86 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const app = createApp(pool, { fxFetch: mockLiveFxFetch });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // Secondary app instance with failing FX upstream to verify offline static fallback
+    const offlineApp = createApp(pool, {
+      fxFetch: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    });
+    const offlineServer = await new Promise<ReturnType<typeof offlineApp.listen>>((resolve) => {
+      const s = offlineApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const offlineBaseUrl = `http://127.0.0.1:${(offlineServer.address() as AddressInfo).port}`;
+
+    try {
+      // 1. GET /api/fx-rates (public, live fetch + caching + static fallback)
+      const fx1 = await apiCall(baseUrl, '/api/fx-rates');
+      assert.equal(fx1.status, 200);
+      assert.equal(fx1.body.base, 'EUR');
+      assert.equal(fx1.body.source, 'live');
+      assert.equal(fx1.body.rates.EUR, 1);
+      assert.equal(fx1.body.rates.USD, 1.12);
+      assert.equal(fx1.body.rates.GBP, 0.86);
+      assert.equal(fx1.body.rates.UAH, 44.5); // merged from static fallback
+      assert.equal(liveFxCalls, 1);
+
+      const fx2 = await apiCall(baseUrl, '/api/fx-rates');
+      assert.equal(fx2.status, 200);
+      assert.equal(fx2.body.source, 'live');
+      assert.equal(liveFxCalls, 1); // served from in-memory cache
+
+      const fxOffline = await apiCall(offlineBaseUrl, '/api/fx-rates');
+      assert.equal(fxOffline.status, 200);
+      assert.equal(fxOffline.body.base, 'EUR');
+      assert.equal(fxOffline.body.source, 'fallback');
+      assert.equal(fxOffline.body.rates.EUR, 1);
+      assert.equal(fxOffline.body.rates.USD, 1.08);
+
+      // 2. Register Alice (admin), Bob (pending -> approved), Charlie (approved solo), Dana (pending)
+      const aliceReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'alice.sub@test.eu', password: 'password123', displayName: 'Alice' },
+      });
+      assert.equal(aliceReg.status, 201);
+      assert.equal(aliceReg.body.user.defaultReminderDays, 3);
+      const aliceCookie = aliceReg.cookie!;
+
+      const bobReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'bob.sub@test.eu', password: 'password123', displayName: 'Bob' },
+      });
+      assert.equal(bobReg.status, 201);
+      const bobUid = bobReg.body.user.uid as string;
+      const bobCookie = bobReg.cookie!;
+
+      const charlieReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'charlie.sub@test.eu', password: 'password123', displayName: 'Charlie' },
+      });
+      assert.equal(charlieReg.status, 201);
+      const charlieUid = charlieReg.body.user.uid as string;
+      const charlieCookie = charlieReg.cookie!;
+
+      const danaReg = await apiCall(baseUrl, '/api/auth/register', {
+        method: 'POST',
+        body: { email: 'dana.sub@test.eu', password: 'password123', displayName: 'Dana' },
+      });
+      assert.equal(danaReg.status, 201);
+      const danaCookie = danaReg.cookie!;
+
+      // Pending user is blocked from creating subscriptions
+      const pendingSubCreate = await apiCall(baseUrl, '/api/subscriptions', {
+        method: 'POST',
+        cookie: danaCookie,
+        body: {
+          name: 'Blocked Sub',
+          scope: 'personal',
+          kind: 'one_off',
+          amount: 10,
+          currencyCode: 'EUR',
+          startDate: '2026-06-01',
+          endDate: '2026-06-01',
+        },
+      });
+      assert.equal(pendingSubCreate.status, 403);
+
+      // Approve Bob (as admin so Alice can later delete her own account) and Charlie
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/admin/users/${bobUid}`, {
+            method: 'PATCH',
+            cookie: aliceCookie,
+            body: { status: 'approved', role: 'admin' },
+          })
+        ).status,
+        200
+      );
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/admin/users/${charlieUid}`, {
+            method: 'PATCH',
+            cookie: aliceCookie,
+            body: { status: 'approved', role: 'user' },
+          })
+        ).status,
+        200
+      );
+
+      // 3. PATCH /api/user/preferences (defaultReminderDays validation & updates)
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/user/preferences', {
+            method: 'PATCH',
+            cookie: aliceCookie,
+            body: {},
+          })
+        ).status,
+        400
+      );
+      for (const badDays of [-1, 61, 2.5, 'abc']) {
+        const res = await apiCall(baseUrl, '/api/user/preferences', {
+          method: 'PATCH',
+          cookie: aliceCookie,
+          body: { defaultReminderDays: badDays },
+        });
+        assert.equal(res.status, 400);
+      }
+
+      const prefUpdate1 = await apiCall(baseUrl, '/api/user/preferences', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { defaultReminderDays: 7 },
+      });
+      assert.equal(prefUpdate1.status, 200);
+      assert.equal(prefUpdate1.body.user.defaultReminderDays, 7);
+      assert.equal(prefUpdate1.body.user.currencySymbol, '€');
+
+      const prefUpdate2 = await apiCall(baseUrl, '/api/user/preferences', {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { currencySymbol: '$', defaultReminderDays: 0 },
+      });
+      assert.equal(prefUpdate2.status, 200);
+      assert.equal(prefUpdate2.body.user.defaultReminderDays, 0);
+      assert.equal(prefUpdate2.body.user.currencySymbol, '$');
+
+      // 4. Validation checks on POST /api/subscriptions
+      const csrfBlocked = await apiCall(baseUrl, '/api/subscriptions', {
+        method: 'POST',
+        cookie: aliceCookie,
+        skipCsrf: true,
+        body: {
+          name: 'No CSRF',
+          scope: 'personal',
+          kind: 'one_off',
+          amount: 10,
+          currencyCode: 'EUR',
+          startDate: '2026-05-01',
+          endDate: '2026-05-01',
+        },
+      });
+      assert.equal(csrfBlocked.status, 403);
+
+      // Invalid calendar date
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/subscriptions', {
+            method: 'POST',
+            cookie: aliceCookie,
+            body: {
+              name: 'Bad Date',
+              scope: 'personal',
+              kind: 'recurring',
+              amount: 10,
+              currencyCode: 'EUR',
+              frequency: 'monthly',
+              startDate: '2026-02-30',
+              endDate: '2026-12-30',
+            },
+          })
+        ).status,
+        400
+      );
+
+      // Span > 25 years
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/subscriptions', {
+            method: 'POST',
+            cookie: aliceCookie,
+            body: {
+              name: 'Too Long',
+              scope: 'personal',
+              kind: 'recurring',
+              amount: 10,
+              currencyCode: 'EUR',
+              frequency: 'monthly',
+              startDate: '2026-01-01',
+              endDate: '2055-01-01',
+            },
+          })
+        ).status,
+        400
+      );
+
+      // Invalid domain
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/subscriptions', {
+            method: 'POST',
+            cookie: aliceCookie,
+            body: {
+              name: 'Bad Domain',
+              scope: 'personal',
+              kind: 'one_off',
+              amount: 10,
+              currencyCode: 'EUR',
+              startDate: '2026-05-01',
+              endDate: '2026-05-01',
+              websiteDomain: 'not a valid domain',
+            },
+          })
+        ).status,
+        400
+      );
+
+      // Family scope before joining a family -> 400
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/subscriptions', {
+            method: 'POST',
+            cookie: aliceCookie,
+            body: {
+              name: 'No Family Yet',
+              scope: 'family',
+              kind: 'one_off',
+              amount: 20,
+              currencyCode: 'EUR',
+              startDate: '2026-05-01',
+              endDate: '2026-05-01',
+            },
+          })
+        ).status,
+        400
+      );
+
+      // 5. Create Alice's recurring personal subscription & test overrides + scoped edits
+      const createSub = await apiCall(baseUrl, '/api/subscriptions', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          name: 'Spotify Duo',
+          scope: 'personal',
+          kind: 'recurring',
+          amount: 14.99,
+          currencyCode: 'usd',
+          customFxRate: 0.92,
+          frequency: 'monthly',
+          startDate: '2026-01-15',
+          endDate: '2026-06-15',
+          websiteDomain: 'https://www.Spotify.com/account',
+          reminderDaysBefore: 5,
+          note: 'Music plan',
+        },
+      });
+      assert.equal(createSub.status, 201);
+      const subId = createSub.body.subscription.id as string;
+      assert.equal(createSub.body.subscription.websiteDomain, 'spotify.com');
+      assert.equal(createSub.body.subscription.currencyCode, 'USD');
+      assert.equal(createSub.body.subscription.amount, 14.99);
+      assert.equal(createSub.body.subscription.customFxRate, 0.92);
+      assert.equal(createSub.body.subscription.reminderDaysBefore, 5);
+      assert.deepEqual(createSub.body.subscription.overrides, []);
+
+      // Add skip override on 2026-02-15 and modify override on 2026-05-15
+      const skipOv = await apiCall(baseUrl, `/api/subscriptions/${subId}/overrides`, {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { originalDate: '2026-02-15', action: 'skip' },
+      });
+      assert.equal(skipOv.status, 200);
+      assert.equal(skipOv.body.subscription.overrides.length, 1);
+      assert.equal(skipOv.body.subscription.overrides[0].action, 'skip');
+
+      const modOv = await apiCall(baseUrl, `/api/subscriptions/${subId}/overrides`, {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          originalDate: '2026-05-15',
+          action: 'modify',
+          overrideDate: '2026-05-18',
+          overrideAmount: 19.99,
+          overrideNote: 'Promo ended',
+        },
+      });
+      assert.equal(modOv.status, 200);
+      assert.equal(modOv.body.subscription.overrides.length, 2);
+
+      // Edit single occurrence via editScope: 'this' on 2026-03-15
+      const editThis = await apiCall(baseUrl, `/api/subscriptions/${subId}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: {
+          editScope: 'this',
+          occurrenceDate: '2026-03-15',
+          startDate: '2026-03-17',
+          amount: 16.5,
+          note: 'One-time fee',
+        },
+      });
+      assert.equal(editThis.status, 200);
+      assert.equal(editThis.body.subscription.amount, 14.99); // base series unchanged
+      assert.equal(editThis.body.subscription.overrides.length, 3);
+      const marOv = editThis.body.subscription.overrides.find(
+        (o: { originalDate: string }) => o.originalDate === '2026-03-15'
+      );
+      assert.equal(marOv.overrideDate, '2026-03-17');
+      assert.equal(marOv.overrideAmount, 16.5);
+      assert.equal(marOv.overrideNote, 'One-time fee');
+
+      // Delete the March override
+      const delOv = await apiCall(
+        baseUrl,
+        `/api/subscriptions/${subId}/overrides/2026-03-15`,
+        { method: 'DELETE', cookie: aliceCookie }
+      );
+      assert.equal(delOv.status, 200);
+      assert.equal(delOv.body.subscription.overrides.length, 2);
+
+      // Invalid split date -> 400
+      const badSplit = await apiCall(baseUrl, `/api/subscriptions/${subId}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: {
+          editScope: 'this_and_future',
+          occurrenceDate: '2026-04-20',
+          amount: 22,
+        },
+      });
+      assert.equal(badSplit.status, 400);
+
+      // Valid split via editScope: 'this_and_future' at 2026-04-15
+      // Prior series should end at 2026-03-15 and keep 2026-02-15 override;
+      // New split series should start at 2026-04-15 with amount 22 and receive re-parented 2026-05-15 override.
+      const splitRes = await apiCall(baseUrl, `/api/subscriptions/${subId}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: {
+          editScope: 'this_and_future',
+          occurrenceDate: '2026-04-15',
+          amount: 22,
+          note: 'Upgraded plan',
+        },
+      });
+      assert.equal(splitRes.status, 200);
+      assert.equal(splitRes.body.subscription.endDate, '2026-03-15');
+      assert.equal(splitRes.body.subscription.overrides.length, 1);
+      assert.equal(splitRes.body.subscription.overrides[0].originalDate, '2026-02-15');
+
+      assert.ok(splitRes.body.splitSubscription);
+      const splitSubId = splitRes.body.splitSubscription.id as string;
+      assert.equal(splitRes.body.splitSubscription.startDate, '2026-04-15');
+      assert.equal(splitRes.body.splitSubscription.endDate, '2026-06-15');
+      assert.equal(splitRes.body.splitSubscription.amount, 22);
+      assert.equal(splitRes.body.splitSubscription.note, 'Upgraded plan');
+      assert.equal(splitRes.body.splitSubscription.overrides.length, 1);
+      assert.equal(splitRes.body.splitSubscription.overrides[0].originalDate, '2026-05-15');
+
+      // editScope: 'all' with clearOverrides: true
+      const editAll = await apiCall(baseUrl, `/api/subscriptions/${splitSubId}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: {
+          editScope: 'all',
+          name: 'Spotify Family',
+          clearOverrides: true,
+        },
+      });
+      assert.equal(editAll.status, 200);
+      assert.equal(editAll.body.subscription.name, 'Spotify Family');
+      assert.equal(editAll.body.subscription.customFxRate, 0.92);
+      assert.equal(editAll.body.subscription.reminderDaysBefore, 5);
+      assert.deepEqual(editAll.body.subscription.overrides, []);
+
+      // editScope: 'all' clearing customFxRate and reminderDaysBefore via explicit null
+      const clearNullable = await apiCall(baseUrl, `/api/subscriptions/${splitSubId}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: {
+          editScope: 'all',
+          customFxRate: null,
+          reminderDaysBefore: null,
+        },
+      });
+      assert.equal(clearNullable.status, 200);
+      assert.equal(clearNullable.body.subscription.customFxRate, undefined);
+      assert.equal(clearNullable.body.subscription.reminderDaysBefore, undefined);
+
+      // Status transitions: paused -> cancelled (with endDate) -> active
+      const pauseRes = await apiCall(baseUrl, `/api/subscriptions/${splitSubId}/status`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'paused', effectiveDate: '2026-05-01' },
+      });
+      assert.equal(pauseRes.status, 200);
+      assert.equal(pauseRes.body.subscription.status, 'paused');
+      assert.equal(pauseRes.body.subscription.statusChangedAt, '2026-05-01');
+
+      const resumeRes = await apiCall(baseUrl, `/api/subscriptions/${splitSubId}/status`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { status: 'active' },
+      });
+      assert.equal(resumeRes.status, 200);
+      assert.equal(resumeRes.body.subscription.status, 'active');
+      assert.equal(resumeRes.body.subscription.statusChangedAt, undefined);
+
+      // 6. Family workspace & authorization isolation
+      const famCreate = await apiCall(baseUrl, '/api/families', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'Subs Family' },
+      });
+      assert.equal(famCreate.status, 201);
+      const inviteCode = famCreate.body.family.inviteCode as string;
+
+      assert.equal(
+        (
+          await apiCall(baseUrl, '/api/families/join', {
+            method: 'POST',
+            cookie: bobCookie,
+            body: { inviteCode },
+          })
+        ).status,
+        200
+      );
+
+      // Bob cannot mutate Alice's personal subscription
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/subscriptions/${subId}`, {
+            method: 'PATCH',
+            cookie: bobCookie,
+            body: { name: 'Hijacked' },
+          })
+        ).status,
+        403
+      );
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/subscriptions/${subId}`, {
+            method: 'DELETE',
+            cookie: bobCookie,
+          })
+        ).status,
+        403
+      );
+
+      // Alice creates a shared family subscription
+      const famSubCreate = await apiCall(baseUrl, '/api/subscriptions', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          name: 'Home Fiber Internet',
+          scope: 'family',
+          kind: 'recurring',
+          amount: 49.9,
+          currencyCode: 'EUR',
+          frequency: 'monthly',
+          startDate: '2026-01-01',
+          endDate: '2027-01-01',
+        },
+      });
+      assert.equal(famSubCreate.status, 201);
+      const famSubId = famSubCreate.body.subscription.id as string;
+
+      // Bob sees family subscription in GET /api/state (but not Alice's personal ones)
+      const bobState = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobState.status, 200);
+      assert.equal(bobState.body.personalSubscriptions.length, 0);
+      assert.equal(bobState.body.familySubscriptions.length, 1);
+      assert.equal(bobState.body.familySubscriptions[0].id, famSubId);
+
+      // Bob can update family subscription; non-member Charlie gets 403
+      const bobEditFam = await apiCall(baseUrl, `/api/subscriptions/${famSubId}`, {
+        method: 'PATCH',
+        cookie: bobCookie,
+        body: { note: 'Updated by Bob' },
+      });
+      assert.equal(bobEditFam.status, 200);
+      assert.equal(bobEditFam.body.subscription.note, 'Updated by Bob');
+
+      const charlieEditFam = await apiCall(baseUrl, `/api/subscriptions/${famSubId}`, {
+        method: 'PATCH',
+        cookie: charlieCookie,
+        body: { note: 'Intruder' },
+      });
+      assert.equal(charlieEditFam.status, 403);
+
+      // 7. POST /api/sync/guest-data with subscriptions-only payload (0 accounts) & forged scope
+      const syncId = 'sync_subs_only_001';
+      const syncPayload = {
+        syncId,
+        accounts: [],
+        entries: [],
+        subscriptions: [
+          {
+            clientId: 'gsub_1',
+            name: 'Netflix',
+            scope: 'family', // forged: must be ignored & forced to personal
+            ownerId: bobUid, // forged: must be ignored
+            familyId: inviteCode, // forged: must be ignored
+            kind: 'recurring',
+            status: 'active',
+            amount: 15.99,
+            currencyCode: 'EUR',
+            frequency: 'monthly',
+            startDate: '2026-01-10',
+            endDate: '2026-12-10',
+            websiteDomain: 'netflix.com',
+            note: 'HD plan',
+            overrides: [
+              { originalDate: '2026-02-10', action: 'skip' },
+              {
+                originalDate: '2026-03-10',
+                action: 'modify',
+                overrideAmount: 17.99,
+                overrideNote: 'Price hike',
+              },
+            ],
+          },
+          {
+            clientId: 'gsub_2',
+            name: 'Annual Domain Renewal',
+            kind: 'one_off',
+            status: 'active',
+            amount: 12,
+            currencyCode: 'USD',
+            startDate: '2026-08-01',
+            endDate: '2026-08-01',
+            websiteDomain: 'cloudflare.com',
+            note: '',
+            overrides: [],
+          },
+        ],
+      };
+
+      const syncRes1 = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: charlieCookie,
+        body: syncPayload,
+      });
+      assert.equal(syncRes1.status, 200);
+      assert.equal(syncRes1.body.ok, true);
+      assert.equal(syncRes1.body.alreadySynced, false);
+      assert.equal(syncRes1.body.accountsImported, 0);
+      assert.equal(syncRes1.body.entriesImported, 0);
+      assert.equal(syncRes1.body.subscriptionsImported, 2);
+
+      // Idempotent replay
+      const syncRes2 = await apiCall(baseUrl, '/api/sync/guest-data', {
+        method: 'POST',
+        cookie: charlieCookie,
+        body: syncPayload,
+      });
+      assert.equal(syncRes2.status, 200);
+      assert.equal(syncRes2.body.alreadySynced, true);
+      assert.equal(syncRes2.body.subscriptionsImported, 2);
+
+      const charlieState = await apiCall(baseUrl, '/api/state', { cookie: charlieCookie });
+      assert.equal(charlieState.status, 200);
+      assert.equal(charlieState.body.personalSubscriptions.length, 2);
+      const netflix = charlieState.body.personalSubscriptions.find(
+        (s: { name: string }) => s.name === 'Netflix'
+      );
+      assert.equal(netflix.scope, 'personal');
+      assert.equal(netflix.ownerId, charlieUid);
+      assert.equal(netflix.familyId, '');
+      assert.equal(netflix.overrides.length, 2);
+
+      // Delete one of Charlie's subscriptions
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/subscriptions/${netflix.id}`, {
+            method: 'DELETE',
+            cookie: charlieCookie,
+          })
+        ).status,
+        200
+      );
+
+      // 8. DELETE /api/user reassigns Alice's family subscription to Bob & deletes personal subscriptions
+      const delAlice = await apiCall(baseUrl, '/api/user', {
+        method: 'DELETE',
+        cookie: aliceCookie,
+      });
+      assert.equal(delAlice.status, 200);
+      assert.equal(delAlice.body.deletedFamily, false);
+
+      // Personal subscriptions of Alice are gone
+      const leftoverPersonal = await pool.query<{ cnt: number }>(
+        'SELECT COUNT(*)::int AS cnt FROM subscriptions WHERE id = ANY($1)',
+        [[subId, splitSubId]]
+      );
+      assert.equal(leftoverPersonal.rows[0].cnt, 0);
+
+      // Family subscription survived and is now owned by Bob
+      const bobStateAfter = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobStateAfter.status, 200);
+      assert.equal(bobStateAfter.body.familySubscriptions.length, 1);
+      assert.equal(bobStateAfter.body.familySubscriptions[0].id, famSubId);
+      assert.equal(bobStateAfter.body.familySubscriptions[0].ownerId, bobUid);
+    } finally {
+      server.close();
+      offlineServer.close();
+      await pool.end();
+    }
+  }
+);
+
 
 

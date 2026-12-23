@@ -28,16 +28,25 @@ import {
   type UserRow,
 } from './auth.js';
 import { withTransaction, type DbClient, type DbPool } from './db.js';
+import { createFxService } from './fx.js';
 import {
   DEFAULT_CURRENCY_SYMBOL,
   VALIDATION_LIMITS,
   type AccountCategory,
   type ApprovalStatus,
+  type CustomRecurrenceUnit,
   type EntryType,
   type FamilyWorkspace,
   type FinanceAccount,
   type GuestSyncResponse,
   type LedgerEntry,
+  type RecurrenceFrequency,
+  type SubscriptionEditScope,
+  type SubscriptionItem,
+  type SubscriptionKind,
+  type SubscriptionOverride,
+  type SubscriptionOverrideAction,
+  type SubscriptionStatus,
   type UserProfile,
   type UserRole,
   type WorkspaceScope,
@@ -289,6 +298,504 @@ const ENTRY_SELECT = `
     LEFT JOIN accounts ca ON ca.id = e.counterparty_account_id
 `;
 
+interface SubscriptionQueryRow {
+  id: string;
+  name: string;
+  scope: WorkspaceScope;
+  owner_id: string;
+  owner_name: string;
+  family_id: string | null;
+  kind: SubscriptionKind;
+  status: SubscriptionStatus;
+  amount_cents: string | number;
+  currency_code: string;
+  custom_fx_rate: number | null;
+  frequency: RecurrenceFrequency | null;
+  custom_interval: number | null;
+  custom_unit: CustomRecurrenceUnit | null;
+  start_date: string;
+  end_date: string;
+  website_domain: string;
+  reminder_days_before: number | null;
+  note: string;
+  status_changed_at: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface SubscriptionOverrideRow {
+  id: string;
+  subscription_id: string;
+  original_date: string;
+  action: SubscriptionOverrideAction;
+  override_date: string | null;
+  override_amount_cents: string | number | null;
+  override_note: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+const SUBSCRIPTION_SELECT = `
+  SELECT s.id, s.name, s.scope, s.owner_id,
+         COALESCE(u.display_name, 'Former Member') AS owner_name,
+         s.family_id, s.kind, s.status, s.amount_cents, s.currency_code,
+         s.custom_fx_rate, s.frequency, s.custom_interval, s.custom_unit,
+         s.start_date, s.end_date, s.website_domain, s.reminder_days_before,
+         s.note, s.status_changed_at, s.created_at, s.updated_at
+    FROM subscriptions s
+    LEFT JOIN users u ON u.uid = s.owner_id
+`;
+
+function mapSubscriptionOverrideRow(row: SubscriptionOverrideRow): SubscriptionOverride {
+  const override: SubscriptionOverride = {
+    id: row.id,
+    subscriptionId: row.subscription_id,
+    originalDate: row.original_date,
+    action: row.action,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+  if (row.override_date !== null) {
+    override.overrideDate = row.override_date;
+  }
+  if (row.override_amount_cents !== null) {
+    override.overrideAmount = centsToAmount(row.override_amount_cents);
+  }
+  if (row.override_note !== null) {
+    override.overrideNote = row.override_note;
+  }
+  return override;
+}
+
+function mapSubscriptionRow(
+  row: SubscriptionQueryRow,
+  overrides: SubscriptionOverride[]
+): SubscriptionItem {
+  const item: SubscriptionItem = {
+    id: row.id,
+    name: row.name,
+    scope: row.scope,
+    ownerId: row.owner_id,
+    ownerName: row.owner_name,
+    familyId: row.family_id || '',
+    kind: row.kind,
+    status: row.status,
+    amount: centsToAmount(row.amount_cents),
+    currencyCode: row.currency_code,
+    startDate: row.start_date,
+    endDate: row.end_date,
+    websiteDomain: row.website_domain,
+    note: row.note,
+    overrides,
+    createdAt: toIso(row.created_at),
+    updatedAt: toIso(row.updated_at),
+  };
+  if (row.custom_fx_rate !== null) {
+    item.customFxRate = Number(row.custom_fx_rate);
+  }
+  if (row.frequency !== null) {
+    item.frequency = row.frequency;
+  }
+  if (row.custom_interval !== null) {
+    item.customInterval = Number(row.custom_interval);
+  }
+  if (row.custom_unit !== null) {
+    item.customUnit = row.custom_unit;
+  }
+  if (row.reminder_days_before !== null) {
+    item.reminderDaysBefore = Number(row.reminder_days_before);
+  }
+  if (row.status_changed_at !== null) {
+    item.statusChangedAt = row.status_changed_at;
+  }
+  return item;
+}
+
+async function attachOverridesToSubscriptions(
+  db: DbPool | DbClient,
+  rows: SubscriptionQueryRow[]
+): Promise<SubscriptionItem[]> {
+  if (rows.length === 0) return [];
+  const ids = rows.map((r) => r.id);
+  const ovRes = await db.query<SubscriptionOverrideRow>(
+    `SELECT * FROM subscription_overrides
+      WHERE subscription_id = ANY($1)
+      ORDER BY original_date ASC`,
+    [ids]
+  );
+  const bySub = new Map<string, SubscriptionOverride[]>();
+  for (const ovRow of ovRes.rows) {
+    const list = bySub.get(ovRow.subscription_id);
+    const mapped = mapSubscriptionOverrideRow(ovRow);
+    if (list) {
+      list.push(mapped);
+    } else {
+      bySub.set(ovRow.subscription_id, [mapped]);
+    }
+  }
+  return rows.map((row) => mapSubscriptionRow(row, bySub.get(row.id) ?? []));
+}
+
+async function fetchSubscriptionWithOverrides(
+  db: DbPool | DbClient,
+  subscriptionId: string
+): Promise<SubscriptionItem> {
+  const res = await db.query<SubscriptionQueryRow>(
+    `${SUBSCRIPTION_SELECT} WHERE s.id = $1`,
+    [subscriptionId]
+  );
+  const items = await attachOverridesToSubscriptions(db, res.rows);
+  return items[0];
+}
+
+function canMutateSubscriptionRow(
+  sub: { scope: WorkspaceScope; owner_id: string; family_id: string | null },
+  userId: string,
+  activeFamilyId: string | null
+): boolean {
+  if (sub.scope === 'personal') {
+    return sub.owner_id === userId;
+  }
+  return Boolean(activeFamilyId && sub.family_id === activeFamilyId);
+}
+
+// Self-contained UTC calendar & series split helpers (matches src/utils/subscriptions.ts)
+function parseServerIsoDate(dateStr: string): { year: number; month: number; day: number } | null {
+  if (!VALIDATION_LIMITS.DATE_PATTERN.test(dateStr)) return null;
+  const year = Number(dateStr.slice(0, 4));
+  const month = Number(dateStr.slice(5, 7));
+  const day = Number(dateStr.slice(8, 10));
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+function formatServerIsoDate(year: number, month: number, day: number): string {
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function isValidServerCalendarDate(dateStr: string): boolean {
+  return parseServerIsoDate(dateStr) !== null;
+}
+
+function serverDaysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function serverAddDaysIso(dateStr: string, days: number): string {
+  const parsed = parseServerIsoDate(dateStr);
+  if (!parsed) return dateStr;
+  const d = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + days));
+  return formatServerIsoDate(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate());
+}
+
+function serverAddMonthsClamped(anchorDate: string, monthsToAdd: number): string {
+  const parsed = parseServerIsoDate(anchorDate);
+  if (!parsed) return anchorDate;
+  const totalMonths = parsed.year * 12 + (parsed.month - 1) + monthsToAdd;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = (totalMonths % 12) + 1;
+  const clampedDay = Math.min(parsed.day, serverDaysInMonth(targetYear, targetMonth));
+  return formatServerIsoDate(targetYear, targetMonth, clampedDay);
+}
+
+function generateServerSeriesDates(item: {
+  kind: SubscriptionKind;
+  frequency: RecurrenceFrequency | null;
+  custom_interval: number | null;
+  custom_unit: CustomRecurrenceUnit | null;
+  start_date: string;
+  end_date: string;
+}): string[] {
+  if (
+    !isValidServerCalendarDate(item.start_date) ||
+    !isValidServerCalendarDate(item.end_date) ||
+    item.end_date < item.start_date
+  ) {
+    return [];
+  }
+  if (item.kind === 'one_off') {
+    return [item.start_date];
+  }
+  const dates: string[] = [];
+  for (let k = 0; k < 10_000; k++) {
+    let nextDate: string;
+    switch (item.frequency) {
+      case 'weekly':
+        nextDate = serverAddDaysIso(item.start_date, k * 7);
+        break;
+      case 'biweekly':
+        nextDate = serverAddDaysIso(item.start_date, k * 14);
+        break;
+      case 'monthly':
+        nextDate = serverAddMonthsClamped(item.start_date, k);
+        break;
+      case 'quarterly':
+        nextDate = serverAddMonthsClamped(item.start_date, k * 3);
+        break;
+      case 'yearly':
+        nextDate = serverAddMonthsClamped(item.start_date, k * 12);
+        break;
+      case 'custom': {
+        const interval = item.custom_interval ?? 1;
+        if (item.custom_unit === 'days') {
+          nextDate = serverAddDaysIso(item.start_date, k * interval);
+        } else if (item.custom_unit === 'weeks') {
+          nextDate = serverAddDaysIso(item.start_date, k * interval * 7);
+        } else if (item.custom_unit === 'months') {
+          nextDate = serverAddMonthsClamped(item.start_date, k * interval);
+        } else {
+          return dates;
+        }
+        break;
+      }
+      default:
+        return dates;
+    }
+    if (nextDate > item.end_date) break;
+    dates.push(nextDate);
+  }
+  return dates;
+}
+
+function computeServerSplitBoundaries(
+  item: {
+    kind: SubscriptionKind;
+    frequency: RecurrenceFrequency | null;
+    custom_interval: number | null;
+    custom_unit: CustomRecurrenceUnit | null;
+    start_date: string;
+    end_date: string;
+  },
+  targetOriginalDate: string
+): { isFirstOccurrence: boolean; previousOccurrenceDate: string | null; isValidTarget: boolean } {
+  const dates = generateServerSeriesDates(item);
+  const idx = dates.indexOf(targetOriginalDate);
+  if (idx === -1) {
+    return { isFirstOccurrence: false, previousOccurrenceDate: null, isValidTarget: false };
+  }
+  if (idx === 0) {
+    return { isFirstOccurrence: true, previousOccurrenceDate: null, isValidTarget: true };
+  }
+  return {
+    isFirstOccurrence: false,
+    previousOccurrenceDate: dates[idx - 1],
+    isValidTarget: true,
+  };
+}
+
+function validateCalendarDate(value: unknown, label = 'Date'): string {
+  if (typeof value !== 'string' || !isValidServerCalendarDate(value)) {
+    throw new HttpError(400, `${label} must be a valid calendar date formatted as YYYY-MM-DD.`);
+  }
+  return value;
+}
+
+function validateSubscriptionName(value: unknown): string {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || name.length > VALIDATION_LIMITS.SUBSCRIPTION_NAME_MAX_LENGTH) {
+    throw new HttpError(
+      400,
+      `Subscription name is required (1–${VALIDATION_LIMITS.SUBSCRIPTION_NAME_MAX_LENGTH} characters).`
+    );
+  }
+  return name;
+}
+
+function validateSubscriptionKind(value: unknown): SubscriptionKind {
+  if (value === 'recurring' || value === 'one_off') return value;
+  throw new HttpError(400, 'Subscription kind must be recurring or one_off.');
+}
+
+function validateSubscriptionStatus(value: unknown): SubscriptionStatus {
+  if (value === 'active' || value === 'paused' || value === 'cancelled') return value;
+  throw new HttpError(400, 'Subscription status must be active, paused, or cancelled.');
+}
+
+function validateCurrencyCode(value: unknown): string {
+  if (value === undefined || value === null || value === '') return 'EUR';
+  if (typeof value !== 'string') {
+    throw new HttpError(400, 'Currency code must be a 3-letter uppercase ISO 4217 code.');
+  }
+  const code = value.trim().toUpperCase();
+  if (!VALIDATION_LIMITS.SUBSCRIPTION_CURRENCY_CODE_PATTERN.test(code)) {
+    throw new HttpError(400, 'Currency code must be a 3-letter uppercase ISO 4217 code.');
+  }
+  return code;
+}
+
+function validateCustomFxRate(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (
+    !Number.isFinite(num) ||
+    num <= 0 ||
+    num > VALIDATION_LIMITS.SUBSCRIPTION_MAX_CUSTOM_FX_RATE
+  ) {
+    throw new HttpError(
+      400,
+      `Custom FX rate must be greater than 0 and at most ${VALIDATION_LIMITS.SUBSCRIPTION_MAX_CUSTOM_FX_RATE}.`
+    );
+  }
+  return num;
+}
+
+function validateRecurrence(
+  kind: SubscriptionKind,
+  rawFrequency: unknown,
+  rawCustomInterval: unknown,
+  rawCustomUnit: unknown
+): {
+  frequency: RecurrenceFrequency | null;
+  customInterval: number | null;
+  customUnit: CustomRecurrenceUnit | null;
+} {
+  if (kind === 'one_off') {
+    if (rawFrequency !== undefined && rawFrequency !== null && rawFrequency !== '') {
+      throw new HttpError(400, 'One-off payments cannot specify a recurrence frequency.');
+    }
+    if (rawCustomInterval !== undefined && rawCustomInterval !== null && rawCustomInterval !== '') {
+      throw new HttpError(400, 'One-off payments cannot specify a custom recurrence interval.');
+    }
+    if (rawCustomUnit !== undefined && rawCustomUnit !== null && rawCustomUnit !== '') {
+      throw new HttpError(400, 'One-off payments cannot specify a custom recurrence unit.');
+    }
+    return { frequency: null, customInterval: null, customUnit: null };
+  }
+
+  const validFrequencies: readonly RecurrenceFrequency[] = [
+    'weekly',
+    'biweekly',
+    'monthly',
+    'quarterly',
+    'yearly',
+    'custom',
+  ];
+  if (
+    typeof rawFrequency !== 'string' ||
+    !(validFrequencies as readonly string[]).includes(rawFrequency)
+  ) {
+    throw new HttpError(400, 'Recurring subscriptions require a valid recurrence frequency.');
+  }
+  const frequency = rawFrequency as RecurrenceFrequency;
+
+  if (frequency === 'custom') {
+    const interval =
+      typeof rawCustomInterval === 'number' ? rawCustomInterval : Number(rawCustomInterval);
+    if (
+      !Number.isInteger(interval) ||
+      interval < VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MIN ||
+      interval > VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MAX
+    ) {
+      throw new HttpError(
+        400,
+        `Custom recurrence interval must be an integer between ${VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MIN} and ${VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MAX}.`
+      );
+    }
+    if (rawCustomUnit !== 'days' && rawCustomUnit !== 'weeks' && rawCustomUnit !== 'months') {
+      throw new HttpError(400, 'Custom recurrence unit must be days, weeks, or months.');
+    }
+    return { frequency, customInterval: interval, customUnit: rawCustomUnit };
+  }
+
+  if (rawCustomInterval !== undefined && rawCustomInterval !== null && rawCustomInterval !== '') {
+    throw new HttpError(400, 'Custom interval is only allowed when frequency is custom.');
+  }
+  if (rawCustomUnit !== undefined && rawCustomUnit !== null && rawCustomUnit !== '') {
+    throw new HttpError(400, 'Custom unit is only allowed when frequency is custom.');
+  }
+  return { frequency, customInterval: null, customUnit: null };
+}
+
+function validateSubscriptionDateRange(
+  kind: SubscriptionKind,
+  rawStartDate: unknown,
+  rawEndDate: unknown
+): { startDate: string; endDate: string } {
+  const startDate = validateCalendarDate(rawStartDate, 'Start date');
+  if (kind === 'one_off') {
+    if (rawEndDate !== undefined && rawEndDate !== null && rawEndDate !== '') {
+      const providedEnd = validateCalendarDate(rawEndDate, 'End date');
+      if (providedEnd !== startDate) {
+        throw new HttpError(400, 'One-off payment end date must match its start date.');
+      }
+    }
+    return { startDate, endDate: startDate };
+  }
+
+  const endDate = validateCalendarDate(rawEndDate, 'End date');
+  if (endDate < startDate) {
+    throw new HttpError(400, 'End date must be on or after the start date.');
+  }
+  const maxEndDate = serverAddMonthsClamped(
+    startDate,
+    VALIDATION_LIMITS.SUBSCRIPTION_MAX_SPAN_YEARS * 12
+  );
+  if (endDate > maxEndDate) {
+    throw new HttpError(
+      400,
+      `Subscription date span cannot exceed ${VALIDATION_LIMITS.SUBSCRIPTION_MAX_SPAN_YEARS} years.`
+    );
+  }
+  return { startDate, endDate };
+}
+
+function validateWebsiteDomain(value: unknown): string {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value !== 'string') {
+    throw new HttpError(400, 'Website domain must be a string.');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  const cleaned = trimmed
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split(/[/?#:]/)[0];
+  if (
+    !cleaned ||
+    cleaned.length > VALIDATION_LIMITS.SUBSCRIPTION_DOMAIN_MAX_LENGTH ||
+    !VALIDATION_LIMITS.SUBSCRIPTION_DOMAIN_PATTERN.test(cleaned)
+  ) {
+    throw new HttpError(400, 'Please enter a valid website domain (e.g. spotify.com).');
+  }
+  return cleaned;
+}
+
+function validateReminderDaysBefore(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (
+    !Number.isInteger(num) ||
+    num < 0 ||
+    num > VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX
+  ) {
+    throw new HttpError(
+      400,
+      `Reminder lead time must be an integer between 0 and ${VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX} days.`
+    );
+  }
+  return num;
+}
+
+function validateDefaultReminderDays(value: unknown): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (
+    !Number.isInteger(num) ||
+    num < 0 ||
+    num > VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX
+  ) {
+    throw new HttpError(
+      400,
+      `Default reminder lead time must be an integer between 0 and ${VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX} days.`
+    );
+  }
+  return num;
+}
+
 function sanitizeOAuthMode(raw: unknown): 'signin' | 'signup' {
   return raw === 'signup' ? 'signup' : 'signin';
 }
@@ -333,11 +840,13 @@ function buildOAuthErrorRedirect(
 export interface CreateAppOptions {
   staticDir?: string;
   oauthFetch?: typeof fetch;
+  fxFetch?: typeof fetch;
 }
 
 export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
   const app = express();
   const oauthFetch: typeof fetch = options.oauthFetch ?? globalThis.fetch;
+  const fxService = createFxService({ fetchImpl: options.fxFetch ?? globalThis.fetch });
   app.set('trust proxy', 1);
 
   // Security headers
@@ -420,6 +929,14 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
       googleEnabled: isGoogleOAuthConfigured(),
     });
   });
+
+  app.get(
+    '/api/fx-rates',
+    asyncHandler(async (_req, res) => {
+      const snapshot = await fxService.getRates();
+      res.json(snapshot);
+    })
+  );
 
   // ===========================================================================
   // EMAIL / PASSWORD AUTHENTICATION
@@ -839,12 +1356,14 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         const [
           personalAccRes,
           personalEntRes,
+          personalSubRes,
           familyRowRes,
           familyMembersRes,
           familyAccRes,
           sharedPersonalAccRes,
           familyEntRes,
           sharedPersonalEntRes,
+          familySubRes,
           allUsersRes,
         ] = await Promise.all([
           pool.query<AccountQueryRow>(
@@ -857,6 +1376,12 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
             `${ENTRY_SELECT}
              WHERE e.scope = 'personal' AND e.owner_id = $1
              ORDER BY e.entry_date DESC, e.created_at DESC`,
+            [user.uid]
+          ),
+          pool.query<SubscriptionQueryRow>(
+            `${SUBSCRIPTION_SELECT}
+             WHERE s.scope = 'personal' AND s.owner_id = $1
+             ORDER BY s.created_at ASC`,
             [user.uid]
           ),
           activeFamilyId
@@ -915,9 +1440,22 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
                 [activeFamilyId]
               )
             : Promise.resolve({ rows: [] }),
+          activeFamilyId
+            ? pool.query<SubscriptionQueryRow>(
+                `${SUBSCRIPTION_SELECT}
+                 WHERE s.scope = 'family' AND s.family_id = $1
+                 ORDER BY s.created_at ASC`,
+                [activeFamilyId]
+              )
+            : Promise.resolve({ rows: [] }),
           user.role === 'admin'
             ? pool.query<UserRow>('SELECT * FROM users ORDER BY created_at DESC')
             : Promise.resolve({ rows: [] }),
+        ]);
+
+        const [personalSubscriptions, familySubscriptions] = await Promise.all([
+          attachOverridesToSubscriptions(pool, personalSubRes.rows),
+          attachOverridesToSubscriptions(pool, familySubRes.rows),
         ]);
 
         let family: FamilyWorkspace | null = null;
@@ -949,6 +1487,8 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           personalEntries: personalEntRes.rows.map(mapEntryRow),
           familyEntries: familyEntRes.rows.map(mapEntryRow),
           sharedPersonalEntries: sharedPersonalEntRes.rows.map(mapEntryRow),
+          personalSubscriptions,
+          familySubscriptions,
           allUsers: allUsersRes.rows.map(mapUserRow),
         });
       },
@@ -985,12 +1525,19 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
 
         const rawAccounts = (req.body as Record<string, unknown>).accounts;
         const rawEntries = (req.body as Record<string, unknown>).entries;
+        const rawSubscriptionsInput = (req.body as Record<string, unknown>).subscriptions;
         if (!Array.isArray(rawAccounts)) {
           throw new HttpError(400, 'accounts must be an array.');
         }
         if (!Array.isArray(rawEntries)) {
           throw new HttpError(400, 'entries must be an array.');
         }
+        if (rawSubscriptionsInput !== undefined && !Array.isArray(rawSubscriptionsInput)) {
+          throw new HttpError(400, 'subscriptions must be an array.');
+        }
+        const rawSubscriptions: unknown[] = Array.isArray(rawSubscriptionsInput)
+          ? rawSubscriptionsInput
+          : [];
         if (rawAccounts.length > VALIDATION_LIMITS.SYNC_MAX_ACCOUNTS) {
           throw new HttpError(
             400,
@@ -1003,14 +1550,25 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
             `Guest sync batch cannot exceed ${VALIDATION_LIMITS.SYNC_MAX_ENTRIES} entries.`
           );
         }
+        if (rawSubscriptions.length > VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS) {
+          throw new HttpError(
+            400,
+            `Guest sync batch cannot exceed ${VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS} subscriptions.`
+          );
+        }
 
         // Empty payload no-op (no DB writes, no guest_sync_batches row)
-        if (rawAccounts.length === 0 && rawEntries.length === 0) {
+        if (
+          rawAccounts.length === 0 &&
+          rawEntries.length === 0 &&
+          rawSubscriptions.length === 0
+        ) {
           const emptyResult: GuestSyncResponse = {
             ok: true,
             alreadySynced: false,
             accountsImported: 0,
             entriesImported: 0,
+            subscriptionsImported: 0,
             accountIdMap: {},
           };
           res.json(emptyResult);
@@ -1286,6 +1844,185 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           }
         }
 
+        // 5b. Subscriptions validation (scope is unconditionally forced to personal on import)
+        interface ValidatedSyncSubscriptionOverride {
+          originalDate: string;
+          action: SubscriptionOverrideAction;
+          overrideDate: string | null;
+          overrideAmountCents: number | null;
+          overrideNote: string | null;
+          createdAt: string;
+          updatedAt: string;
+        }
+
+        interface ValidatedSyncSubscription {
+          clientId: string;
+          name: string;
+          kind: SubscriptionKind;
+          status: SubscriptionStatus;
+          amountCents: number;
+          currencyCode: string;
+          customFxRate: number | null;
+          frequency: RecurrenceFrequency | null;
+          customInterval: number | null;
+          customUnit: CustomRecurrenceUnit | null;
+          startDate: string;
+          endDate: string;
+          websiteDomain: string;
+          reminderDaysBefore: number | null;
+          note: string;
+          statusChangedAt: string | null;
+          overrides: ValidatedSyncSubscriptionOverride[];
+          createdAt: string;
+          updatedAt: string;
+        }
+
+        const validatedSubscriptions: ValidatedSyncSubscription[] = [];
+        const seenSubscriptionClientIds = new Set<string>();
+
+        for (const item of rawSubscriptions) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw new HttpError(400, 'Each guest subscription must be an object.');
+          }
+          const sub = item as Record<string, unknown>;
+          const clientId = sub.clientId;
+          if (
+            typeof clientId !== 'string' ||
+            clientId.length < 1 ||
+            clientId.length > VALIDATION_LIMITS.ID_MAX_LENGTH ||
+            !VALIDATION_LIMITS.ID_PATTERN.test(clientId)
+          ) {
+            throw new HttpError(400, 'Each guest subscription must have a valid clientId.');
+          }
+          if (seenSubscriptionClientIds.has(clientId)) {
+            throw new HttpError(400, 'Duplicate subscription clientId in guest sync payload.');
+          }
+          seenSubscriptionClientIds.add(clientId);
+
+          const name = validateSubscriptionName(sub.name);
+          const kind = validateSubscriptionKind(sub.kind);
+          const status = validateSubscriptionStatus(sub.status ?? 'active');
+          if (typeof sub.amount !== 'number') {
+            throw new HttpError(400, 'Please provide a valid amount.');
+          }
+          const amountCents = amountToCents(sub.amount, false, false);
+          if (amountCents <= 0) {
+            throw new HttpError(400, 'Amount must be greater than 0.');
+          }
+          const currencyCode = validateCurrencyCode(sub.currencyCode);
+          const customFxRate = validateCustomFxRate(sub.customFxRate);
+          const { frequency, customInterval, customUnit } = validateRecurrence(
+            kind,
+            sub.frequency,
+            sub.customInterval,
+            sub.customUnit
+          );
+          const { startDate, endDate } = validateSubscriptionDateRange(
+            kind,
+            sub.startDate,
+            sub.endDate
+          );
+          const websiteDomain = validateWebsiteDomain(sub.websiteDomain);
+          const reminderDaysBefore = validateReminderDaysBefore(sub.reminderDaysBefore);
+          if (sub.note !== undefined && typeof sub.note !== 'string') {
+            throw new HttpError(400, 'Subscription note must be a string.');
+          }
+          const note = validateNote(sub.note);
+          const statusChangedAt =
+            status === 'active'
+              ? null
+              : sub.statusChangedAt !== undefined &&
+                  sub.statusChangedAt !== null &&
+                  sub.statusChangedAt !== ''
+                ? validateCalendarDate(sub.statusChangedAt, 'Status changed date')
+                : todayDateString();
+
+          const rawOverrides = sub.overrides;
+          if (rawOverrides !== undefined && !Array.isArray(rawOverrides)) {
+            throw new HttpError(400, 'Subscription overrides must be an array.');
+          }
+          const ovList: unknown[] = Array.isArray(rawOverrides) ? rawOverrides : [];
+          if (ovList.length > VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM) {
+            throw new HttpError(
+              400,
+              `A subscription cannot exceed ${VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM} overrides in guest sync.`
+            );
+          }
+
+          const validatedOverrides: ValidatedSyncSubscriptionOverride[] = [];
+          const seenOriginalDates = new Set<string>();
+          for (const rawOv of ovList) {
+            if (!rawOv || typeof rawOv !== 'object' || Array.isArray(rawOv)) {
+              throw new HttpError(400, 'Each subscription override must be an object.');
+            }
+            const ov = rawOv as Record<string, unknown>;
+            const originalDate = validateCalendarDate(ov.originalDate, 'Original occurrence date');
+            if (seenOriginalDates.has(originalDate)) {
+              throw new HttpError(400, 'Duplicate override originalDate in guest sync payload.');
+            }
+            seenOriginalDates.add(originalDate);
+
+            if (ov.action !== 'skip' && ov.action !== 'modify') {
+              throw new HttpError(400, 'Override action must be skip or modify.');
+            }
+            let overrideDate: string | null = null;
+            let overrideAmountCents: number | null = null;
+            let overrideNote: string | null = null;
+            if (ov.action === 'modify') {
+              if (
+                ov.overrideDate !== undefined &&
+                ov.overrideDate !== null &&
+                ov.overrideDate !== ''
+              ) {
+                overrideDate = validateCalendarDate(ov.overrideDate, 'Override date');
+              }
+              if (ov.overrideAmount !== undefined && ov.overrideAmount !== null) {
+                if (typeof ov.overrideAmount !== 'number') {
+                  throw new HttpError(400, 'Please provide a valid override amount.');
+                }
+                overrideAmountCents = amountToCents(ov.overrideAmount, false, false);
+              }
+              if (ov.overrideNote !== undefined && ov.overrideNote !== null) {
+                if (typeof ov.overrideNote !== 'string') {
+                  throw new HttpError(400, 'Override note must be a string.');
+                }
+                overrideNote = validateNote(ov.overrideNote);
+              }
+            }
+            validatedOverrides.push({
+              originalDate,
+              action: ov.action,
+              overrideDate,
+              overrideAmountCents,
+              overrideNote,
+              createdAt: normalizeSyncTimestamp(ov.createdAt, serverNowIso),
+              updatedAt: normalizeSyncTimestamp(ov.updatedAt, serverNowIso),
+            });
+          }
+
+          validatedSubscriptions.push({
+            clientId,
+            name,
+            kind,
+            status,
+            amountCents,
+            currencyCode,
+            customFxRate,
+            frequency,
+            customInterval,
+            customUnit,
+            startDate,
+            endDate,
+            websiteDomain,
+            reminderDaysBefore,
+            note,
+            statusChangedAt,
+            overrides: validatedOverrides,
+            createdAt: normalizeSyncTimestamp(sub.createdAt, serverNowIso),
+            updatedAt: normalizeSyncTimestamp(sub.updatedAt, serverNowIso),
+          });
+        }
+
         // 6. Single PostgreSQL ACID transaction with user-level serialization & idempotency
         const syncResponse = await withTransaction(pool, async (client): Promise<GuestSyncResponse> => {
           const lockedUser = await client.query<{ uid: string; status: ApprovalStatus }>(
@@ -1302,9 +2039,10 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           const existingBatch = await client.query<{
             accounts_imported: number;
             entries_imported: number;
+            subscriptions_imported: number;
             account_id_map: Record<string, string> | null;
           }>(
-            `SELECT accounts_imported, entries_imported, account_id_map
+            `SELECT accounts_imported, entries_imported, subscriptions_imported, account_id_map
                FROM guest_sync_batches
               WHERE user_id = $1 AND sync_id = $2`,
             [user.uid, syncId]
@@ -1316,6 +2054,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
               alreadySynced: true,
               accountsImported: Number(batch.accounts_imported),
               entriesImported: Number(batch.entries_imported),
+              subscriptionsImported: Number(batch.subscriptions_imported ?? 0),
               accountIdMap:
                 batch.account_id_map && typeof batch.account_id_map === 'object'
                   ? batch.account_id_map
@@ -1325,52 +2064,54 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
 
           // Generate fresh server IDs & deterministic mapping
           const accountIdMap: Record<string, string> = {};
-          const accIds: string[] = [];
-          const accNames: string[] = [];
-          const accCategories: string[] = [];
-          const accBalanceCents: string[] = [];
-          const accCreatedAts: string[] = [];
-          const accUpdatedAts: string[] = [];
+          if (validatedAccounts.length > 0) {
+            const accIds: string[] = [];
+            const accNames: string[] = [];
+            const accCategories: string[] = [];
+            const accBalanceCents: string[] = [];
+            const accCreatedAts: string[] = [];
+            const accUpdatedAts: string[] = [];
 
-          for (const acc of validatedAccounts) {
-            const serverAccId = generateServerId('acc');
-            accountIdMap[acc.clientId] = serverAccId;
-            accIds.push(serverAccId);
-            accNames.push(acc.name);
-            accCategories.push(acc.category);
-            accBalanceCents.push(String(acc.computedBalanceCents));
-            accCreatedAts.push(acc.createdAt);
-            accUpdatedAts.push(acc.updatedAt);
+            for (const acc of validatedAccounts) {
+              const serverAccId = generateServerId('acc');
+              accountIdMap[acc.clientId] = serverAccId;
+              accIds.push(serverAccId);
+              accNames.push(acc.name);
+              accCategories.push(acc.category);
+              accBalanceCents.push(String(acc.computedBalanceCents));
+              accCreatedAts.push(acc.createdAt);
+              accUpdatedAts.push(acc.updatedAt);
+            }
+
+            await client.query(
+              `INSERT INTO accounts (
+                 id, name, category, scope, owner_id, family_id,
+                 balance_cents, visible_to_family, shared_family_id,
+                 created_at, updated_at
+               )
+               SELECT
+                 v.id, v.name, v.category, 'personal', $1, NULL,
+                 v.balance_cents, FALSE, NULL,
+                 v.created_at, v.updated_at
+               FROM UNNEST(
+                 $2::text[],
+                 $3::text[],
+                 $4::text[],
+                 $5::bigint[],
+                 $6::timestamptz[],
+                 $7::timestamptz[]
+               ) AS v(id, name, category, balance_cents, created_at, updated_at)`,
+              [
+                user.uid,
+                accIds,
+                accNames,
+                accCategories,
+                accBalanceCents,
+                accCreatedAts,
+                accUpdatedAts,
+              ]
+            );
           }
-
-          await client.query(
-            `INSERT INTO accounts (
-               id, name, category, scope, owner_id, family_id,
-               balance_cents, visible_to_family, shared_family_id,
-               created_at, updated_at
-             )
-             SELECT
-               v.id, v.name, v.category, 'personal', $1, NULL,
-               v.balance_cents, FALSE, NULL,
-               v.created_at, v.updated_at
-             FROM UNNEST(
-               $2::text[],
-               $3::text[],
-               $4::text[],
-               $5::bigint[],
-               $6::timestamptz[],
-               $7::timestamptz[]
-             ) AS v(id, name, category, balance_cents, created_at, updated_at)`,
-            [
-              user.uid,
-              accIds,
-              accNames,
-              accCategories,
-              accBalanceCents,
-              accCreatedAts,
-              accUpdatedAts,
-            ]
-          );
 
           if (validatedEntries.length > 0) {
             const transferGroupIdMap = new Map<string, string>();
@@ -1466,15 +2207,81 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
             );
           }
 
+          if (validatedSubscriptions.length > 0) {
+            for (const sub of validatedSubscriptions) {
+              const serverSubId = generateServerId('sub');
+              await client.query(
+                `INSERT INTO subscriptions (
+                   id, name, scope, owner_id, family_id, kind, status,
+                   amount_cents, currency_code, custom_fx_rate,
+                   frequency, custom_interval, custom_unit,
+                   start_date, end_date, website_domain, reminder_days_before,
+                   note, status_changed_at, created_at, updated_at
+                 ) VALUES (
+                   $1, $2, 'personal', $3, NULL, $4, $5,
+                   $6, $7, $8,
+                   $9, $10, $11,
+                   $12, $13, $14, $15,
+                   $16, $17, $18, $19
+                 )`,
+                [
+                  serverSubId,
+                  sub.name,
+                  user.uid,
+                  sub.kind,
+                  sub.status,
+                  sub.amountCents,
+                  sub.currencyCode,
+                  sub.customFxRate,
+                  sub.frequency,
+                  sub.customInterval,
+                  sub.customUnit,
+                  sub.startDate,
+                  sub.endDate,
+                  sub.websiteDomain,
+                  sub.reminderDaysBefore,
+                  sub.note,
+                  sub.statusChangedAt,
+                  sub.createdAt,
+                  sub.updatedAt,
+                ]
+              );
+
+              for (const ov of sub.overrides) {
+                const serverOvId = generateServerId('sov');
+                await client.query(
+                  `INSERT INTO subscription_overrides (
+                     id, subscription_id, original_date, action,
+                     override_date, override_amount_cents, override_note,
+                     created_at, updated_at
+                   ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+                  [
+                    serverOvId,
+                    serverSubId,
+                    ov.originalDate,
+                    ov.action,
+                    ov.overrideDate,
+                    ov.overrideAmountCents,
+                    ov.overrideNote,
+                    ov.createdAt,
+                    ov.updatedAt,
+                  ]
+                );
+              }
+            }
+          }
+
           await client.query(
             `INSERT INTO guest_sync_batches (
-               user_id, sync_id, accounts_imported, entries_imported, account_id_map
-             ) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+               user_id, sync_id, accounts_imported, entries_imported,
+               subscriptions_imported, account_id_map
+             ) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
             [
               user.uid,
               syncId,
               validatedAccounts.length,
               validatedEntries.length,
+              validatedSubscriptions.length,
               JSON.stringify(accountIdMap),
             ]
           );
@@ -1484,6 +2291,7 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
             alreadySynced: false,
             accountsImported: validatedAccounts.length,
             entriesImported: validatedEntries.length,
+            subscriptionsImported: validatedSubscriptions.length,
             accountIdMap,
           };
         });
@@ -2176,6 +2984,711 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
   );
 
   // ===========================================================================
+  // SUBSCRIPTION CALENDAR CRUD, STATUS & OCCURRENCE OVERRIDES
+  // ===========================================================================
+  app.post(
+    '/api/subscriptions',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        const name = validateSubscriptionName(req.body?.name);
+        const scope = validateScope(req.body?.scope);
+        const kind = validateSubscriptionKind(req.body?.kind);
+        const amountCents = amountToCents(req.body?.amount, false, false);
+        const currencyCode = validateCurrencyCode(req.body?.currencyCode);
+        const customFxRate = validateCustomFxRate(req.body?.customFxRate);
+        const { frequency, customInterval, customUnit } = validateRecurrence(
+          kind,
+          req.body?.frequency,
+          req.body?.customInterval,
+          req.body?.customUnit
+        );
+        const { startDate, endDate } = validateSubscriptionDateRange(
+          kind,
+          req.body?.startDate,
+          req.body?.endDate
+        );
+        const websiteDomain = validateWebsiteDomain(req.body?.websiteDomain);
+        const reminderDaysBefore = validateReminderDaysBefore(req.body?.reminderDaysBefore);
+        const note = validateNote(req.body?.note);
+
+        const subscription = await withTransaction(pool, async (client) => {
+          const activeFamilyId = await getVerifiedActiveFamilyId(client, user);
+          if (scope === 'family' && !activeFamilyId) {
+            throw new HttpError(400, 'Join or create a Family workspace first.');
+          }
+          const familyId = scope === 'family' ? activeFamilyId : null;
+          const subscriptionId = generateServerId('sub');
+
+          await client.query(
+            `INSERT INTO subscriptions (
+               id, name, scope, owner_id, family_id, kind, status,
+               amount_cents, currency_code, custom_fx_rate,
+               frequency, custom_interval, custom_unit,
+               start_date, end_date, website_domain, reminder_days_before,
+               note, status_changed_at
+             ) VALUES (
+               $1, $2, $3, $4, $5, $6, 'active',
+               $7, $8, $9,
+               $10, $11, $12,
+               $13, $14, $15, $16,
+               $17, NULL
+             )`,
+            [
+              subscriptionId,
+              name,
+              scope,
+              user.uid,
+              familyId,
+              kind,
+              amountCents,
+              currencyCode,
+              customFxRate,
+              frequency,
+              customInterval,
+              customUnit,
+              startDate,
+              endDate,
+              websiteDomain,
+              reminderDaysBefore,
+              note,
+            ]
+          );
+
+          return fetchSubscriptionWithOverrides(client, subscriptionId);
+        });
+
+        res.status(201).json({ subscription });
+      },
+      { approved: true }
+    )
+  );
+
+  app.patch(
+    '/api/subscriptions/:id',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        const subscriptionId = String(req.params.id);
+        const rawEditScope = req.body?.editScope;
+        if (
+          rawEditScope !== undefined &&
+          rawEditScope !== 'this' &&
+          rawEditScope !== 'this_and_future' &&
+          rawEditScope !== 'all'
+        ) {
+          throw new HttpError(400, 'editScope must be this, this_and_future, or all.');
+        }
+
+        const result = await withTransaction(pool, async (client) => {
+          const activeFamilyId = await getVerifiedActiveFamilyId(client, user);
+          const found = await client.query<{
+            id: string;
+            name: string;
+            scope: WorkspaceScope;
+            owner_id: string;
+            family_id: string | null;
+            kind: SubscriptionKind;
+            status: SubscriptionStatus;
+            amount_cents: string | number;
+            currency_code: string;
+            custom_fx_rate: number | null;
+            frequency: RecurrenceFrequency | null;
+            custom_interval: number | null;
+            custom_unit: CustomRecurrenceUnit | null;
+            start_date: string;
+            end_date: string;
+            website_domain: string;
+            reminder_days_before: number | null;
+            note: string;
+            status_changed_at: string | null;
+          }>('SELECT * FROM subscriptions WHERE id = $1 FOR UPDATE', [subscriptionId]);
+
+          const row = found.rows[0];
+          if (!row) {
+            throw new HttpError(404, 'Subscription not found.');
+          }
+          if (!canMutateSubscriptionRow(row, user.uid, activeFamilyId)) {
+            throw new HttpError(403, 'You do not have permission to edit this subscription.');
+          }
+
+          const editScope: SubscriptionEditScope =
+            row.kind === 'one_off' ? 'all' : (rawEditScope ?? 'all');
+          const clearOverrides = req.body?.clearOverrides === true;
+
+          if (editScope === 'this') {
+            const occurrenceDate = validateCalendarDate(
+              req.body?.occurrenceDate,
+              'Occurrence date'
+            );
+            const rawNextDate =
+              req.body?.overrideDate !== undefined ? req.body.overrideDate : req.body?.startDate;
+            let overrideDate: string | null = null;
+            if (rawNextDate !== undefined && rawNextDate !== null && rawNextDate !== '') {
+              const nextDate = validateCalendarDate(rawNextDate, 'Override date');
+              overrideDate = nextDate !== occurrenceDate ? nextDate : null;
+            }
+
+            let overrideAmountCents: number | null = null;
+            if (req.body?.amount !== undefined) {
+              const nextCents = amountToCents(req.body.amount, false, false);
+              overrideAmountCents = nextCents !== Number(row.amount_cents) ? nextCents : null;
+            }
+
+            let overrideNote: string | null = null;
+            if (req.body?.note !== undefined) {
+              const nextNote = validateNote(req.body.note);
+              overrideNote = nextNote !== row.note ? nextNote : null;
+            }
+
+            const overrideId = generateServerId('sov');
+            await client.query(
+              `INSERT INTO subscription_overrides (
+                 id, subscription_id, original_date, action,
+                 override_date, override_amount_cents, override_note
+               ) VALUES ($1, $2, $3, 'modify', $4, $5, $6)
+               ON CONFLICT (subscription_id, original_date) DO UPDATE
+               SET action = 'modify',
+                   override_date = EXCLUDED.override_date,
+                   override_amount_cents = EXCLUDED.override_amount_cents,
+                   override_note = EXCLUDED.override_note,
+                   updated_at = NOW()`,
+              [
+                overrideId,
+                row.id,
+                occurrenceDate,
+                overrideDate,
+                overrideAmountCents,
+                overrideNote,
+              ]
+            );
+
+            const subscription = await fetchSubscriptionWithOverrides(client, row.id);
+            return { subscription };
+          }
+
+          const nextName =
+            req.body?.name !== undefined ? validateSubscriptionName(req.body.name) : row.name;
+          const nextKind =
+            req.body?.kind !== undefined ? validateSubscriptionKind(req.body.kind) : row.kind;
+          const nextAmountCents =
+            req.body?.amount !== undefined
+              ? amountToCents(req.body.amount, false, false)
+              : Number(row.amount_cents);
+          const nextCurrencyCode =
+            req.body?.currencyCode !== undefined
+              ? validateCurrencyCode(req.body.currencyCode)
+              : row.currency_code;
+          const nextCustomFxRate =
+            req.body?.customFxRate !== undefined
+              ? validateCustomFxRate(req.body.customFxRate)
+              : row.custom_fx_rate;
+
+          const rawFreq =
+            req.body?.frequency !== undefined
+              ? req.body.frequency
+              : nextKind === 'one_off'
+                ? null
+                : row.frequency;
+          const rawCustomInterval =
+            req.body?.customInterval !== undefined
+              ? req.body.customInterval
+              : rawFreq === 'custom'
+                ? row.custom_interval
+                : null;
+          const rawCustomUnit =
+            req.body?.customUnit !== undefined
+              ? req.body.customUnit
+              : rawFreq === 'custom'
+                ? row.custom_unit
+                : null;
+          const { frequency, customInterval, customUnit } = validateRecurrence(
+            nextKind,
+            rawFreq,
+            rawCustomInterval,
+            rawCustomUnit
+          );
+
+          const nextWebsiteDomain =
+            req.body?.websiteDomain !== undefined
+              ? validateWebsiteDomain(req.body.websiteDomain)
+              : row.website_domain;
+          const nextReminderDaysBefore =
+            req.body?.reminderDaysBefore !== undefined
+              ? validateReminderDaysBefore(req.body.reminderDaysBefore)
+              : row.reminder_days_before;
+          const nextNote =
+            req.body?.note !== undefined ? validateNote(req.body.note) : row.note;
+
+          if (editScope === 'this_and_future') {
+            if (row.kind !== 'recurring') {
+              throw new HttpError(400, 'Series split is only supported for recurring subscriptions.');
+            }
+            const occurrenceDate = validateCalendarDate(
+              req.body?.occurrenceDate,
+              'Occurrence date'
+            );
+            const boundaries = computeServerSplitBoundaries(row, occurrenceDate);
+            if (!boundaries.isValidTarget) {
+              throw new HttpError(400, 'Occurrence date does not belong to this recurring series.');
+            }
+
+            if (boundaries.isFirstOccurrence) {
+              const { startDate, endDate } = validateSubscriptionDateRange(
+                nextKind,
+                req.body?.startDate !== undefined ? req.body.startDate : row.start_date,
+                req.body?.endDate !== undefined
+                  ? req.body.endDate
+                  : nextKind === 'one_off'
+                    ? (req.body?.startDate ?? row.start_date)
+                    : row.end_date
+              );
+              await client.query(
+                `UPDATE subscriptions
+                    SET name = $1,
+                        kind = $2,
+                        amount_cents = $3,
+                        currency_code = $4,
+                        custom_fx_rate = $5,
+                        frequency = $6,
+                        custom_interval = $7,
+                        custom_unit = $8,
+                        start_date = $9,
+                        end_date = $10,
+                        website_domain = $11,
+                        reminder_days_before = $12,
+                        note = $13,
+                        updated_at = NOW()
+                  WHERE id = $14`,
+                [
+                  nextName,
+                  nextKind,
+                  nextAmountCents,
+                  nextCurrencyCode,
+                  nextCustomFxRate,
+                  frequency,
+                  customInterval,
+                  customUnit,
+                  startDate,
+                  endDate,
+                  nextWebsiteDomain,
+                  nextReminderDaysBefore,
+                  nextNote,
+                  row.id,
+                ]
+              );
+              if (clearOverrides) {
+                await client.query(
+                  'DELETE FROM subscription_overrides WHERE subscription_id = $1',
+                  [row.id]
+                );
+              } else {
+                await client.query(
+                  `DELETE FROM subscription_overrides
+                    WHERE subscription_id = $1 AND (original_date < $2 OR original_date > $3)`,
+                  [row.id, startDate, endDate]
+                );
+              }
+              const subscription = await fetchSubscriptionWithOverrides(client, row.id);
+              return { subscription };
+            }
+
+            // Split series: truncate prior series at previousOccurrenceDate, create new series from occurrenceDate
+            const splitStartRaw =
+              req.body?.startDate !== undefined ? req.body.startDate : occurrenceDate;
+            const splitEndRaw =
+              req.body?.endDate !== undefined
+                ? req.body.endDate
+                : nextKind === 'one_off'
+                  ? splitStartRaw
+                  : row.end_date;
+            const { startDate: newStartDate, endDate: newEndDate } = validateSubscriptionDateRange(
+              nextKind,
+              splitStartRaw,
+              splitEndRaw
+            );
+
+            await client.query(
+              'UPDATE subscriptions SET end_date = $1, updated_at = NOW() WHERE id = $2',
+              [boundaries.previousOccurrenceDate, row.id]
+            );
+
+            const newSubId = generateServerId('sub');
+            await client.query(
+              `INSERT INTO subscriptions (
+                 id, name, scope, owner_id, family_id, kind, status,
+                 amount_cents, currency_code, custom_fx_rate,
+                 frequency, custom_interval, custom_unit,
+                 start_date, end_date, website_domain, reminder_days_before,
+                 note, status_changed_at
+               ) VALUES (
+                 $1, $2, $3, $4, $5, $6, $7,
+                 $8, $9, $10,
+                 $11, $12, $13,
+                 $14, $15, $16, $17,
+                 $18, $19
+               )`,
+              [
+                newSubId,
+                nextName,
+                row.scope,
+                user.uid,
+                row.family_id,
+                nextKind,
+                row.status,
+                nextAmountCents,
+                nextCurrencyCode,
+                nextCustomFxRate,
+                frequency,
+                customInterval,
+                customUnit,
+                newStartDate,
+                newEndDate,
+                nextWebsiteDomain,
+                nextReminderDaysBefore,
+                nextNote,
+                row.status_changed_at,
+              ]
+            );
+
+            if (clearOverrides) {
+              await client.query(
+                `DELETE FROM subscription_overrides
+                  WHERE subscription_id = $1 AND original_date >= $2`,
+                [row.id, occurrenceDate]
+              );
+            } else {
+              await client.query(
+                `UPDATE subscription_overrides
+                    SET subscription_id = $1, updated_at = NOW()
+                  WHERE subscription_id = $2 AND original_date >= $3`,
+                [newSubId, row.id, occurrenceDate]
+              );
+              await client.query(
+                `DELETE FROM subscription_overrides
+                  WHERE subscription_id = $1 AND (original_date < $2 OR original_date > $3)`,
+                [newSubId, newStartDate, newEndDate]
+              );
+            }
+
+            const [priorSubscription, newSubscription] = await Promise.all([
+              fetchSubscriptionWithOverrides(client, row.id),
+              fetchSubscriptionWithOverrides(client, newSubId),
+            ]);
+            return { subscription: priorSubscription, splitSubscription: newSubscription };
+          }
+
+          // editScope === 'all'
+          const { startDate, endDate } = validateSubscriptionDateRange(
+            nextKind,
+            req.body?.startDate !== undefined ? req.body.startDate : row.start_date,
+            req.body?.endDate !== undefined
+              ? req.body.endDate
+              : nextKind === 'one_off'
+                ? (req.body?.startDate ?? row.start_date)
+                : row.end_date
+          );
+
+          await client.query(
+            `UPDATE subscriptions
+                SET name = $1,
+                    kind = $2,
+                    amount_cents = $3,
+                    currency_code = $4,
+                    custom_fx_rate = $5,
+                    frequency = $6,
+                    custom_interval = $7,
+                    custom_unit = $8,
+                    start_date = $9,
+                    end_date = $10,
+                    website_domain = $11,
+                    reminder_days_before = $12,
+                    note = $13,
+                    updated_at = NOW()
+              WHERE id = $14`,
+            [
+              nextName,
+              nextKind,
+              nextAmountCents,
+              nextCurrencyCode,
+              nextCustomFxRate,
+              frequency,
+              customInterval,
+              customUnit,
+              startDate,
+              endDate,
+              nextWebsiteDomain,
+              nextReminderDaysBefore,
+              nextNote,
+              row.id,
+            ]
+          );
+
+          if (clearOverrides) {
+            await client.query(
+              'DELETE FROM subscription_overrides WHERE subscription_id = $1',
+              [row.id]
+            );
+          } else {
+            await client.query(
+              `DELETE FROM subscription_overrides
+                WHERE subscription_id = $1 AND (original_date < $2 OR original_date > $3)`,
+              [row.id, startDate, endDate]
+            );
+          }
+
+          const subscription = await fetchSubscriptionWithOverrides(client, row.id);
+          return { subscription };
+        });
+
+        res.json(result);
+      },
+      { approved: true }
+    )
+  );
+
+  app.patch(
+    '/api/subscriptions/:id/status',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        const subscriptionId = String(req.params.id);
+        const status = validateSubscriptionStatus(req.body?.status);
+
+        const subscription = await withTransaction(pool, async (client) => {
+          const activeFamilyId = await getVerifiedActiveFamilyId(client, user);
+          const found = await client.query<{
+            id: string;
+            scope: WorkspaceScope;
+            owner_id: string;
+            family_id: string | null;
+            kind: SubscriptionKind;
+            start_date: string;
+            end_date: string;
+          }>('SELECT id, scope, owner_id, family_id, kind, start_date, end_date FROM subscriptions WHERE id = $1 FOR UPDATE', [
+            subscriptionId,
+          ]);
+          const row = found.rows[0];
+          if (!row) {
+            throw new HttpError(404, 'Subscription not found.');
+          }
+          if (!canMutateSubscriptionRow(row, user.uid, activeFamilyId)) {
+            throw new HttpError(403, 'You do not have permission to update this subscription.');
+          }
+
+          if (status === 'active') {
+            await client.query(
+              `UPDATE subscriptions
+                  SET status = 'active', status_changed_at = NULL, updated_at = NOW()
+                WHERE id = $1`,
+              [row.id]
+            );
+          } else {
+            const effectiveDate =
+              req.body?.effectiveDate !== undefined &&
+              req.body?.effectiveDate !== null &&
+              req.body?.effectiveDate !== ''
+                ? validateCalendarDate(req.body.effectiveDate, 'Effective date')
+                : todayDateString();
+
+            let nextEndDate = row.end_date;
+            if (
+              req.body?.endDate !== undefined &&
+              req.body?.endDate !== null &&
+              req.body?.endDate !== ''
+            ) {
+              const candidateEnd = validateCalendarDate(req.body.endDate, 'End date');
+              if (row.kind === 'one_off' && candidateEnd !== row.start_date) {
+                throw new HttpError(400, 'One-off payment end date must match its start date.');
+              }
+              if (candidateEnd < row.start_date) {
+                throw new HttpError(400, 'End date must be on or after the start date.');
+              }
+              nextEndDate = candidateEnd;
+            }
+
+            await client.query(
+              `UPDATE subscriptions
+                  SET status = $1,
+                      status_changed_at = $2,
+                      end_date = $3,
+                      updated_at = NOW()
+                WHERE id = $4`,
+              [status, effectiveDate, nextEndDate, row.id]
+            );
+          }
+
+          return fetchSubscriptionWithOverrides(client, row.id);
+        });
+
+        res.json({ subscription });
+      },
+      { approved: true }
+    )
+  );
+
+  app.post(
+    '/api/subscriptions/:id/overrides',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        const subscriptionId = String(req.params.id);
+        const originalDate = validateCalendarDate(req.body?.originalDate, 'Original occurrence date');
+        const action = req.body?.action;
+        if (action !== 'skip' && action !== 'modify') {
+          throw new HttpError(400, 'Override action must be skip or modify.');
+        }
+
+        let overrideDate: string | null = null;
+        let overrideAmountCents: number | null = null;
+        let overrideNote: string | null = null;
+        if (action === 'modify') {
+          if (
+            req.body?.overrideDate !== undefined &&
+            req.body?.overrideDate !== null &&
+            req.body?.overrideDate !== ''
+          ) {
+            overrideDate = validateCalendarDate(req.body.overrideDate, 'Override date');
+          }
+          if (req.body?.overrideAmount !== undefined && req.body?.overrideAmount !== null) {
+            overrideAmountCents = amountToCents(req.body.overrideAmount, false, false);
+          }
+          if (req.body?.overrideNote !== undefined && req.body?.overrideNote !== null) {
+            if (typeof req.body.overrideNote !== 'string') {
+              throw new HttpError(400, 'Override note must be a string.');
+            }
+            overrideNote = validateNote(req.body.overrideNote);
+          }
+        }
+
+        const subscription = await withTransaction(pool, async (client) => {
+          const activeFamilyId = await getVerifiedActiveFamilyId(client, user);
+          const found = await client.query<{
+            id: string;
+            scope: WorkspaceScope;
+            owner_id: string;
+            family_id: string | null;
+          }>('SELECT id, scope, owner_id, family_id FROM subscriptions WHERE id = $1 FOR UPDATE', [
+            subscriptionId,
+          ]);
+          const row = found.rows[0];
+          if (!row) {
+            throw new HttpError(404, 'Subscription not found.');
+          }
+          if (!canMutateSubscriptionRow(row, user.uid, activeFamilyId)) {
+            throw new HttpError(403, 'You do not have permission to modify this subscription.');
+          }
+
+          const overrideId = generateServerId('sov');
+          await client.query(
+            `INSERT INTO subscription_overrides (
+               id, subscription_id, original_date, action,
+               override_date, override_amount_cents, override_note
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (subscription_id, original_date) DO UPDATE
+             SET action = EXCLUDED.action,
+                 override_date = EXCLUDED.override_date,
+                 override_amount_cents = EXCLUDED.override_amount_cents,
+                 override_note = EXCLUDED.override_note,
+                 updated_at = NOW()`,
+            [
+              overrideId,
+              row.id,
+              originalDate,
+              action,
+              overrideDate,
+              overrideAmountCents,
+              overrideNote,
+            ]
+          );
+
+          return fetchSubscriptionWithOverrides(client, row.id);
+        });
+
+        res.json({ subscription });
+      },
+      { approved: true }
+    )
+  );
+
+  app.delete(
+    '/api/subscriptions/:id/overrides/:originalDate',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        const subscriptionId = String(req.params.id);
+        const originalDate = validateCalendarDate(
+          String(req.params.originalDate),
+          'Original occurrence date'
+        );
+
+        const subscription = await withTransaction(pool, async (client) => {
+          const activeFamilyId = await getVerifiedActiveFamilyId(client, user);
+          const found = await client.query<{
+            id: string;
+            scope: WorkspaceScope;
+            owner_id: string;
+            family_id: string | null;
+          }>('SELECT id, scope, owner_id, family_id FROM subscriptions WHERE id = $1 FOR UPDATE', [
+            subscriptionId,
+          ]);
+          const row = found.rows[0];
+          if (!row) {
+            throw new HttpError(404, 'Subscription not found.');
+          }
+          if (!canMutateSubscriptionRow(row, user.uid, activeFamilyId)) {
+            throw new HttpError(403, 'You do not have permission to modify this subscription.');
+          }
+
+          await client.query(
+            'DELETE FROM subscription_overrides WHERE subscription_id = $1 AND original_date = $2',
+            [row.id, originalDate]
+          );
+
+          return fetchSubscriptionWithOverrides(client, row.id);
+        });
+
+        res.json({ subscription });
+      },
+      { approved: true }
+    )
+  );
+
+  app.delete(
+    '/api/subscriptions/:id',
+    withAuth(
+      async (req, res) => {
+        const user = req.authUser!;
+        const subscriptionId = String(req.params.id);
+
+        await withTransaction(pool, async (client) => {
+          const activeFamilyId = await getVerifiedActiveFamilyId(client, user);
+          const found = await client.query<{
+            id: string;
+            scope: WorkspaceScope;
+            owner_id: string;
+            family_id: string | null;
+          }>('SELECT id, scope, owner_id, family_id FROM subscriptions WHERE id = $1 FOR UPDATE', [
+            subscriptionId,
+          ]);
+          const row = found.rows[0];
+          if (!row) {
+            throw new HttpError(404, 'Subscription not found.');
+          }
+          if (!canMutateSubscriptionRow(row, user.uid, activeFamilyId)) {
+            throw new HttpError(403, 'You do not have permission to delete this subscription.');
+          }
+
+          await client.query('DELETE FROM subscriptions WHERE id = $1', [row.id]);
+        });
+
+        res.json({ ok: true });
+      },
+      { approved: true }
+    )
+  );
+
+  // ===========================================================================
   // FAMILY WORKSPACES
   // ===========================================================================
   app.post(
@@ -2368,11 +3881,35 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
     '/api/user/preferences',
     withAuth(async (req, res) => {
       const user = req.authUser!;
-      const currencySymbol = validateCurrencySymbol(req.body?.currencySymbol);
+      const hasCurrency = req.body?.currencySymbol !== undefined;
+      const hasReminderDays = req.body?.defaultReminderDays !== undefined;
+      if (!hasCurrency && !hasReminderDays) {
+        throw new HttpError(
+          400,
+          'Provide at least one preference to update (currencySymbol or defaultReminderDays).'
+        );
+      }
+
+      const setClauses: string[] = [];
+      const params: unknown[] = [];
+
+      if (hasCurrency) {
+        const currencySymbol = validateCurrencySymbol(req.body.currencySymbol);
+        params.push(currencySymbol);
+        setClauses.push(`currency_symbol = $${params.length}`);
+      }
+      if (hasReminderDays) {
+        const defaultReminderDays = validateDefaultReminderDays(req.body.defaultReminderDays);
+        params.push(defaultReminderDays);
+        setClauses.push(`default_reminder_days = $${params.length}`);
+      }
+
+      setClauses.push('updated_at = NOW()');
+      params.push(user.uid);
 
       const updated = await pool.query<UserRow>(
-        'UPDATE users SET currency_symbol = $1, updated_at = NOW() WHERE uid = $2 RETURNING *',
-        [currencySymbol, user.uid]
+        `UPDATE users SET ${setClauses.join(', ')} WHERE uid = $${params.length} RETURNING *`,
+        params
       );
       if (!updated.rows[0]) {
         throw new HttpError(404, 'User not found.');
@@ -2521,6 +4058,8 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
              SELECT family_id AS fid FROM accounts WHERE scope = 'family' AND owner_id = $1 AND family_id IS NOT NULL
              UNION
              SELECT family_id AS fid FROM entries WHERE scope = 'family' AND (owner_id = $1 OR created_by_uid = $1) AND family_id IS NOT NULL
+             UNION
+             SELECT family_id AS fid FROM subscriptions WHERE scope = 'family' AND owner_id = $1 AND family_id IS NOT NULL
            ) AS affected
            ORDER BY fid ASC`,
           [user.uid]
@@ -2577,6 +4116,10 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
         );
         await client.query(
           `DELETE FROM accounts WHERE owner_id = $1 AND scope = 'personal'`,
+          [user.uid]
+        );
+        await client.query(
+          `DELETE FROM subscriptions WHERE owner_id = $1 AND scope = 'personal'`,
           [user.uid]
         );
 
@@ -2636,6 +4179,12 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
                   SET created_by_uid = NULL, updated_at = NOW()
                 WHERE scope = 'family' AND family_id = $1 AND created_by_uid = $2`,
               [fid, user.uid]
+            );
+            await client.query(
+              `UPDATE subscriptions
+                  SET owner_id = $1, updated_at = NOW()
+                WHERE scope = 'family' AND family_id = $2 AND owner_id = $3`,
+              [successorUid, fid, user.uid]
             );
           }
         }

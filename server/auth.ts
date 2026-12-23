@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import type { DbClient, DbPool } from './db.js';
 import {
   DEFAULT_CURRENCY_SYMBOL,
+  DEFAULT_REMINDER_DAYS,
   type ApprovalStatus,
   type UserProfile,
   type UserRole,
@@ -23,6 +24,7 @@ export interface UserRow {
   status: ApprovalStatus;
   family_id: string | null;
   currency_symbol: string;
+  default_reminder_days: number;
   created_at: Date | string;
   updated_at: Date | string;
 }
@@ -36,6 +38,10 @@ export function mapUserRow(row: UserRow): UserProfile {
     status: row.status,
     familyId: row.family_id || '',
     currencySymbol: row.currency_symbol || DEFAULT_CURRENCY_SYMBOL,
+    defaultReminderDays:
+      typeof row.default_reminder_days === 'number'
+        ? row.default_reminder_days
+        : DEFAULT_REMINDER_DAYS,
     hasPassword: Boolean(row.password_hash),
     hasGoogle: Boolean(row.google_sub),
     createdAt:

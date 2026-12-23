@@ -45,14 +45,24 @@ import {
   GuestUserPanelSection,
   SyncStatusBanner,
 } from './components/GuestModeViews';
+import {
+  EditScopeModal,
+  ReminderSettingsModal,
+  SnoozeOccurrenceModal,
+  SubscriptionFormModal,
+} from './components/SubscriptionModals';
+import { SubscriptionsView } from './components/SubscriptionsView';
 import { UserPanelSection } from './components/UserPanelSection';
 import { WelcomeEntryScreen } from './components/WelcomeEntryScreen';
 import { ApiRepository } from './repositories/apiRepository';
 import {
+  CreateSubscriptionInput,
   FinanceRepository,
   GUEST_CURRENCY_STORAGE_KEY,
   GUEST_OWNER_ID,
+  GUEST_REMINDER_DAYS_STORAGE_KEY,
   GUEST_STORAGE_KEY,
+  UpdateSubscriptionInput,
   WorkspaceFinanceSnapshot,
 } from './repositories/financeRepository';
 import { LocalStorageRepository } from './repositories/localStorageRepository';
@@ -60,10 +70,16 @@ import {
   AccountCategory,
   ApprovalStatus,
   AuthMode,
+  DEFAULT_REMINDER_DAYS,
   FamilyWorkspace,
   FinanceAccount,
+  FxRatesSnapshot,
   GuestDataSummary,
   LedgerEntry,
+  SubscriptionEditScope,
+  SubscriptionItem,
+  SubscriptionOccurrence,
+  SubscriptionStatus,
   UserProfile,
   UserRole,
   WorkspaceScope,
@@ -73,15 +89,21 @@ import {
   formatCurrency,
   formatDateDisplay,
   getEntrySignedDelta,
+  getTodayDateString,
   normalizeCurrencySymbol,
   roundAmount,
 } from './utils/formatters';
+import {
+  DEFAULT_FX_RATES_SNAPSHOT,
+  getDueSoonReminders,
+  resolvePrimaryCurrencyCode,
+} from './utils/subscriptions';
 import { parseOAuthReturnParams, resolveAppEntryGate } from './utils/welcomeGate';
 
 const INVITE_CODE_STORAGE_KEY = 'fintrack_invite_code';
 const LEGACY_INVITE_CODE_STORAGE_KEY = 'patrimoine_invite_code';
 
-type ActiveSection = 'overview' | 'ledger' | 'family' | 'profile' | 'admin';
+type ActiveSection = 'overview' | 'ledger' | 'subscriptions' | 'family' | 'profile' | 'admin';
 
 function MainFinanceTracker() {
   const [authReady, setAuthReady] = useState(false);
@@ -97,7 +119,7 @@ function MainFinanceTracker() {
   const activeRepositoryRef = useRef<FinanceRepository>(activeRepository);
   activeRepositoryRef.current = activeRepository;
 
-  // Display currency symbol state (per-user DB preference when authenticated, localStorage in Guest Mode)
+  // Display currency symbol & default reminder lead time state
   const [guestCurrencySymbol, setGuestCurrencySymbol] = useState<string>(() =>
     localRepository.getCurrencySymbol()
   );
@@ -105,6 +127,16 @@ function MainFinanceTracker() {
     isAuthenticated && userProfile
       ? normalizeCurrencySymbol(userProfile.currencySymbol)
       : guestCurrencySymbol;
+
+  const [guestDefaultReminderDays, setGuestDefaultReminderDays] = useState<number>(() =>
+    localRepository.getDefaultReminderDays()
+  );
+  const activeDefaultReminderDays =
+    isAuthenticated && userProfile
+      ? userProfile.defaultReminderDays ?? DEFAULT_REMINDER_DAYS
+      : guestDefaultReminderDays;
+
+  const [fxRates, setFxRates] = useState<FxRatesSnapshot>(DEFAULT_FX_RATES_SNAPSHOT);
 
   // Guest storage & post-auth sync state
   const [guestSummary, setGuestSummary] = useState<GuestDataSummary>(() =>
@@ -117,7 +149,10 @@ function MainFinanceTracker() {
   const [syncErrorMessage, setSyncErrorMessage] = useState<string | null>(null);
   const syncInFlightRef = useRef(false);
 
-  const hasGuestData = guestSummary.accountCount > 0 || guestSummary.entryCount > 0;
+  const hasGuestData =
+    guestSummary.accountCount > 0 ||
+    guestSummary.entryCount > 0 ||
+    (guestSummary.subscriptionCount ?? 0) > 0;
   const entryGate = resolveAppEntryGate({
     authReady,
     userStatus: userProfile ? userProfile.status : null,
@@ -143,6 +178,8 @@ function MainFinanceTracker() {
   const [personalEntries, setPersonalEntries] = useState<LedgerEntry[]>([]);
   const [familyEntries, setFamilyEntries] = useState<LedgerEntry[]>([]);
   const [sharedPersonalEntries, setSharedPersonalEntries] = useState<LedgerEntry[]>([]);
+  const [personalSubscriptions, setPersonalSubscriptions] = useState<SubscriptionItem[]>([]);
+  const [familySubscriptions, setFamilySubscriptions] = useState<SubscriptionItem[]>([]);
   const [familyWorkspace, setFamilyWorkspace] = useState<FamilyWorkspace | null>(null);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [togglingAccountId, setTogglingAccountId] = useState<string | null>(null);
@@ -166,9 +203,25 @@ function MainFinanceTracker() {
   const [transferDefaultFromId, setTransferDefaultFromId] = useState<string | undefined>(undefined);
   const [currencyModalOpen, setCurrencyModalOpen] = useState(false);
 
+  // Subscription modals state
+  const [subModalOpen, setSubModalOpen] = useState(false);
+  const [editingSubscription, setEditingSubscription] = useState<SubscriptionItem | null>(null);
+  const [editingSubOccurrence, setEditingSubOccurrence] = useState<SubscriptionOccurrence | null>(
+    null
+  );
+  const [editScopePending, setEditScopePending] = useState<{
+    subscription: SubscriptionItem;
+    occurrenceDate: string;
+    occurrenceEffectiveDate: string;
+    draft: UpdateSubscriptionInput;
+  } | null>(null);
+  const [snoozeTarget, setSnoozeTarget] = useState<SubscriptionOccurrence | null>(null);
+  const [reminderSettingsOpen, setReminderSettingsOpen] = useState(false);
+
   const [deleteTarget, setDeleteTarget] = useState<
     | { kind: 'account'; account: FinanceAccount }
     | { kind: 'entry'; entry: LedgerEntry }
+    | { kind: 'subscription'; subscription: SubscriptionItem }
     | null
   >(null);
 
@@ -227,6 +280,8 @@ function MainFinanceTracker() {
     setPersonalEntries([]);
     setFamilyEntries([]);
     setSharedPersonalEntries([]);
+    setPersonalSubscriptions([]);
+    setFamilySubscriptions([]);
     setFamilyWorkspace(null);
     setAllUsers([]);
   }, []);
@@ -248,6 +303,12 @@ function MainFinanceTracker() {
     setTransferModalOpen(false);
     setTransferDefaultFromId(undefined);
     setCurrencyModalOpen(false);
+    setSubModalOpen(false);
+    setEditingSubscription(null);
+    setEditingSubOccurrence(null);
+    setEditScopePending(null);
+    setSnoozeTarget(null);
+    setReminderSettingsOpen(false);
     setDeleteTarget(null);
     setClearGuestConfirmOpen(false);
     setAuthModalOpen(false);
@@ -272,6 +333,8 @@ function MainFinanceTracker() {
     setPersonalEntries(snapshot.personalEntries);
     setFamilyEntries(snapshot.familyEntries);
     setSharedPersonalEntries(snapshot.sharedPersonalEntries);
+    setPersonalSubscriptions(snapshot.personalSubscriptions ?? []);
+    setFamilySubscriptions(snapshot.familySubscriptions ?? []);
     setAllUsers(snapshot.allUsers);
   }, []);
 
@@ -359,6 +422,7 @@ function MainFinanceTracker() {
           resetCollections();
           localRepository.reloadFromStorage();
           setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+          setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
           setGuestModeEntered(localRepository.hasGuestData());
           const guestSnapshot = await localRepository.getWorkspaceData();
           applyWorkspaceSnapshot(guestSnapshot);
@@ -378,6 +442,7 @@ function MainFinanceTracker() {
           if (!me.user) {
             localRepository.reloadFromStorage();
             setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+            setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
             setGuestModeEntered(localRepository.hasGuestData());
             const guestSnapshot = await localRepository.getWorkspaceData();
             applyWorkspaceSnapshot(guestSnapshot);
@@ -427,14 +492,27 @@ function MainFinanceTracker() {
 
       if (result.alreadySynced) {
         showToast('Local guest data was already synced.');
-      } else if (result.accountsImported > 0 || result.entriesImported > 0) {
-        showToast(
-          `Synced ${result.accountsImported} account${
-            result.accountsImported === 1 ? '' : 's'
-          } and ${result.entriesImported} entr${
-            result.entriesImported === 1 ? 'y' : 'ies'
-          } to your account.`
-        );
+      } else if (
+        result.accountsImported > 0 ||
+        result.entriesImported > 0 ||
+        (result.subscriptionsImported ?? 0) > 0
+      ) {
+        const parts: string[] = [];
+        if (result.accountsImported > 0) {
+          parts.push(
+            `${result.accountsImported} account${result.accountsImported === 1 ? '' : 's'}`
+          );
+        }
+        if (result.entriesImported > 0) {
+          parts.push(
+            `${result.entriesImported} entr${result.entriesImported === 1 ? 'y' : 'ies'}`
+          );
+        }
+        if ((result.subscriptionsImported ?? 0) > 0) {
+          const n = result.subscriptionsImported ?? 0;
+          parts.push(`${n} subscription${n === 1 ? '' : 's'}`);
+        }
+        showToast(`Synced ${parts.join(', ')} to your account.`);
       }
     } catch (error) {
       // Preserve localStorage completely on failure so user can retry or explicitly discard
@@ -465,6 +543,7 @@ function MainFinanceTracker() {
         // Guest Mode: load local browser ledger
         localRepository.reloadFromStorage();
         setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+        setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
         surfaceCorruptedStorageWarningIfNeeded();
         setGuestModeEntered(localRepository.hasGuestData());
         await refreshWorkspaceState(localRepository);
@@ -473,6 +552,7 @@ function MainFinanceTracker() {
       setUserProfile(null);
       localRepository.reloadFromStorage();
       setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+      setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
       surfaceCorruptedStorageWarningIfNeeded();
       setGuestModeEntered(localRepository.hasGuestData());
       await refreshWorkspaceState(localRepository);
@@ -495,6 +575,24 @@ function MainFinanceTracker() {
     void bootstrapSession();
   }, [bootstrapSession]);
 
+  // Fetch cached ECB FX rates once on mount (falls back cleanly to static rates offline)
+  useEffect(() => {
+    let active = true;
+    api
+      .getFxRates()
+      .then((snapshot) => {
+        if (active && snapshot && snapshot.rates) {
+          setFxRates(snapshot);
+        }
+      })
+      .catch(() => {
+        // Retain DEFAULT_FX_RATES_SNAPSHOT fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Automatically poll every 10s while on the pending approval gate so approval unlocks smoothly
   useEffect(() => {
     if (!authReady || !userProfile || userProfile.status === 'approved') return;
@@ -511,12 +609,14 @@ function MainFinanceTracker() {
       if (
         event.key !== null &&
         event.key !== GUEST_STORAGE_KEY &&
-        event.key !== GUEST_CURRENCY_STORAGE_KEY
+        event.key !== GUEST_CURRENCY_STORAGE_KEY &&
+        event.key !== GUEST_REMINDER_DAYS_STORAGE_KEY
       ) {
         return;
       }
       localRepository.reloadFromStorage();
       setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+      setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
       surfaceCorruptedStorageWarningIfNeeded();
       if (localRepository.hasGuestData()) {
         setGuestModeEntered(true);
@@ -616,6 +716,7 @@ function MainFinanceTracker() {
       // for pending/rejected users, unsynced pre-registration guest records remain preserved.
       localRepository.reloadFromStorage();
       setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+      setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
       if (localRepository.hasGuestData()) {
         setGuestModeEntered(true);
       }
@@ -698,6 +799,28 @@ function MainFinanceTracker() {
     if (effectiveWorkspaceView === 'family') return familyVisibleEntries;
     return allAccessibleEntries;
   }, [effectiveWorkspaceView, personalEntries, familyVisibleEntries, allAccessibleEntries]);
+
+  const visibleSubscriptions = useMemo(() => {
+    if (effectiveWorkspaceView === 'personal') return personalSubscriptions;
+    if (effectiveWorkspaceView === 'family') return familySubscriptions;
+    return [...personalSubscriptions, ...familySubscriptions];
+  }, [effectiveWorkspaceView, personalSubscriptions, familySubscriptions]);
+
+  const activePrimaryCurrencyCode = useMemo(
+    () => resolvePrimaryCurrencyCode(activeCurrencySymbol),
+    [activeCurrencySymbol]
+  );
+
+  const dueSoonCount = useMemo(
+    () =>
+      getDueSoonReminders(visibleSubscriptions, {
+        todayDate: getTodayDateString(),
+        primaryCurrencyCode: activePrimaryCurrencyCode,
+        fxRates,
+        defaultReminderDays: activeDefaultReminderDays,
+      }).length,
+    [visibleSubscriptions, activePrimaryCurrencyCode, fxRates, activeDefaultReminderDays]
+  );
 
   // Reset account filter if switching workspace view hides the previously selected account
   useEffect(() => {
@@ -1041,12 +1164,148 @@ function MainFinanceTracker() {
     [isAuthenticated, localRepository, showToast, userProfile]
   );
 
+  const handleUpdateDefaultReminderDays = useCallback(
+    async (days: number): Promise<void> => {
+      if (isAuthenticated && userProfile) {
+        const res = await api.updatePreferences({ defaultReminderDays: days });
+        setUserProfile(res.user);
+        showToast(
+          `Default reminder lead time updated to ${res.user.defaultReminderDays} day${
+            res.user.defaultReminderDays === 1 ? '' : 's'
+          }.`
+        );
+        return;
+      }
+      const saved = localRepository.setDefaultReminderDays(days);
+      setGuestDefaultReminderDays(saved);
+      showToast(
+        `Default reminder lead time updated to ${saved} day${saved === 1 ? '' : 's'}.`
+      );
+    },
+    [isAuthenticated, localRepository, showToast, userProfile]
+  );
+
+  const handleCreateSubscription = async (input: CreateSubscriptionInput) => {
+    const resolvedScope: WorkspaceScope = isApprovedUser ? input.scope : 'personal';
+    const res = await activeRepository.createSubscription({
+      ...input,
+      scope: resolvedScope,
+    });
+    await refreshWorkspaceState();
+    showToast(`Added subscription "${res.subscription.name}".`);
+  };
+
+  const handleUpdateSubscriptionDirect = async (
+    subscriptionId: string,
+    input: UpdateSubscriptionInput
+  ) => {
+    const res = await activeRepository.updateSubscription(subscriptionId, input);
+    await refreshWorkspaceState();
+    showToast(`Updated subscription "${res.subscription.name}".`);
+  };
+
+  const handleConfirmEditScope = async (
+    scope: SubscriptionEditScope,
+    clearOverrides: boolean
+  ) => {
+    if (!editScopePending) return;
+    const shouldPreserveStartDate =
+      scope === 'all' &&
+      editScopePending.draft.startDate === editScopePending.occurrenceEffectiveDate;
+    const draftToSend: UpdateSubscriptionInput = shouldPreserveStartDate
+      ? {
+          ...editScopePending.draft,
+          startDate: editScopePending.subscription.startDate,
+          ...(editScopePending.draft.kind === 'one_off'
+            ? { endDate: editScopePending.subscription.startDate }
+            : {}),
+        }
+      : editScopePending.draft;
+    const res = await activeRepository.updateSubscription(editScopePending.subscription.id, {
+      ...draftToSend,
+      editScope: scope,
+      occurrenceDate: editScopePending.occurrenceDate,
+      clearOverrides,
+    });
+    await refreshWorkspaceState();
+    if (res.splitSubscription) {
+      showToast(
+        `Split "${editScopePending.subscription.name}" into a new series from ${res.splitSubscription.startDate}.`
+      );
+    } else {
+      showToast(`Updated "${res.subscription.name}".`);
+    }
+  };
+
+  const handleSubscriptionStatusChange = async (
+    subscription: SubscriptionItem,
+    status: SubscriptionStatus
+  ) => {
+    try {
+      await activeRepository.updateSubscriptionStatus(subscription.id, { status });
+      await refreshWorkspaceState();
+      const verb =
+        status === 'active' ? 'Resumed' : status === 'paused' ? 'Paused' : 'Cancelled';
+      showToast(`${verb} "${subscription.name}".`);
+    } catch (error) {
+      setErrorBanner(
+        error instanceof Error ? error.message : 'Failed to update subscription status.'
+      );
+    }
+  };
+
+  const handleSkipOccurrence = async (occurrence: SubscriptionOccurrence) => {
+    try {
+      await activeRepository.upsertSubscriptionOverride(occurrence.subscriptionId, {
+        originalDate: occurrence.originalDate,
+        action: 'skip',
+      });
+      await refreshWorkspaceState();
+      showToast(`Skipped "${occurrence.subscription.name}" on ${occurrence.originalDate}.`);
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : 'Failed to skip occurrence.');
+    }
+  };
+
+  const handleRestoreOverride = async (subscriptionId: string, originalDate: string) => {
+    try {
+      await activeRepository.deleteSubscriptionOverride(subscriptionId, originalDate);
+      await refreshWorkspaceState();
+      showToast(`Restored scheduled occurrence on ${originalDate}.`);
+    } catch (error) {
+      setErrorBanner(error instanceof Error ? error.message : 'Failed to restore occurrence.');
+    }
+  };
+
+  const handleConfirmSnooze = async (
+    subscriptionId: string,
+    originalDate: string,
+    overrideDate: string,
+    overrideNote?: string
+  ) => {
+    await activeRepository.upsertSubscriptionOverride(subscriptionId, {
+      originalDate,
+      action: 'modify',
+      overrideDate,
+      ...(overrideNote !== undefined ? { overrideNote } : {}),
+    });
+    await refreshWorkspaceState();
+    showToast(`Moved due date to ${overrideDate}.`);
+  };
+
+  const handleDeleteSubscription = async (subscription: SubscriptionItem) => {
+    await activeRepository.deleteSubscription(subscription.id);
+    await refreshWorkspaceState();
+    showToast(`Deleted subscription "${subscription.name}".`);
+  };
+
   const handleDeleteUserAccount = async () => {
     if (!isApprovedUser) return;
     await api.deleteUserAccount();
     localRepository.clearGuestData();
     localRepository.reloadFromStorage();
     setGuestCurrencySymbol(localRepository.getCurrencySymbol());
+    setGuestDefaultReminderDays(localRepository.getDefaultReminderDays());
     setUserProfile(null);
     resetCollections();
     resetTransientUiState();
@@ -1150,6 +1409,22 @@ function MainFinanceTracker() {
           </button>
           <button
             type="button"
+            onClick={() => setActiveSection('subscriptions')}
+            className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 inline-flex items-center gap-1.5 ${
+              activeSection === 'subscriptions'
+                ? 'text-[#18181B] border-b-2 border-[#0F5338]'
+                : ''
+            }`}
+          >
+            <span>Subscriptions</span>
+            {dueSoonCount > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] leading-none font-mono font-semibold bg-[#0F5338] text-white rounded-full">
+                {dueSoonCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveSection('family')}
             className={`hover:text-[#18181B] transition-colors whitespace-nowrap shrink-0 cursor-pointer pb-0.5 ${
               activeSection === 'family'
@@ -1233,6 +1508,20 @@ function MainFinanceTracker() {
           }`}
         >
           Accounts &amp; Ledger
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('subscriptions')}
+          className={`py-1 whitespace-nowrap shrink-0 inline-flex items-center gap-1 ${
+            activeSection === 'subscriptions' ? 'text-[#0F5338] font-semibold' : ''
+          }`}
+        >
+          <span>Subscriptions</span>
+          {dueSoonCount > 0 && (
+            <span className="px-1.5 py-0.5 text-[10px] leading-none font-mono font-semibold bg-[#0F5338] text-white rounded-full">
+              {dueSoonCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -2342,6 +2631,37 @@ function MainFinanceTracker() {
           </div>
         )}
 
+        {/* SECTION 2B: SUBSCRIPTION CALENDAR */}
+        {activeSection === 'subscriptions' && (
+          <SubscriptionsView
+            subscriptions={visibleSubscriptions}
+            fxRates={fxRates}
+            currencySymbol={activeCurrencySymbol}
+            defaultReminderDays={activeDefaultReminderDays}
+            effectiveWorkspaceView={effectiveWorkspaceView}
+            hasFamily={hasFamily}
+            isGuestMode={isGuestMode}
+            onAddSubscription={() => {
+              setEditingSubscription(null);
+              setEditingSubOccurrence(null);
+              setSubModalOpen(true);
+            }}
+            onEditSubscription={(subscription, occurrence) => {
+              setEditingSubscription(subscription);
+              setEditingSubOccurrence(occurrence ?? null);
+              setSubModalOpen(true);
+            }}
+            onStatusChange={handleSubscriptionStatusChange}
+            onSkipOccurrence={handleSkipOccurrence}
+            onRestoreOverride={handleRestoreOverride}
+            onSnoozeOccurrence={(occurrence) => setSnoozeTarget(occurrence)}
+            onDeleteSubscription={(subscription) =>
+              setDeleteTarget({ kind: 'subscription', subscription })
+            }
+            onOpenReminderSettings={() => setReminderSettingsOpen(true)}
+          />
+        )}
+
         {/* SECTION 3: FAMILY WORKSPACE */}
         {activeSection === 'family' &&
           (isApprovedUser && userProfile ? (
@@ -2469,11 +2789,59 @@ function MainFinanceTracker() {
         onTransfer={handleTransfer}
       />
 
+      <SubscriptionFormModal
+        isOpen={subModalOpen}
+        onClose={() => {
+          setSubModalOpen(false);
+          setEditingSubscription(null);
+          setEditingSubOccurrence(null);
+        }}
+        editingSubscription={editingSubscription}
+        editingOccurrence={editingSubOccurrence}
+        defaultScope={effectiveWorkspaceView === 'family' && hasFamily ? 'family' : 'personal'}
+        hasFamily={hasFamily}
+        isGuestMode={isGuestMode}
+        primaryCurrencyCode={activePrimaryCurrencyCode}
+        defaultReminderDays={activeDefaultReminderDays}
+        onCreate={handleCreateSubscription}
+        onUpdateDirect={handleUpdateSubscriptionDirect}
+        onRequestEditScope={(subscription, occurrenceDate, occurrenceEffectiveDate, draft) => {
+          setSubModalOpen(false);
+          setEditingSubscription(null);
+          setEditingSubOccurrence(null);
+          setEditScopePending({ subscription, occurrenceDate, occurrenceEffectiveDate, draft });
+        }}
+      />
+
+      <EditScopeModal
+        isOpen={Boolean(editScopePending)}
+        subscription={editScopePending?.subscription ?? null}
+        occurrenceDate={editScopePending?.occurrenceDate ?? ''}
+        onClose={() => setEditScopePending(null)}
+        onConfirm={handleConfirmEditScope}
+      />
+
+      <SnoozeOccurrenceModal
+        isOpen={Boolean(snoozeTarget)}
+        occurrence={snoozeTarget}
+        onClose={() => setSnoozeTarget(null)}
+        onConfirm={handleConfirmSnooze}
+      />
+
+      <ReminderSettingsModal
+        isOpen={reminderSettingsOpen}
+        defaultReminderDays={activeDefaultReminderDays}
+        onClose={() => setReminderSettingsOpen(false)}
+        onSaveDefaultReminderDays={handleUpdateDefaultReminderDays}
+      />
+
       <ConfirmDeleteModal
         isOpen={Boolean(deleteTarget)}
         title={
           deleteTarget?.kind === 'account'
             ? `Delete Account "${deleteTarget.account.name}"?`
+            : deleteTarget?.kind === 'subscription'
+            ? `Delete Subscription "${deleteTarget.subscription.name}"?`
             : 'Delete Ledger Entry?'
         }
         description={
@@ -2482,6 +2850,8 @@ function MainFinanceTracker() {
                 deleteTarget.account.balance,
                 activeCurrencySymbol
               )}) and all ledger entries recorded under this account.`
+            : deleteTarget?.kind === 'subscription'
+            ? `This will permanently delete "${deleteTarget.subscription.name}" and all scheduled occurrences and overrides.`
             : deleteTarget?.kind === 'entry'
             ? deleteTarget.entry.isTransfer
               ? `This is a linked transfer entry of ${formatCurrency(
@@ -2499,6 +2869,8 @@ function MainFinanceTracker() {
           if (!deleteTarget) return;
           if (deleteTarget.kind === 'account') {
             await handleDeleteAccount(deleteTarget.account);
+          } else if (deleteTarget.kind === 'subscription') {
+            await handleDeleteSubscription(deleteTarget.subscription);
           } else {
             await handleDeleteEntry(deleteTarget.entry);
           }

@@ -12,6 +12,7 @@ export interface AuthProvidersResponse {
 }
 
 export const DEFAULT_CURRENCY_SYMBOL = '€' as const;
+export const DEFAULT_REMINDER_DAYS = 3 as const;
 
 export interface CurrencyPreset {
   symbol: string;
@@ -60,6 +61,18 @@ export const VALIDATION_LIMITS = {
   SYNC_MAX_ACCOUNTS: 100,
   SYNC_MAX_ENTRIES: 5_000,
   SYNC_MAX_PAYLOAD_BYTES: 2 * 1024 * 1024,
+  SUBSCRIPTION_NAME_MAX_LENGTH: 80,
+  SUBSCRIPTION_DOMAIN_MAX_LENGTH: 120,
+  SUBSCRIPTION_DOMAIN_PATTERN:
+    /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i,
+  SUBSCRIPTION_CURRENCY_CODE_PATTERN: /^[A-Z]{3}$/,
+  SUBSCRIPTION_CUSTOM_INTERVAL_MIN: 1,
+  SUBSCRIPTION_CUSTOM_INTERVAL_MAX: 365,
+  SUBSCRIPTION_REMINDER_DAYS_MAX: 60,
+  SUBSCRIPTION_MAX_SPAN_YEARS: 25,
+  SUBSCRIPTION_MAX_CUSTOM_FX_RATE: 1_000_000,
+  SYNC_MAX_SUBSCRIPTIONS: 500,
+  SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM: 200,
 } as const;
 
 export interface UserProfile {
@@ -70,6 +83,7 @@ export interface UserProfile {
   status: ApprovalStatus;
   familyId: string;
   currencySymbol: string;
+  defaultReminderDays: number;
   hasPassword: boolean;
   hasGoogle: boolean;
   createdAt: string;
@@ -163,10 +177,118 @@ export interface GuestEntrySyncInput {
   updatedAt?: string;
 }
 
+export type SubscriptionKind = 'recurring' | 'one_off';
+export type SubscriptionStatus = 'active' | 'paused' | 'cancelled';
+export type RecurrenceFrequency =
+  | 'weekly'
+  | 'biweekly'
+  | 'monthly'
+  | 'quarterly'
+  | 'yearly'
+  | 'custom';
+export type CustomRecurrenceUnit = 'days' | 'weeks' | 'months';
+export type SubscriptionEditScope = 'this' | 'this_and_future' | 'all';
+export type SubscriptionOverrideAction = 'skip' | 'modify';
+
+export interface SubscriptionOverride {
+  id: string;
+  subscriptionId: string;
+  originalDate: string; // YYYY-MM-DD
+  action: SubscriptionOverrideAction;
+  overrideDate?: string; // YYYY-MM-DD
+  overrideAmount?: number; // positive rounded to 2 decimals
+  overrideNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionItem {
+  id: string;
+  name: string;
+  scope: WorkspaceScope;
+  ownerId: string;
+  ownerName?: string;
+  familyId: string; // '' when scope === 'personal'
+  kind: SubscriptionKind;
+  status: SubscriptionStatus;
+  amount: number; // positive rounded to 2 decimals
+  currencyCode: string; // 3-letter uppercase ISO 4217, e.g. 'EUR', 'USD'
+  customFxRate?: number; // 1 unit of currencyCode = customFxRate units of primary currency
+  frequency?: RecurrenceFrequency; // required when kind === 'recurring'
+  customInterval?: number; // 1..365, required when frequency === 'custom'
+  customUnit?: CustomRecurrenceUnit; // required when frequency === 'custom'
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD (>= startDate; === startDate for one_off)
+  websiteDomain: string; // '' or normalized lowercase hostname (e.g. 'spotify.com')
+  reminderDaysBefore?: number; // 0..60; undefined inherits user's defaultReminderDays
+  note: string;
+  statusChangedAt?: string; // YYYY-MM-DD when paused/cancelled; undefined when active
+  overrides: SubscriptionOverride[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionOccurrence {
+  key: string; // `${subscriptionId}:${originalDate}`
+  subscriptionId: string;
+  subscription: SubscriptionItem;
+  originalDate: string; // YYYY-MM-DD
+  effectiveDate: string; // YYYY-MM-DD (overrideDate ?? originalDate)
+  amount: number; // overrideAmount ?? subscription.amount
+  currencyCode: string;
+  normalizedAmount: number; // converted to primary currency, rounded via roundAmount()
+  note: string; // overrideNote ?? subscription.note
+  isOverridden: boolean;
+  isMoved: boolean; // Boolean(overrideDate && overrideDate !== originalDate)
+  isSkipped: boolean;
+  reminderDue: boolean;
+  daysUntilDue: number; // integer calendar days from todayDate to effectiveDate
+}
+
+export interface FxRatesSnapshot {
+  base: 'EUR';
+  rates: Record<string, number>; // 1 EUR = rates[CODE] CODE
+  updatedAt: string; // ISO-8601
+  source: 'live' | 'fallback';
+}
+
+export interface GuestSubscriptionOverrideSyncInput {
+  originalDate: string;
+  action: SubscriptionOverrideAction;
+  overrideDate?: string;
+  overrideAmount?: number;
+  overrideNote?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface GuestSubscriptionSyncInput {
+  clientId: string;
+  name: string;
+  kind: SubscriptionKind;
+  status: SubscriptionStatus;
+  amount: number;
+  currencyCode: string;
+  customFxRate?: number;
+  frequency?: RecurrenceFrequency;
+  customInterval?: number;
+  customUnit?: CustomRecurrenceUnit;
+  startDate: string;
+  endDate: string;
+  websiteDomain: string;
+  reminderDaysBefore?: number;
+  note: string;
+  statusChangedAt?: string;
+  overrides: GuestSubscriptionOverrideSyncInput[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface GuestSyncRequest {
   syncId: string;
   accounts: GuestAccountSyncInput[];
   entries: GuestEntrySyncInput[];
+  subscriptions?: GuestSubscriptionSyncInput[];
 }
 
 export interface GuestSyncResponse {
@@ -174,6 +296,7 @@ export interface GuestSyncResponse {
   alreadySynced: boolean;
   accountsImported: number;
   entriesImported: number;
+  subscriptionsImported?: number;
   accountIdMap: Record<string, string>;
 }
 
@@ -183,11 +306,13 @@ export interface GuestStorageEnvelope {
   updatedAt: string;
   accounts: FinanceAccount[];
   entries: LedgerEntry[];
+  subscriptions?: SubscriptionItem[];
 }
 
 export interface GuestDataSummary {
   accountCount: number;
   entryCount: number;
+  subscriptionCount?: number;
   totalBalance: number;
   isStorageDegraded: boolean;
 }

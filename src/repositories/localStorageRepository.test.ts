@@ -4,10 +4,15 @@ import {
   GUEST_CURRENCY_STORAGE_KEY,
   GUEST_DISPLAY_NAME,
   GUEST_OWNER_ID,
+  GUEST_REMINDER_DAYS_STORAGE_KEY,
   GUEST_STORAGE_KEY,
 } from './financeRepository.ts';
 import { LocalStorageRepository } from './localStorageRepository.ts';
-import { DEFAULT_CURRENCY_SYMBOL, VALIDATION_LIMITS } from '../types/finance.ts';
+import {
+  DEFAULT_CURRENCY_SYMBOL,
+  DEFAULT_REMINDER_DAYS,
+  VALIDATION_LIMITS,
+} from '../types/finance.ts';
 import { getTodayDateString } from '../utils/formatters.ts';
 
 class MemoryStorage implements Storage {
@@ -669,6 +674,7 @@ test('Sync Payload & Clear: stable syncId, exact normalized payload, and fresh s
   assert.deepEqual(repo.getGuestSummary(), {
     accountCount: 0,
     entryCount: 0,
+    subscriptionCount: 0,
     totalBalance: 0,
     isStorageDegraded: false,
   });
@@ -699,6 +705,7 @@ test('Sync Payload & Clear: stable syncId, exact normalized payload, and fresh s
   assert.deepEqual(repo.getGuestSummary(), {
     accountCount: 2,
     entryCount: 4,
+    subscriptionCount: 0,
     totalBalance: 400.3,
     isStorageDegraded: false,
   });
@@ -861,4 +868,235 @@ test('Guest Currency Preference: default, persistence, validation, degraded fall
   assert.equal(runtimeDegradeRepo.setCurrencySymbol('CA$'), 'CA$');
   assert.equal(runtimeDegradeRepo.isStorageDegraded, true);
   assert.equal(runtimeDegradeRepo.getCurrencySymbol(), 'CA$');
+});
+
+test('Subscriptions CRUD, validation, family scope rejection, and one-off endDate enforcement', async () => {
+  const storage = new MemoryStorage();
+  const repo = new LocalStorageRepository(storage);
+
+  // Rejects family scope in Guest Mode
+  await assert.rejects(
+    () =>
+      repo.createSubscription({
+        name: 'Family Netflix',
+        scope: 'family',
+        kind: 'recurring',
+        amount: 17.99,
+        currencyCode: 'EUR',
+        frequency: 'monthly',
+        startDate: '2026-01-15',
+        endDate: '2026-12-15',
+      }),
+    /Family workspaces/i
+  );
+
+  // Create recurring subscription
+  const { subscription: spotify } = await repo.createSubscription({
+    name: '  Spotify Premium  ',
+    scope: 'personal',
+    kind: 'recurring',
+    amount: 10.99,
+    currencyCode: 'usd',
+    customFxRate: 0.92,
+    frequency: 'monthly',
+    startDate: '2026-01-15',
+    endDate: '2026-12-15',
+    websiteDomain: 'https://www.spotify.com/account',
+    reminderDaysBefore: 5,
+    note: 'Music streaming',
+  });
+
+  assert.match(spotify.id, UUID_REGEX);
+  assert.equal(spotify.name, 'Spotify Premium');
+  assert.equal(spotify.scope, 'personal');
+  assert.equal(spotify.ownerId, GUEST_OWNER_ID);
+  assert.equal(spotify.status, 'active');
+  assert.equal(spotify.amount, 10.99);
+  assert.equal(spotify.currencyCode, 'USD');
+  assert.equal(spotify.customFxRate, 0.92);
+  assert.equal(spotify.websiteDomain, 'spotify.com');
+  assert.equal(spotify.reminderDaysBefore, 5);
+  assert.deepEqual(spotify.overrides, []);
+
+  // Create one_off subscription (endDate forced equal to startDate)
+  const { subscription: domain } = await repo.createSubscription({
+    name: 'Domain Renewal',
+    scope: 'personal',
+    kind: 'one_off',
+    amount: 15,
+    currencyCode: 'EUR',
+    startDate: '2026-06-01',
+    endDate: '2026-12-01',
+  });
+
+  assert.equal(domain.kind, 'one_off');
+  assert.equal(domain.endDate, '2026-06-01');
+  assert.equal(domain.frequency, undefined);
+
+  // Subscriptions alone count as guest data
+  assert.equal(repo.hasGuestData(), true);
+  assert.equal(repo.getGuestSummary().subscriptionCount, 2);
+
+  // Reload from storage preserves subscriptions
+  const reloaded = new LocalStorageRepository(storage);
+  const snapshot = await reloaded.getWorkspaceData();
+  assert.equal(snapshot.personalSubscriptions.length, 2);
+  assert.equal(snapshot.familySubscriptions.length, 0);
+
+  // Delete subscription
+  await repo.deleteSubscription(domain.id);
+  const afterDelete = await repo.getWorkspaceData();
+  assert.equal(afterDelete.personalSubscriptions.length, 1);
+  await assert.rejects(() => repo.deleteSubscription('missing'), /Subscription not found/i);
+});
+
+test('Subscriptions scoped edits: this, this_and_future split with override re-parenting, and all', async () => {
+  const storage = new MemoryStorage();
+  const repo = new LocalStorageRepository(storage);
+
+  const { subscription: sub } = await repo.createSubscription({
+    name: 'Cloud Pro',
+    scope: 'personal',
+    kind: 'recurring',
+    amount: 20,
+    currencyCode: 'EUR',
+    frequency: 'monthly',
+    startDate: '2026-01-10',
+    endDate: '2026-06-10',
+    note: 'Base plan',
+  });
+
+  // 1. Edit 'this' occurrence (2026-02-10) -> creates modify override
+  const { subscription: afterThis } = await repo.updateSubscription(sub.id, {
+    editScope: 'this',
+    occurrenceDate: '2026-02-10',
+    startDate: '2026-02-12',
+    amount: 25,
+    note: 'February promo',
+  });
+  assert.equal(afterThis.overrides.length, 1);
+  assert.equal(afterThis.overrides[0].originalDate, '2026-02-10');
+  assert.equal(afterThis.overrides[0].action, 'modify');
+  assert.equal(afterThis.overrides[0].overrideDate, '2026-02-12');
+  assert.equal(afterThis.overrides[0].overrideAmount, 25);
+  assert.equal(afterThis.overrides[0].overrideNote, 'February promo');
+
+  // Add a skip override on a later date (2026-05-10) to verify re-parenting during split
+  await repo.upsertSubscriptionOverride(sub.id, {
+    originalDate: '2026-05-10',
+    action: 'skip',
+  });
+
+  // 2. Edit 'this_and_future' at 2026-04-10 -> splits into prior (ends 2026-03-10) + new (starts 2026-04-10)
+  const splitRes = await repo.updateSubscription(sub.id, {
+    editScope: 'this_and_future',
+    occurrenceDate: '2026-04-10',
+    amount: 30,
+    note: 'Price increase',
+  });
+
+  assert.ok(splitRes.splitSubscription);
+  assert.equal(splitRes.subscription.endDate, '2026-03-10');
+  assert.equal(splitRes.subscription.amount, 20);
+  // Prior series keeps 2026-02-10 override only
+  assert.equal(splitRes.subscription.overrides.length, 1);
+  assert.equal(splitRes.subscription.overrides[0].originalDate, '2026-02-10');
+
+  // Split series starts 2026-04-10, ends 2026-06-10, has new amount 30, and inherits 2026-05-10 override
+  assert.equal(splitRes.splitSubscription.startDate, '2026-04-10');
+  assert.equal(splitRes.splitSubscription.endDate, '2026-06-10');
+  assert.equal(splitRes.splitSubscription.amount, 30);
+  assert.equal(splitRes.splitSubscription.overrides.length, 1);
+  assert.equal(splitRes.splitSubscription.overrides[0].originalDate, '2026-05-10');
+  assert.equal(
+    splitRes.splitSubscription.overrides[0].subscriptionId,
+    splitRes.splitSubscription.id
+  );
+
+  // 3. Edit 'all' with clearOverrides: true clears overrides on split series
+  const { subscription: clearedAll } = await repo.updateSubscription(splitRes.splitSubscription.id, {
+    editScope: 'all',
+    amount: 35,
+    clearOverrides: true,
+  });
+  assert.equal(clearedAll.amount, 35);
+  assert.equal(clearedAll.overrides.length, 0);
+});
+
+test('Subscriptions status transitions, skip/restore overrides, reminder days, legacy v1 load, and sync export', async () => {
+  const storage = new MemoryStorage();
+
+  // Legacy v1 envelope without `subscriptions` loads cleanly without corruption warning
+  const legacyEnvelope = {
+    schemaVersion: 1,
+    syncId: '12345678-1234-4123-8123-1234567890ab',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    accounts: [],
+    entries: [],
+  };
+  storage.setItem(GUEST_STORAGE_KEY, JSON.stringify(legacyEnvelope));
+
+  const repo = new LocalStorageRepository(storage);
+  assert.equal(repo.hadCorruptedData, false);
+  assert.equal(repo.getDefaultReminderDays(), DEFAULT_REMINDER_DAYS);
+
+  // Reminder days persistence & validation
+  assert.equal(repo.setDefaultReminderDays(7), 7);
+  assert.equal(storage.getItem(GUEST_REMINDER_DAYS_STORAGE_KEY), '7');
+  assert.throws(() => repo.setDefaultReminderDays(-1), /between 0 and 60/i);
+  assert.throws(() => repo.setDefaultReminderDays(61), /between 0 and 60/i);
+  assert.equal(repo.getDefaultReminderDays(), 7);
+
+  // Create subscription (subscriptions-only guest workspace with 0 accounts)
+  const { subscription: gym } = await repo.createSubscription({
+    name: 'Gym Membership',
+    scope: 'personal',
+    kind: 'recurring',
+    amount: 45,
+    currencyCode: 'EUR',
+    frequency: 'monthly',
+    startDate: '2026-01-01',
+    endDate: '2026-12-01',
+  });
+
+  // Skip & restore override
+  const { subscription: skipped } = await repo.upsertSubscriptionOverride(gym.id, {
+    originalDate: '2026-03-01',
+    action: 'skip',
+  });
+  assert.equal(skipped.overrides.length, 1);
+  assert.equal(skipped.overrides[0].action, 'skip');
+
+  const { subscription: restored } = await repo.deleteSubscriptionOverride(gym.id, '2026-03-01');
+  assert.equal(restored.overrides.length, 0);
+
+  // Pause & resume status
+  const { subscription: paused } = await repo.updateSubscriptionStatus(gym.id, {
+    status: 'paused',
+    effectiveDate: '2026-04-01',
+  });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.statusChangedAt, '2026-04-01');
+
+  const { subscription: resumed } = await repo.updateSubscriptionStatus(gym.id, {
+    status: 'active',
+  });
+  assert.equal(resumed.status, 'active');
+  assert.equal(resumed.statusChangedAt, undefined);
+
+  // getSyncPayload exports subscriptions even with 0 accounts/entries
+  const payload = repo.getSyncPayload();
+  assert.ok(payload);
+  assert.equal(payload.accounts.length, 0);
+  assert.equal(payload.entries.length, 0);
+  assert.equal(payload.subscriptions?.length, 1);
+  assert.equal(payload.subscriptions?.[0].clientId, gym.id);
+  assert.equal(payload.subscriptions?.[0].name, 'Gym Membership');
+
+  // clearGuestData clears subscriptions but preserves defaultReminderDays
+  repo.clearGuestData();
+  assert.equal(repo.hasGuestData(), false);
+  assert.equal(repo.getGuestSummary().subscriptionCount, 0);
+  assert.equal(repo.getDefaultReminderDays(), 7);
+  assert.equal(storage.getItem(GUEST_REMINDER_DAYS_STORAGE_KEY), '7');
 });

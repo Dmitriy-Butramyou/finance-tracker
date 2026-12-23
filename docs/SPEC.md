@@ -1,356 +1,694 @@
-# Technical Specification: Google Sign-In & Sign-Up on Login and Sign-Up Pages
+# Subscription Calendar — Technical Specification (`docs/SPEC.md`)
 
-**Branch:** `feat/google-oauth-signin`  
-**Status:** Proposed  
-**Base Version:** `v2.4.0`
+## 1. Goal, Scope & Non-Goals
 
----
-
-## 1. Root-Cause Diagnosis
-
-Inspection of the current codebase reveals that partial Google OAuth 2.0 backend endpoints and frontend buttons already exist, **but Google Sign-In and Sign-Up appear missing on the login and sign-up pages** due to the following design and implementation gaps:
-
-1. **Buttons Completely Hidden When Unconfigured:** Both `src/components/WelcomeEntryScreen.tsx` (`{googleEnabled && ...}`) and `src/components/AuthAndApprovalGate.tsx` (`{googleEnabled && ...}`) omit the Google button entirely whenever `GET /api/auth/providers` returns `{ googleEnabled: false }` (the default whenever `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are unset or blank in `.env`), or while the provider check is in flight.
-2. **Generic Single Label & Inconsistent Placement:** Even when enabled, the button always displays `"Continue with Google"` rather than mode-specific `"Sign in with Google"` / `"Sign up with Google"`, has no redirecting/disabled guard against double-clicks, and sits below the form on `WelcomeEntryScreen` vs. above the form in `AuthModal`.
-3. **Browser Navigation Bug When Unconfigured:** `GET /api/auth/google` returns raw JSON `501` even for browser HTML navigations instead of redirecting back to `/?auth_error=google_not_configured`.
-4. **OAuth 2.0 Security & Reliability Gaps (`server/auth.ts`, `server/app.ts`):**
-   - Missing **PKCE (`S256`)** (`code_challenge` / `code_verifier`) on the Authorization Code exchange.
-   - Non-constant-time CSRF `state` nonce comparison (`!==` instead of `crypto.timingSafeEqual`).
-   - Cancelling on Google's consent screen (`?error=access_denied`) falls through to `invalid_oauth_state` instead of a dedicated `google_access_denied` error.
-   - `fetch()` calls to Google's token and userinfo endpoints lack timeouts (`AbortSignal.timeout`) and `try/catch`, exposing raw `500` JSON on transient upstream network failures.
-   - `info.email_verified` uses a truthy check instead of strict `info.email_verified === true`; email-based linking does not use `FOR UPDATE` or guard against overwriting an already-linked differing `google_sub`.
-   - `isGoogleOAuthConfigured()` treats whitespace-only strings as configured; `getPublicAppUrl()` and `shouldUseSecureCookies()` do not handle comma-separated multi-proxy `X-Forwarded-Proto` / `X-Forwarded-Host` headers.
-   - Google Sign-Up ignores the Guest Mode `currencySymbol` preference and loses the user's selected `signin`/`signup` tab if an OAuth error redirect occurs.
-   - Zero PostgreSQL integration tests currently cover Google OAuth in `server/app.test.ts`.
-
----
-
-## 2. Goal & Scope
+### Goal
+Add a standalone **Subscription Calendar** to FinTrack for tracking recurring outgoing bills/subscriptions and one-off planned payments across **Personal**, **Family**, and **Guest Mode** workspaces.
 
 ### In Scope
-- Render a dedicated, consistent Google authentication button on **both Login (`Sign In`) and Sign-Up (`Create Account`) views** across `WelcomeEntryScreen`, `AuthModal`, and `AuthScreen`:
-  - Mode-aware labels: **`Sign in with Google`** on Login views and **`Sign up with Google`** on Sign-Up views.
-  - Active OAuth flow when the server has `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` configured (`googleEnabled: true`).
-  - Clear, non-broken, discoverable disabled state with a concise inline note when server credentials are not yet configured (`googleEnabled: false`), so the feature never mysteriously disappears and never dumps raw JSON.
-- Harden the backend Google OAuth 2.0 Authorization Code flow with **PKCE (`S256`)**, constant-time CSRF `state` verification, strict `email_verified === true` enforcement, `google_sub` conflict protection, transactional concurrency safety, `access_denied` handling, upstream timeout/error recovery, multi-proxy `X-Forwarded-*` parsing, and Guest Mode `currencySymbol` + `?invite=` + `auth_mode` preservation.
-- Add non-secret startup diagnostics in `server/index.ts` showing whether Google OAuth is enabled and the exact callback URI.
-- Update `security_spec.md`, `DEPLOYMENT.md`, and `.env.example` with complete Google Cloud Console + Caddy/Nginx + `.env` setup instructions.
-- Add comprehensive unit tests (`src/utils/welcomeGate.test.ts`) and end-to-end PostgreSQL API integration tests (`server/app.test.ts`).
+- Outgoing-only subscriptions/bills (`kind: 'recurring' | 'one_off'`) with lifecycle states (`active`, `paused`, `cancelled`).
+- Bounded recurrence engine (`weekly`, `biweekly`, `monthly`, `quarterly`, `yearly`, `custom` every N `days | weeks | months`) with mandatory `startDate` and explicit `endDate`, deterministic month-end clamping, and occasion-level overrides (`skip` | `modify`).
+- Scoped edits for recurring occurrences: `this`, `this_and_future` (atomic series split), and `all` (with historical override warning and optional override reset).
+- Multi-currency monthly totals normalized to the user's primary display currency via `GET /api/fx-rates` (6-hour cached Frankfurter/ECB API + curated static fallback + optional per-item manual FX rate override), while keeping each item's original currency visible.
+- Visual monthly calendar grid (up to 2 favicons + `+N` overflow badge per day cell, monogram fallback), day-detail drawer/panel, filterable/sortable Upcoming list, quick actions, and advance reminders (in-app due-soon banners + optional Web Notification API).
+- Full parity across Authenticated Personal, Authenticated Family (verified `family_members`), and Guest Mode (`localStorage` + atomic idempotent sync via `POST /api/sync/guest-data`).
 
 ### Explicit Non-Goals
-- Adding other OAuth providers (GitHub, Apple, Microsoft).
-- Unlinking/re-linking Google accounts from inside the authenticated User Panel (existing `hasGoogle` badge and password-setting flow in `UserPanelSection.tsx` remain intact).
-- Auto-approving subsequent Google users — Security Invariant #1 (first-user-only Admin bootstrap; all subsequent users start `pending`) MUST remain strictly enforced.
-- Adding external OAuth npm dependencies (the server runtime stays strictly `express` + `pg` + Node built-in `node:crypto` & `fetch`).
+- No coupling or auto-posting to `accounts` or `entries` (the main wealth ledger remains untouched).
+- No income/inflow recurring items (outgoing bills/subscriptions only).
+- No server-side fetching of user-supplied URLs or favicons (prevents SSRF; favicons are loaded client-side from validated domain strings only).
+- No push/email/SMS background job scheduler (reminders are evaluated client-side on active sessions with optional Web Notification API).
 
 ---
 
-## 3. Target File Plan & Parallel Ownership Slices
+## 2. Non-Overlapping File Ownership Slices
 
-Work is partitioned into **two strictly non-overlapping slices** with zero compile-time cross-dependencies so two `engineer` subagents can execute safely in parallel:
+Implementation is partitioned into 3 strictly non-overlapping slices. Slice 1 must complete (or its exported types must be in place) before Slice 2 and Slice 3 run typecheck/tests; Slice 2 and Slice 3 can execute in parallel once Slice 1 is merged/applied.
 
-### Slice 1 — Backend OAuth 2.0 Hardening, Docs & API Integration Tests
-| File | Action | Responsibilities |
-| --- | --- | --- |
-| `server/auth.ts` | Modify | Add `getGoogleOAuthCredentials()`, trim-safe `isGoogleOAuthConfigured()`, `generatePkcePair()`, `safeEqualStrings()`, and comma-safe `shouldUseSecureCookies()` / `getPublicAppUrl()`. |
-| `server/app.ts` | Modify | Add optional `oauthFetch?: typeof fetch` to `CreateAppOptions`; harden `GET /api/auth/google` and `GET /api/auth/google/callback` (PKCE S256, `state` constant-time check, `mode`/`currencySymbol`/`invite` in state cookie, `access_denied`, timeouts + `try/catch`, strict `email_verified === true`, `FOR UPDATE` + `google_sub` conflict check, HTML redirect vs JSON 501 when unconfigured). |
-| `server/index.ts` | Modify | Support optional leading `export ` in `loadDotEnvIfPresent()`; log non-secret Google OAuth enabled/disabled status and callback URL on startup. |
-| `server/app.test.ts` | Modify | Add end-to-end PostgreSQL integration test suite covering `/api/auth/providers`, `/api/auth/google`, and `/api/auth/google/callback` (all success, linking, security, and error paths). |
-| `security_spec.md` | Modify | Update Google OAuth 2.0 invariant to document PKCE (`S256`), constant-time CSRF `state` verification, `email_verified === true`, and `google_sub` conflict protection. |
-| `DEPLOYMENT.md` | Modify | Expand Section 4 with step-by-step Google Cloud Console OAuth consent + Web Client setup, Caddy & Nginx notes, local dev `APP_URL`, and `journalctl` verification. |
-| `.env.example` | Modify | Clarify `APP_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, Authorized JS origin, and Redirect URI comments. |
-
-### Slice 2 — Shared Types, Frontend Utilities, Google Auth UI & Unit Tests
-| File | Action | Responsibilities |
-| --- | --- | --- |
-| `src/types/finance.ts` | Modify | Export `AuthMode = 'signin' \| 'signup'` and `AuthProvidersResponse = { googleEnabled: boolean }`. |
-| `src/api.ts` | Modify | Type `api.getAuthProviders()` with `AuthProvidersResponse`. |
-| `src/utils/welcomeGate.ts` | Modify | Add pure helpers `AUTH_ERROR_MESSAGES`, `getAuthErrorMessage()`, `buildGoogleAuthUrl()`, and `parseOAuthReturnParams()`. |
-| `src/utils/welcomeGate.test.ts` | Modify | Add unit tests for all new OAuth URL builder, return-param parser, and error message mapping helpers. |
-| `src/components/GoogleAuthButton.tsx` | Create | Reusable warm-editorial Google Sign-In / Sign-Up CTA component with mode-aware copy, redirecting lock, and graceful unconfigured state. |
-| `src/components/WelcomeEntryScreen.tsx` | Modify | Accept `initialMode?: AuthMode`; track `providersLoading` and `googleRedirecting`; render `GoogleAuthButton` in both `Sign In` and `Create Account` views. |
-| `src/components/AuthAndApprovalGate.tsx` | Modify | Re-export `AUTH_ERROR_MESSAGES` / `getAuthErrorMessage` from `welcomeGate.ts`; render `GoogleAuthButton` in `AuthFormContent` (`AuthModal` & `AuthScreen`); disable form/dismissal while redirecting. |
-| `src/App.tsx` | Modify | Parse both `auth_error` and `auth_mode` via `parseOAuthReturnParams()`; preserve active tab when routing OAuth errors to `WelcomeEntryScreen` or `AuthModal`. |
-
----
-
-## 4. Data Model & Migrations
-
-**No new SQL migration is required.**
-
-The existing PostgreSQL schema (`server/migrations/001_init.sql` and `004_user_currency_preference.sql`) already contains all required columns and constraints:
-- `users.google_sub TEXT UNIQUE` — links a Google OIDC subject identifier (`sub`) uniquely to one FinTrack user.
-- `users.password_hash TEXT` — nullable, allowing Google-only users (`hasGoogle: true, hasPassword: false`) as well as dual-method users (`hasGoogle: true, hasPassword: true`).
-- `users.email TEXT NOT NULL UNIQUE` — normalized lowercase email for account lookup/linking.
-- `users.currency_symbol TEXT NOT NULL DEFAULT '€'` with `chk_users_currency_symbol` — populated from Guest Mode preference on first-time Google Sign-Up (validated before insert).
+- **Slice 1 (Core Types & Pure Engine)**:
+  - `src/types/finance.ts`
+  - `src/utils/subscriptions.ts` (new)
+  - `src/utils/subscriptions.test.ts` (new)
+  - `package.json` (add `src/utils/subscriptions.test.ts` to `test:unit`)
+- **Slice 2 (Backend, DB & Security)**:
+  - `server/migrations/005_subscriptions.sql` (new)
+  - `server/fx.ts` (new)
+  - `server/auth.ts`
+  - `server/app.ts`
+  - `server/app.test.ts`
+  - `security_spec.md`
+- **Slice 3 (Frontend API, Repositories & UI)**:
+  - `src/api.ts`
+  - `src/repositories/financeRepository.ts`
+  - `src/repositories/apiRepository.ts`
+  - `src/repositories/localStorageRepository.ts`
+  - `src/repositories/localStorageRepository.test.ts`
+  - `src/components/SubscriptionsView.tsx` (new)
+  - `src/components/SubscriptionModals.tsx` (new)
+  - `src/App.tsx`
 
 ---
 
-## 5. Interfaces & API Contracts
+## 3. Shared Types & Validation Limits (`src/types/finance.ts`)
 
-### 5.1 Shared Types (`src/types/finance.ts`)
+### Constants
 ```ts
-export type AuthMode = 'signin' | 'signup';
+export const DEFAULT_REMINDER_DAYS = 3 as const;
+```
 
-export interface AuthProvidersResponse {
-  googleEnabled: boolean;
+Extend `VALIDATION_LIMITS` with:
+```ts
+  SUBSCRIPTION_NAME_MAX_LENGTH: 80,
+  SUBSCRIPTION_DOMAIN_MAX_LENGTH: 120,
+  SUBSCRIPTION_DOMAIN_PATTERN:
+    /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/i,
+  SUBSCRIPTION_CURRENCY_CODE_PATTERN: /^[A-Z]{3}$/,
+  SUBSCRIPTION_CUSTOM_INTERVAL_MIN: 1,
+  SUBSCRIPTION_CUSTOM_INTERVAL_MAX: 365,
+  SUBSCRIPTION_REMINDER_DAYS_MAX: 60,
+  SUBSCRIPTION_MAX_SPAN_YEARS: 25,
+  SUBSCRIPTION_MAX_CUSTOM_FX_RATE: 1_000_000,
+  SYNC_MAX_SUBSCRIPTIONS: 500,
+  SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM: 200,
+```
+
+### Domain Interfaces
+```ts
+export type SubscriptionKind = 'recurring' | 'one_off';
+export type SubscriptionStatus = 'active' | 'paused' | 'cancelled';
+export type RecurrenceFrequency =
+  | 'weekly'
+  | 'biweekly'
+  | 'monthly'
+  | 'quarterly'
+  | 'yearly'
+  | 'custom';
+export type CustomRecurrenceUnit = 'days' | 'weeks' | 'months';
+export type SubscriptionEditScope = 'this' | 'this_and_future' | 'all';
+export type SubscriptionOverrideAction = 'skip' | 'modify';
+
+export interface SubscriptionOverride {
+  id: string;
+  subscriptionId: string;
+  originalDate: string; // YYYY-MM-DD
+  action: SubscriptionOverrideAction;
+  overrideDate?: string; // YYYY-MM-DD
+  overrideAmount?: number; // positive rounded to 2 decimals
+  overrideNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionItem {
+  id: string;
+  name: string;
+  scope: WorkspaceScope;
+  ownerId: string;
+  ownerName?: string;
+  familyId: string; // '' when scope === 'personal'
+  kind: SubscriptionKind;
+  status: SubscriptionStatus;
+  amount: number; // positive rounded to 2 decimals
+  currencyCode: string; // 3-letter uppercase ISO 4217, e.g. 'EUR', 'USD'
+  customFxRate?: number; // 1 unit of currencyCode = customFxRate units of primary currency
+  frequency?: RecurrenceFrequency; // required when kind === 'recurring'
+  customInterval?: number; // 1..365, required when frequency === 'custom'
+  customUnit?: CustomRecurrenceUnit; // required when frequency === 'custom'
+  startDate: string; // YYYY-MM-DD
+  endDate: string; // YYYY-MM-DD (>= startDate; === startDate for one_off)
+  websiteDomain: string; // '' or normalized lowercase hostname (e.g. 'spotify.com')
+  reminderDaysBefore?: number; // 0..60; undefined inherits user's defaultReminderDays
+  note: string;
+  statusChangedAt?: string; // YYYY-MM-DD when paused/cancelled; undefined when active
+  overrides: SubscriptionOverride[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubscriptionOccurrence {
+  key: string; // `${subscriptionId}:${originalDate}`
+  subscriptionId: string;
+  subscription: SubscriptionItem;
+  originalDate: string; // YYYY-MM-DD
+  effectiveDate: string; // YYYY-MM-DD (overrideDate ?? originalDate)
+  amount: number; // overrideAmount ?? subscription.amount
+  currencyCode: string;
+  normalizedAmount: number; // converted to primary currency, rounded via roundAmount()
+  note: string; // overrideNote ?? subscription.note
+  isOverridden: boolean;
+  isMoved: boolean; // Boolean(overrideDate && overrideDate !== originalDate)
+  isSkipped: boolean;
+  reminderDue: boolean;
+  daysUntilDue: number; // integer calendar days from todayDate to effectiveDate
+}
+
+export interface FxRatesSnapshot {
+  base: 'EUR';
+  rates: Record<string, number>; // 1 EUR = rates[CODE] CODE
+  updatedAt: string; // ISO-8601
+  source: 'live' | 'fallback';
 }
 ```
 
-### 5.2 Frontend API Client (`src/api.ts`)
+### Existing Interface Extensions
+1. `UserProfile`: add `defaultReminderDays: number;`
+2. Guest Sync types:
 ```ts
-getAuthProviders: () => request<AuthProvidersResponse>('/api/auth/providers'),
-```
-
-### 5.3 Pure Frontend Utilities (`src/utils/welcomeGate.ts`)
-```ts
-export const AUTH_ERROR_MESSAGES: Record<string, string> = {
-  google_not_configured: 'Google Sign-In is not enabled on this server yet.',
-  google_access_denied: 'Google Sign-In was cancelled. You can try again or use email and password.',
-  invalid_oauth_state: 'Google Sign-In session expired or was invalid. Please try again.',
-  google_token_exchange_failed: 'Could not complete Google Sign-In. Please try again.',
-  google_missing_token: 'Google Sign-In did not return an access token.',
-  google_userinfo_failed: 'Could not verify your Google profile. Please try again.',
-  google_unverified_email: 'Your Google account email must be verified to sign in.',
-  google_account_conflict:
-    'This email is already linked to a different Google account. Sign in with your email and password or contact the administrator.',
-};
-
-export function getAuthErrorMessage(code: string): string;
-
-export function buildGoogleAuthUrl(params: {
-  mode: AuthMode;
-  inviteCode?: string | null;
-  currencySymbol?: string | null;
-}): string;
-// Produces `/api/auth/google?mode=signin|signup[&invite=CODE][&currency=SYMBOL]`
-// Omits empty/whitespace inviteCode or currencySymbol; always encodes query params via URLSearchParams.
-
-export interface OAuthReturnParams {
-  errorCode: string | null;
-  errorMessage: string | null;
-  authMode: AuthMode;
-  cleanedSearch: string;
+export interface GuestSubscriptionOverrideSyncInput {
+  originalDate: string;
+  action: SubscriptionOverrideAction;
+  overrideDate?: string;
+  overrideAmount?: number;
+  overrideNote?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
-export function parseOAuthReturnParams(search: string): OAuthReturnParams;
-// Extracts `auth_error` and `auth_mode` ('signin' | 'signup', defaulting to 'signin'),
-// strips ONLY `auth_error` and `auth_mode` (preserving `invite` and any other params),
-// and returns `cleanedSearch` (e.g., `?invite=ABCD1234` or `""`).
-```
-
-### 5.4 Backend REST Endpoints (`server/app.ts`)
-
-#### `GET /api/auth/providers`
-- **Auth:** Public (unauthenticated allowed).
-- **Response (`200 OK`):** `{ "googleEnabled": boolean }`
-- Returns `true` if and only if both `process.env.GOOGLE_CLIENT_ID?.trim()` and `process.env.GOOGLE_CLIENT_SECRET?.trim()` are non-empty. Never leaks client ID, secret, or internal server URLs.
-
-#### `GET /api/auth/google`
-- **Auth:** Public (browser top-level navigation).
-- **Query Params (all optional, strictly sanitized):**
-  - `mode`: `'signin' | 'signup'` (defaults to `'signin'`).
-  - `invite`: trimmed uppercase string matching `VALIDATION_LIMITS.ID_PATTERN` and `length <= VALIDATION_LIMITS.FAMILY_ID_MAX_LENGTH` (otherwise `''`).
-  - `currency`: validated via `validateCurrencySymbol`; invalid or omitted falls back to `DEFAULT_CURRENCY_SYMBOL`.
-- **When Google OAuth is NOT configured:**
-  - If the client accepts HTML (`req.accepts(['html', 'json']) === 'html'`): `302 Found` redirect to `/?auth_error=google_not_configured[&auth_mode=signup][&invite=CODE]`.
-  - Otherwise (API/JSON caller): `501 Not Implemented` with `{ "error": "Google Sign-In is not configured on this server." }`.
-- **When Google OAuth IS configured:**
-  - Generates 24-byte random `nonce` (`base64url`) and PKCE pair (`codeVerifier` = 32 random bytes `base64url`; `codeChallenge` = `SHA-256(codeVerifier)` `base64url`).
-  - Stores JSON `{ nonce, codeVerifier, invite, mode, currencySymbol }` in `HttpOnly`, `SameSite=Lax`, `Secure` (under HTTPS), 10-minute `patrimoine_oauth_state` cookie.
-  - Redirects (`302`) to `https://accounts.google.com/o/oauth2/v2/auth` with:
-    - `client_id`
-    - `redirect_uri = ${getPublicAppUrl(req)}/api/auth/google/callback`
-    - `response_type = 'code'`
-    - `scope = 'openid email profile'`
-    - `state = nonce`
-    - `code_challenge = codeChallenge`
-    - `code_challenge_method = 'S256'`
-    - `prompt = 'select_account'`
-
-#### `GET /api/auth/google/callback`
-- **Auth:** Public (OAuth redirect target from Google).
-- **Cookie cleanup:** Always clears `patrimoine_oauth_state` immediately upon reading it (single-use).
-- **Error redirect helper:** Only redirects to relative path `/` with strictly sanitized query parameters (`auth_error`, optional `auth_mode`, optional `invite`). Never accepts client-supplied redirect targets.
-- **Step-by-step flow:**
-  1. If unconfigured -> redirect `/?auth_error=google_not_configured`.
-  2. Parse `patrimoine_oauth_state` cookie (`nonce`, `codeVerifier`, `invite`, `mode`, `currencySymbol`).
-  3. If `req.query.error` is present (e.g. `access_denied`):
-     - Verify `state` matches cookie nonce (if valid) and redirect `/?auth_error=google_access_denied[&auth_mode=...][&invite=...]`. If state is missing/invalid, redirect `invalid_oauth_state`.
-  4. Validate `code`, `returnedState`, `parsedState?.nonce`, `parsedState?.codeVerifier`, and constant-time equality `safeEqualStrings(parsedState.nonce, returnedState)`. On failure -> redirect `invalid_oauth_state`.
-  5. Exchange authorization code via `POST https://oauth2.googleapis.com/token` (10s timeout via `AbortSignal.timeout(10_000)`, wrapped in `try/catch`) including `code`, `client_id`, `client_secret`, `redirect_uri`, `grant_type=authorization_code`, and **`code_verifier: parsedState.codeVerifier`**.
-     - Network error or non-2xx -> redirect `google_token_exchange_failed`.
-     - Missing `access_token` -> redirect `google_missing_token`.
-  6. Fetch user profile via `GET https://openidconnect.googleapis.com/v1/userinfo` with `Authorization: Bearer <access_token>` (10s timeout, wrapped in `try/catch`).
-     - Network error or non-2xx -> redirect `google_userinfo_failed`.
-  7. Strictly validate OIDC claims:
-     - `typeof info.sub === 'string' && info.sub.trim().length > 0`
-     - `typeof info.email === 'string'`
-     - `info.email_verified === true` (strict boolean `true`)
-     - `normalizedEmail = info.email.trim().toLowerCase()` matches `VALIDATION_LIMITS.EMAIL_PATTERN` and `<= VALIDATION_LIMITS.EMAIL_MAX_LENGTH`.
-     - On failure -> redirect `google_unverified_email`.
-  8. Transactional login / linking / sign-up inside `withTransaction(pool, ...)`:
-     - **Path A (Returning Google User):** `SELECT * FROM users WHERE google_sub = $1 FOR UPDATE`. If found -> create session and return.
-     - **Path B (Existing Email User Linking):** `SELECT * FROM users WHERE LOWER(email) = $1 FOR UPDATE`. If found:
-       - If `row.google_sub === null`: `UPDATE users SET google_sub = $1, updated_at = NOW() WHERE uid = $2`, create session and return.
-       - If `row.google_sub !== info.sub`: abort and redirect `google_account_conflict` (never overwrite another Google identity).
-     - **Path C (New User Sign-Up):**
-       - Call `shouldBootstrapAdmin(client)` (acquires `pg_advisory_xact_lock(72839104)`).
-       - Re-check `google_sub` and `LOWER(email)` under the advisory lock to make simultaneous duplicate callbacks race-free (if now found, follow Path A/B).
-       - Otherwise insert new user (`role = isAdminBootstrap ? 'admin' : 'user'`, `status = isAdminBootstrap ? 'approved' : 'pending'`, `password_hash = NULL`, `google_sub = info.sub`, `display_name`, `currency_symbol = safeCurrencySymbol`) and create session.
-  9. Set `HttpOnly` session cookie (`setSessionCookie(req, res, sessionToken)`) and redirect `302` to `/` (or `/?invite=<encodedInvite>` if `parsedState.invite` is present).
-
-### 5.5 Testability Hook (`server/app.ts`)
-```ts
-export interface CreateAppOptions {
-  staticDir?: string;
-  oauthFetch?: typeof fetch;
+export interface GuestSubscriptionSyncInput {
+  clientId: string;
+  name: string;
+  kind: SubscriptionKind;
+  status: SubscriptionStatus;
+  amount: number;
+  currencyCode: string;
+  customFxRate?: number;
+  frequency?: RecurrenceFrequency;
+  customInterval?: number;
+  customUnit?: CustomRecurrenceUnit;
+  startDate: string;
+  endDate: string;
+  websiteDomain: string;
+  reminderDaysBefore?: number;
+  note: string;
+  statusChangedAt?: string;
+  overrides: GuestSubscriptionOverrideSyncInput[];
+  createdAt?: string;
+  updatedAt?: string;
 }
 ```
-Defaults to `globalThis.fetch` in production; allows deterministic end-to-end Google OAuth integration testing in `server/app.test.ts` without touching live external Google servers or mutating global `fetch`.
+- Extend `GuestSyncRequest`: add `subscriptions?: GuestSubscriptionSyncInput[];`
+- Extend `GuestSyncResponse`: add `subscriptionsImported?: number;`
+- Extend `GuestStorageEnvelope`: add `subscriptions?: SubscriptionItem[];` (optional for backward compatibility with existing v1 envelopes)
+- Extend `GuestDataSummary`: add `subscriptionCount?: number;`
 
 ---
 
-## 6. Frontend UX & Visual Specification
+## 4. Pure Recurrence, Override, FX & Favicon Engine (`src/utils/subscriptions.ts`)
 
-### 6.1 Shared Component (`src/components/GoogleAuthButton.tsx`)
-- Renders across **all three auth surfaces** (`WelcomeEntryScreen`, `AuthModal`, `AuthScreen`) and **both modes** (`Sign In` and `Create Account`).
-- **Placement:** Rendered **above** the email/password form on `WelcomeEntryScreen`, `AuthModal`, and `AuthScreen`, followed by a subtle horizontal divider (`or continue with email`).
-- **Mode-Aware Button Copy:**
-  - `mode === 'signin'`: **`Sign in with Google`** (when redirecting: `Redirecting to Google...`)
-  - `mode === 'signup'`: **`Sign up with Google`** (when redirecting: `Redirecting to Google...`)
-- **Visual Design (Warm Editorial Palette):**
-  - Full-width button with official 4-color Google `"G"` SVG (`16×16`).
-  - Configured (`googleEnabled === true`): `bg-white border border-[#E5E0D8] hover:bg-[#FAF8F5] text-[#18181B] text-sm font-medium` (`rounded-lg` on `WelcomeEntryScreen`, sharp editorial borders on `AuthModal`/`AuthScreen`).
-  - Loading providers (`providersLoading === true`): rendered visibly in disabled neutral state (`opacity-60 cursor-wait`) to prevent layout jump.
-  - Unconfigured (`!providersLoading && !googleEnabled`): rendered visibly as `disabled` with muted warm styling (`bg-[#FAF8F5] border border-[#E5E0D8] text-[#57534E] opacity-75 cursor-not-allowed`) and `aria-describedby` linked to a calm inline caption directly below:
-    > `Google Sign-In is not configured on this server yet.`
-- **Redirecting Lock:** Clicking an enabled Google button immediately invokes `onRedirectStart()` so all form inputs, submit buttons, mode toggles, guest CTA, and modal close controls (`Escape`/backdrop/X) lock during browser navigation.
-- **Accessibility:** Semantic `<button type="button">`, `aria-hidden="true"` on the SVG icon, `aria-describedby` linking to the unconfigured caption when disabled, and `role="alert"` on all returned OAuth error banners.
+Must be a zero-dependency pure module using explicit `.ts` relative imports (`../types/finance.ts`, `./formatters.ts`) so both Vite and `node --experimental-strip-types --test` execute it cleanly.
 
-### 6.2 Post-OAuth User Journeys
-1. **First User on Fresh Server (`Sign up with Google` or `Sign in with Google`):**
-   - Server bootstraps `role = 'admin', status = 'approved'`.
-   - Browser returns to `/`, `bootstrapSession()` loads `user`, automatically syncs any local Guest Mode data (`POST /api/sync/guest-data`), and enters the Dashboard.
-2. **Subsequent New User (`Sign up with Google`):**
-   - Server creates `role = 'user', status = 'pending'`.
-   - Browser returns to `/`, `App.tsx` routes to `ApprovalGateScreen` while preserving any local Guest Mode data untouched until Admin approval.
-3. **Returning Approved User (`Sign in with Google`):**
-   - Server matches `google_sub` (or links matching verified email if `google_sub IS NULL`).
-   - Browser returns to `/`, syncs any local Guest Mode data automatically, and opens Dashboard (or Family Space if `?invite=CODE` was preserved and user has no family yet).
-4. **OAuth Error / User Cancellation:**
-   - Browser returns to `/?auth_error=<code>&auth_mode=<signin|signup>[&invite=CODE]`.
-   - `App.tsx` strips `auth_error` and `auth_mode` from the address bar via `history.replaceState` (preserving `invite`), and displays the localized error inline on `WelcomeEntryScreen` (or inside `AuthModal` when in Guest Dashboard) on the exact `Sign In` / `Create Account` tab the user started from.
+### Static Fallback FX Rates
+Export `STATIC_FALLBACK_FX_RATES: Readonly<Record<string, number>>` (base `EUR = 1`) covering all 14 `CURRENCY_PRESETS` codes:
+`EUR: 1, USD: 1.08, GBP: 0.85, CHF: 0.94, JPY: 164, CAD: 1.48, AUD: 1.65, PLN: 4.3, SEK: 11.4, INR: 90.5, UAH: 44.5, TRY: 37.0, BRL: 6.2, KRW: 1490`.
 
----
+Export `DEFAULT_FX_RATES_SNAPSHOT: FxRatesSnapshot` (`base: 'EUR'`, `rates: { ...STATIC_FALLBACK_FX_RATES }`, `updatedAt: '2026-01-01T00:00:00.000Z'`, `source: 'fallback'`).
 
-## 7. Security & Concurrency Rules
+### Date & Calendar Math (Zero DST Drift)
+All date operations parse `YYYY-MM-DD` into `{ year, month, day }` (1-indexed `month` 1..12) and operate strictly via `Date.UTC(year, month - 1, day)`.
 
-1. **PKCE (`S256`) + CSRF `state`:** Every OAuth round-trip binds a 192-bit random `state` nonce and a 256-bit PKCE `code_verifier` inside an `HttpOnly`, `SameSite=Lax`, 10-minute cookie (`Secure` when `req.secure` or first `X-Forwarded-Proto` hop is `https`), verified with `crypto.timingSafeEqual` and cleared immediately on callback.
-2. **Verified Email Requirement:** Strictly requires `info.email_verified === true` (boolean) and valid email format before linking or creating any user.
-3. **Account Takeover / Conflict Prevention:** Email-based linking only populates `google_sub` when `google_sub IS NULL`. If the email already belongs to a different `google_sub`, callback fails closed with `google_account_conflict`.
-4. **Admin Bootstrap & Approval Gate Invariant:** Only the very first user in `users` becomes an approved Admin (serialized via `pg_advisory_xact_lock(72839104)`). All subsequent Google sign-ups start `status = 'pending'`, and financial APIs remain blocked with `403 Forbidden` until approved.
-5. **Deadlock & Race-Free Concurrency:** Existing-user lookups use `FOR UPDATE`; new-user creation acquires advisory lock `72839104` only when no row locks are held, then re-checks `google_sub` and `LOWER(email)` before `INSERT` to prevent concurrent double-callback unique violations (`23505`).
-6. **No Open Redirects & No Secret Leakage:** Callback redirects exclusively to `/` with allowlisted error codes and validated `auth_mode`/`invite`. `GET /api/auth/providers` exposes only `{ googleEnabled: boolean }`. Startup logs never print `GOOGLE_CLIENT_ID` or `GOOGLE_CLIENT_SECRET`.
-7. **Reverse Proxy URL Accuracy:** `getPublicAppUrl(req)` prefers trimmed `APP_URL` (with trailing slashes stripped); otherwise uses the first comma-delimited value of `X-Forwarded-Proto` and `X-Forwarded-Host` (falling back to `req.protocol` and `Host`), ensuring accurate redirect URIs behind Caddy or Nginx.
+- `parseIsoDate(dateStr: string): { year: number; month: number; day: number } | null`
+  Validates `VALIDATION_LIMITS.DATE_PATTERN` and verifies round-trip UTC date (rejects invalid calendar dates like `2026-02-30` or `2026-13-01`).
+- `formatIsoDate(year: number, month: number, day: number): string`
+  Returns `YYYY-MM-DD` zero-padded.
+- `isValidCalendarDate(dateStr: string): boolean`
+  Returns `parseIsoDate(dateStr) !== null`.
+- `daysInMonth(year: number, month: number): number`
+  Returns `new Date(Date.UTC(year, month, 0)).getUTCDate()`.
+- `diffCalendarDays(fromDate: string, toDate: string): number`
+  Returns integer `(utcMs(toDate) - utcMs(fromDate)) / 86_400_000`.
+- `addDaysIso(dateStr: string, days: number): string`
+  Adds `days` in UTC and formats `YYYY-MM-DD`.
+- `addMonthsClamped(anchorDate: string, monthsToAdd: number): string`
+  Computes target `(year, month)` from `anchorDate` + `monthsToAdd`, then clamps `day = Math.min(anchor.day, daysInMonth(targetYear, targetMonth))`.
+  Example: `addMonthsClamped('2026-01-31', 1)` → `'2026-02-28'`; `addMonthsClamped('2026-01-31', 2)` → `'2026-03-31'`; `addMonthsClamped('2028-01-31', 1)` → `'2028-02-29'`.
+- `getMonthDateBounds(year: number, month: number): { start: string; end: string }`
+  Returns `{ start: 'YYYY-MM-01', end: 'YYYY-MM-<lastDay>' }`.
 
----
+### Recurrence & Occurrence Expansion
+- `generateSeriesDates(item: Pick<SubscriptionItem, 'kind' | 'frequency' | 'customInterval' | 'customUnit' | 'startDate' | 'endDate'>): string[]`
+  - If `!isValidCalendarDate(startDate)` or `!isValidCalendarDate(endDate)` or `endDate < startDate`, returns `[]`.
+  - If `kind === 'one_off'`, returns `[startDate]`.
+  - Otherwise iterates step index `k = 0, 1, 2, ...` from `startDate`:
+    - `weekly`: `addDaysIso(startDate, k * 7)`
+    - `biweekly`: `addDaysIso(startDate, k * 14)`
+    - `monthly`: `addMonthsClamped(startDate, k)`
+    - `quarterly`: `addMonthsClamped(startDate, k * 3)`
+    - `yearly`: `addMonthsClamped(startDate, k * 12)`
+    - `custom`:
+      - `days`: `addDaysIso(startDate, k * customInterval)`
+      - `weeks`: `addDaysIso(startDate, k * customInterval * 7)`
+      - `months`: `addMonthsClamped(startDate, k * customInterval)`
+  - Stops when `nextDate > endDate` (inclusive of `endDate`) or safety cap `10_000` occurrences reached.
 
-## 8. Edge Cases & Error Handling
+- `expandSubscriptionOccurrences(items: SubscriptionItem[], options: { rangeStart: string; rangeEnd: string; todayDate: string; primaryCurrencyCode: string; fxRates: FxRatesSnapshot; defaultReminderDays: number; includeSkipped?: boolean }): SubscriptionOccurrence[]`
+  - For each `item`:
+    - Computes raw dates via `generateSeriesDates(item)`.
+    - Maps `item.overrides` by `originalDate`.
+    - Status cutoff: if `item.status === 'paused' || item.status === 'cancelled'`, `cutoffDate = item.statusChangedAt || options.todayDate`; any occurrence whose `originalDate > cutoffDate` is NOT emitted (historical occurrences on or before `cutoffDate` remain visible).
+    - For each `originalDate`:
+      - Look up `override = overrideMap.get(originalDate)`.
+      - `isSkipped = override?.action === 'skip'`.
+      - If `isSkipped && !options.includeSkipped`, continue.
+      - `effectiveDate = override?.action === 'modify' && override.overrideDate ? override.overrideDate : originalDate`.
+      - Window filter: include occurrence iff `effectiveDate >= options.rangeStart && effectiveDate <= options.rangeEnd` (note: this naturally includes occurrences whose `originalDate` was outside the month but whose `overrideDate` moved into the month, and excludes occurrences moved out of the month).
+      - `amount = override?.action === 'modify' && override.overrideAmount !== undefined ? roundAmount(override.overrideAmount) : roundAmount(item.amount)`.
+      - `note = override?.action === 'modify' && override.overrideNote !== undefined ? override.overrideNote : item.note`.
+      - `normalizedAmount = convertToPrimaryCurrency(amount, item.currencyCode, options.primaryCurrencyCode, options.fxRates, item.customFxRate)`.
+      - `daysUntilDue = diffCalendarDays(options.todayDate, effectiveDate)`.
+      - `effectiveLeadDays = item.reminderDaysBefore ?? options.defaultReminderDays`.
+      - `reminderDue = item.status === 'active' && !isSkipped && daysUntilDue >= 0 && daysUntilDue <= effectiveLeadDays`.
+      - Push `SubscriptionOccurrence`.
+  - Returns occurrences sorted deterministically by:
+    1. `effectiveDate` ascending
+    2. `normalizedAmount` descending
+    3. `subscription.createdAt` ascending
+    4. `subscription.id` ascending
 
-| Scenario | Expected Behavior |
-| --- | --- |
-| `GOOGLE_CLIENT_ID` or `GOOGLE_CLIENT_SECRET` missing or whitespace-only | `GET /api/auth/providers` returns `{ googleEnabled: false }`. UI displays disabled Google button + helper caption. Direct HTML hit to `/api/auth/google` redirects to `/?auth_error=google_not_configured`; JSON client receives `501`. |
-| User clicks Cancel on Google consent screen (`?error=access_denied`) | Callback clears state cookie and redirects to `/?auth_error=google_access_denied&auth_mode=...`. UI displays friendly cancellation alert on the original tab. |
-| Missing, expired, or tampered `state` cookie | Callback clears state cookie and redirects to `/?auth_error=invalid_oauth_state`. No token exchange attempted. |
-| Google token endpoint or userinfo endpoint returns 4xx/5xx or times out (>10s) | Caught cleanly; redirects to `/?auth_error=google_token_exchange_failed` or `google_userinfo_failed`. Never renders raw `500` JSON. |
-| Google returns `email_verified: false` (or non-boolean) | Rejects with `/?auth_error=google_unverified_email`. No user created, no account linked, no session issued. |
-| Existing email/password user signs in with Google (same verified email, `google_sub IS NULL`) | Links `google_sub`, preserves `password_hash`, `role`, `status`, and `currency_symbol`, signs user in (`hasGoogle: true, hasPassword: true`). |
-| Existing email user already linked to a different `google_sub` | Rejects with `/?auth_error=google_account_conflict`. Existing `google_sub` is not overwritten; no session issued. |
-| Returning Google user changes ledger email in User Panel, then signs in with Google again | Matched by `google_sub` (Path A) — signs in seamlessly without creating a duplicate account. |
-| Guest user with custom currency (`$`) signs up with Google | `currency=$` stored in state cookie, validated server-side, saved to new user's `currency_symbol`. Ignored for existing users. |
-| Guest user with local `localStorage` accounts signs in with Google | Approved user auto-syncs local records via `POST /api/sync/guest-data`; pending user keeps local records safely preserved until approved. |
-| Family invite `?invite=CODE` active when clicking Google | `invite` preserved across OAuth state cookie -> callback redirect `/?invite=CODE` -> Family tab opens post-approval. |
+- `computeSplitBoundaries(item: Pick<SubscriptionItem, 'kind' | 'frequency' | 'customInterval' | 'customUnit' | 'startDate' | 'endDate'>, targetOriginalDate: string): { isFirstOccurrence: boolean; previousOccurrenceDate: string | null; isValidTarget: boolean }`
+  - Generates dates via `generateSeriesDates(item)`.
+  - Finds `idx = dates.indexOf(targetOriginalDate)`.
+  - If `idx === -1`: returns `{ isFirstOccurrence: false, previousOccurrenceDate: null, isValidTarget: false }`.
+  - If `idx === 0`: returns `{ isFirstOccurrence: true, previousOccurrenceDate: null, isValidTarget: true }`.
+  - Otherwise: returns `{ isFirstOccurrence: false, previousOccurrenceDate: dates[idx - 1], isValidTarget: true }`.
 
----
+### Currency Normalization & Monthly Totals
+- `resolvePrimaryCurrencyCode(currencySymbol: string): string`
+  - Matches `currencySymbol.trim()` against `CURRENCY_PRESETS` by `symbol` (case-sensitive first, then uppercase match against `code`). Falls back to `'EUR'`.
+- `getCurrencySymbolForCode(currencyCode: string): string`
+  - Looks up `currencyCode.toUpperCase()` in `CURRENCY_PRESETS` and returns `preset.symbol`, or `currencyCode.toUpperCase()` if not in presets.
+- `convertToPrimaryCurrency(amount: number, fromCode: string, primaryCode: string, fxRates: FxRatesSnapshot, customFxRate?: number): number`
+  - If `fromCode.toUpperCase() === primaryCode.toUpperCase()`, returns `roundAmount(amount)`.
+  - If `customFxRate !== undefined && Number.isFinite(customFxRate) && customFxRate > 0`, returns `roundAmount(amount * customFxRate)`.
+  - Otherwise looks up `fromRate = fxRates.rates[from] ?? STATIC_FALLBACK_FX_RATES[from]` and `toRate = fxRates.rates[to] ?? STATIC_FALLBACK_FX_RATES[to]`.
+  - If both are finite and `> 0`, returns `roundAmount((amount / fromRate) * toRate)`.
+  - Fallback if an unknown code has no rate: returns `roundAmount(amount)`.
+- `summarizeMonthOccurrences(occurrences: SubscriptionOccurrence[]): { totalPrimary: number; count: number; byCurrency: Array<{ currencyCode: string; originalTotal: number; primaryTotal: number; count: number }> }`
+  - Aggregates only non-skipped occurrences (`!occ.isSkipped`) using exact integer-cent sums (`Math.round(val * 100)`), then converts back via `roundAmount(cents / 100)`.
 
-## 9. Server & Google Cloud Console Setup Runbook (for `DEPLOYMENT.md`)
+### Domain, Favicon & Monogram Helpers
+- `sanitizeDomain(raw: string): string`
+  - Trims, lowercases, strips leading `https://`, `http://`, `www.`, strips any path/query/hash/port (`split(/[/?#:]/)[0]`).
+  - Returns cleaned hostname if it matches `VALIDATION_LIMITS.SUBSCRIPTION_DOMAIN_PATTERN` and `<= VALIDATION_LIMITS.SUBSCRIPTION_DOMAIN_MAX_LENGTH`, else `''`.
+- `inferDomainFromName(name: string): string`
+  - Case-insensitive substring/prefix match against curated map of popular services (at minimum: `spotify`, `netflix`, `figma`, `dropbox`, `notion`, `google one`, `google`, `icloud`, `apple`, `chatgpt`, `openai`, `claude`, `anthropic`, `youtube`, `amazon prime`, `amazon`, `github`, `adobe`, `slack`, `1password`, `disney+`, `disney`, `hbo`, `max`, `hulu`, `canva`, `linear`, `vercel`, `cloudflare`, `hetzner`, `digitalocean`, `aws`, `microsoft`, `office 365`, `linkedin`, `audible`, `kindle`, `playstation`, `xbox`, `nintendo`, `twitch`, `patreon`, `substack`, `medium`, `nytimes`, `economist`, `strava`, `duolingo`, `headspace`, `calm`, `proton`, `fastmail`, `nordvpn`, `expressvpn`, `tailscale`).
+  - Returns inferred domain (e.g. `'spotify.com'`) or `''`.
+- `getFaviconUrl(domain: string): string | null`
+  - Calls `sanitizeDomain(domain)`. If non-empty, returns `` `https://www.google.com/s2/favicons?domain=${encodeURIComponent(clean)}&sz=64` ``; else `null`.
+- `getBrandMonogram(name: string): { initials: string; bgHex: string; textHex: string }`
+  - Deterministic 1–2 char uppercase initials + warm editorial badge color selected from a fixed accessible palette via hash of `name.toLowerCase()`.
 
-Because Google OAuth 2.0 requires credentials bound to the deployment domain, the server administrator enables live Google Sign-In/Sign-Up with the following one-time steps:
-
-1. **Google Cloud Console → APIs & Services → OAuth consent screen**
-   - Choose **External** (or Internal for Google Workspace), enter app name (`FinTrack`), support email, and developer contact email.
-   - Add scopes: `openid`, `.../auth/userinfo.email`, `.../auth/userinfo.profile`.
-   - Publish the app (or add allowed test users while in Testing mode).
-2. **Google Cloud Console → APIs & Services → Credentials → Create Credentials → OAuth client ID**
-   - Application type: **Web application**.
-   - **Authorized JavaScript origins:**
-     - Production: `https://finance.example.com` (e.g. `https://finance.dzmitry-butramyou.com`)
-     - Local dev (optional): `http://localhost:3000`
-   - **Authorized redirect URIs:**
-     - Production: `https://finance.example.com/api/auth/google/callback`
-     - Local dev (optional): `http://localhost:3000/api/auth/google/callback`
-3. **Update `/var/www/patrimoine-eur/.env` (`chmod 600`):**
-   ```env
-   APP_URL="https://finance.example.com"
-   GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
-   GOOGLE_CLIENT_SECRET="your-client-secret"
-   ```
-4. **Restart and verify:**
-   ```bash
-   sudo systemctl restart patrimoine-eur
-   journalctl -u patrimoine-eur -n 20 --no-pager
-   # Expect: Google OAuth: enabled (callback https://finance.example.com/api/auth/google/callback)
-   ```
-
----
-
-## 10. Testing & Acceptance Criteria
-
-### 10.1 Unit Tests (`src/utils/welcomeGate.test.ts` — `npm run test:unit`)
-- `getAuthErrorMessage`: returns exact friendly copy for all 8 error codes (`google_not_configured`, `google_access_denied`, `invalid_oauth_state`, `google_token_exchange_failed`, `google_missing_token`, `google_userinfo_failed`, `google_unverified_email`, `google_account_conflict`) and fallback copy for unknown codes.
-- `buildGoogleAuthUrl`: constructs `/api/auth/google?mode=signin`, `/api/auth/google?mode=signup`, appends encoded `invite` and `currency` when provided, omits blank/null params.
-- `parseOAuthReturnParams`: extracts `auth_error` and `auth_mode` (`signin` / `signup`), defaults invalid `auth_mode` to `'signin'`, strips `auth_error` & `auth_mode` while preserving `?invite=CODE` and other query params.
-
-### 10.2 PostgreSQL API Integration Tests (`server/app.test.ts` — `npm run test:api`)
-Add a dedicated test block `"Google OAuth 2.0: providers, PKCE S256, sign-up, login, linking, conflict & error handling"`:
-1. **Unconfigured & whitespace env vars:**
-   - Unset or whitespace-only `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` -> `GET /api/auth/providers` returns `{ googleEnabled: false }`.
-   - `GET /api/auth/google` with `Accept: text/html` -> `302` redirect to `/?auth_error=google_not_configured` (preserving `auth_mode=signup` & `invite`).
-   - `GET /api/auth/google` with `Accept: application/json` -> `501` JSON error.
-2. **Authorization redirect & PKCE (`S256`):**
-   - Configured env vars -> `GET /api/auth/providers` returns `{ googleEnabled: true }`.
-   - `GET /api/auth/google?mode=signup&invite=FAM12345&currency=$` -> `302` to `accounts.google.com/o/oauth2/v2/auth` containing `client_id`, `redirect_uri`, `response_type=code`, `scope=openid email profile`, `state`, `prompt=select_account`, `code_challenge`, `code_challenge_method=S256`, and `HttpOnly` `patrimoine_oauth_state` cookie.
-   - Multi-proxy `X-Forwarded-Proto: https, http` + `X-Forwarded-Host: finance.example.com, internal` resolves `https://finance.example.com/api/auth/google/callback` when `APP_URL` is unset.
-3. **First-user Google Sign-Up (Admin Bootstrap + Currency + Invite + PKCE verification):**
-   - Callback validates PKCE `code_verifier` sent in token request matches `SHA-256(code_verifier) === code_challenge`.
-   - Creates first user as `role: 'admin', status: 'approved', hasGoogle: true, hasPassword: false, currencySymbol: '$'`, sets session cookie, clears OAuth state cookie, redirects to `/?invite=FAM12345`.
-4. **Second-user Google Sign-Up (Pending Approval Gate):**
-   - Creates second user as `role: 'user', status: 'pending'`; `/api/state` returns `403`.
-5. **Returning Google Sign-In (`google_sub` match):**
-   - Signing in again with the same `sub` (even if user changed email) logs into the existing user without creating a duplicate row or overwriting `currencySymbol`.
-6. **Existing Email/Password Account Linking & Conflict Protection:**
-   - Email/password user (`google_sub IS NULL`) signs in with Google (matching verified email) -> links `google_sub`, preserves `hasPassword: true`, sets `hasGoogle: true`, issues valid session.
-   - Another Google `sub` claiming the same already-linked email -> redirects `/?auth_error=google_account_conflict`, does NOT overwrite `google_sub`, issues NO session.
-7. **Security & Error Paths:**
-   - Tampered/missing `state` -> `/?auth_error=invalid_oauth_state`, clears cookie.
-   - User cancelled (`?error=access_denied&state=...`) -> `/?auth_error=google_access_denied&auth_mode=signup`.
-   - Unverified email (`email_verified: false` and string `"true"`) -> `/?auth_error=google_unverified_email`, zero users created.
-   - Upstream token failure (HTTP 500 or rejected fetch promise) -> `/?auth_error=google_token_exchange_failed` (never 500 JSON).
-   - Upstream userinfo failure (HTTP 500 or rejected fetch promise) -> `/?auth_error=google_userinfo_failed`.
-
-### 10.3 Browser E2E Verification & Acceptance Criteria
-- `npm run lint`, `npm test`, and `npm run build` all pass with zero errors.
-- On `WelcomeEntryScreen` (`Sign In` view): **`Sign in with Google`** button is visibly rendered above the email form.
-- Toggling to `Create Account` on `WelcomeEntryScreen`: button label updates to **`Sign up with Google`**.
-- Entering Guest Mode and opening `AuthModal` via `Sign In` -> **`Sign in with Google`** is visible; switching to `Create Account` tab -> **`Sign up with Google`** is visible.
-- When `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` are NOT set: button renders visibly in disabled state with `"Google Sign-In is not configured on this server yet."` helper note (no hidden feature, no broken navigation).
-- When `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` ARE set: clicking `Sign in with Google` / `Sign up with Google` locks controls (`Redirecting to Google...`) and initiates the `/api/auth/google?mode=...` PKCE OAuth redirect.
-- Returning with `/?auth_error=google_access_denied&auth_mode=signup` strips query params from the URL, opens the `Create Account` tab, and shows the inline alert banner cleanly.
+### Advance Reminder Evaluator
+- `getDueSoonReminders(items: SubscriptionItem[], options: { todayDate: string; primaryCurrencyCode: string; fxRates: FxRatesSnapshot; defaultReminderDays: number }): SubscriptionOccurrence[]`
+  - Expands occurrences across `[todayDate, addDaysIso(todayDate, VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX)]` with `includeSkipped: false`.
+  - Filters to `occ.reminderDue === true`.
+  - Sorts by `daysUntilDue` ascending, then `normalizedAmount` descending.
 
 ---
 
-## 11. Open Design Decisions
+## 5. PostgreSQL Migration (`server/migrations/005_subscriptions.sql`)
 
-1. **Unconfigured State Presentation (`googleEnabled === false`):** Keep the Google button visibly rendered in a disabled state with the inline caption `"Google Sign-In is not configured on this server yet."` (recommended), OR render it clickable so clicking surfaces an inline setup error banner?
-2. **Button Placement on `WelcomeEntryScreen`:** Place the Google button **above** the email/password form (matching `AuthModal` and standard SaaS login/signup screens, recommended), OR place it **below** the email/password form on `WelcomeEntryScreen`?
+Must be fully idempotent (`ADD COLUMN IF NOT EXISTS`, `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `DO $$ ... pg_constraint ... END $$`).
+
+```sql
+-- Subscription Calendar schema: subscriptions, subscription_overrides,
+-- user default reminder lead time, and guest sync subscription tracking.
+
+ALTER TABLE users
+  ADD COLUMN IF NOT EXISTS default_reminder_days INTEGER NOT NULL DEFAULT 3;
+
+UPDATE users
+   SET default_reminder_days = 3
+ WHERE default_reminder_days IS NULL
+    OR default_reminder_days < 0
+    OR default_reminder_days > 60;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+      FROM pg_constraint
+     WHERE conname = 'chk_users_default_reminder_days'
+       AND conrelid = 'users'::regclass
+  ) THEN
+    ALTER TABLE users
+      ADD CONSTRAINT chk_users_default_reminder_days
+      CHECK (default_reminder_days BETWEEN 0 AND 60);
+  END IF;
+END $$;
+
+ALTER TABLE guest_sync_batches
+  ADD COLUMN IF NOT EXISTS subscriptions_imported INTEGER NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+      FROM pg_constraint
+     WHERE conname = 'chk_guest_sync_batches_subscriptions_imported'
+       AND conrelid = 'guest_sync_batches'::regclass
+  ) THEN
+    ALTER TABLE guest_sync_batches
+      ADD CONSTRAINT chk_guest_sync_batches_subscriptions_imported
+      CHECK (subscriptions_imported >= 0);
+  END IF;
+END $$;
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 80),
+  scope TEXT NOT NULL CHECK (scope IN ('personal', 'family')),
+  owner_id TEXT NOT NULL REFERENCES users(uid) ON DELETE CASCADE,
+  family_id TEXT REFERENCES families(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('recurring', 'one_off')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'cancelled')),
+  amount_cents BIGINT NOT NULL CHECK (amount_cents > 0 AND amount_cents <= 100000000000),
+  currency_code TEXT NOT NULL DEFAULT 'EUR' CHECK (currency_code ~ '^[A-Z]{3}$'),
+  custom_fx_rate DOUBLE PRECISION CHECK (
+    custom_fx_rate IS NULL OR (custom_fx_rate > 0 AND custom_fx_rate <= 1000000)
+  ),
+  frequency TEXT CHECK (
+    frequency IS NULL OR frequency IN ('weekly', 'biweekly', 'monthly', 'quarterly', 'yearly', 'custom')
+  ),
+  custom_interval INTEGER CHECK (
+    custom_interval IS NULL OR custom_interval BETWEEN 1 AND 365
+  ),
+  custom_unit TEXT CHECK (
+    custom_unit IS NULL OR custom_unit IN ('days', 'weeks', 'months')
+  ),
+  start_date TEXT NOT NULL CHECK (start_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+  end_date TEXT NOT NULL CHECK (end_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND end_date >= start_date),
+  website_domain TEXT NOT NULL DEFAULT '' CHECK (char_length(website_domain) <= 120),
+  reminder_days_before INTEGER CHECK (
+    reminder_days_before IS NULL OR reminder_days_before BETWEEN 0 AND 60
+  ),
+  note TEXT NOT NULL DEFAULT '' CHECK (char_length(note) <= 280),
+  status_changed_at TEXT CHECK (
+    status_changed_at IS NULL OR status_changed_at ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+  ),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (
+    (scope = 'personal' AND family_id IS NULL) OR
+    (scope = 'family' AND family_id IS NOT NULL)
+  ),
+  CHECK (
+    (kind = 'one_off' AND frequency IS NULL AND custom_interval IS NULL AND custom_unit IS NULL AND end_date = start_date) OR
+    (kind = 'recurring' AND frequency IS NOT NULL)
+  ),
+  CHECK (
+    (frequency = 'custom' AND custom_interval IS NOT NULL AND custom_unit IS NOT NULL) OR
+    (frequency IS DISTINCT FROM 'custom' AND custom_interval IS NULL AND custom_unit IS NULL)
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscriptions_owner_scope ON subscriptions(owner_id, scope);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_family_scope ON subscriptions(family_id, scope);
+
+CREATE TABLE IF NOT EXISTS subscription_overrides (
+  id TEXT PRIMARY KEY,
+  subscription_id TEXT NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+  original_date TEXT NOT NULL CHECK (original_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+  action TEXT NOT NULL CHECK (action IN ('skip', 'modify')),
+  override_date TEXT CHECK (override_date IS NULL OR override_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),
+  override_amount_cents BIGINT CHECK (
+    override_amount_cents IS NULL OR (override_amount_cents > 0 AND override_amount_cents <= 100000000000)
+  ),
+  override_note TEXT CHECK (override_note IS NULL OR char_length(override_note) <= 280),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (subscription_id, original_date),
+  CHECK (
+    (action = 'skip' AND override_date IS NULL AND override_amount_cents IS NULL AND override_note IS NULL) OR
+    (action = 'modify')
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscription_overrides_sub_id ON subscription_overrides(subscription_id);
+```
+
+---
+
+## 6. Backend FX Service & REST API (`server/fx.ts`, `server/auth.ts`, `server/app.ts`)
+
+### `server/fx.ts`
+- Exports `STATIC_FALLBACK_FX_RATES` (same 14 ISO codes as `src/utils/subscriptions.ts`, base `EUR: 1`).
+- Exports `createFxService(options?: { fetchImpl?: typeof fetch; ttlMs?: number; timeoutMs?: number })` returning `{ getRates(): Promise<FxRatesSnapshot> }`.
+  - Default `ttlMs = 6 * 60 * 60 * 1000` (6 hours), `timeoutMs = 4000`.
+  - In-memory cache with in-flight request deduplication (concurrent callers share a single upstream fetch).
+  - Fetches `https://api.frankfurter.app/latest?from=EUR` using `AbortSignal.timeout(timeoutMs)`.
+  - Validates response JSON has `rates` object with positive finite numbers; merges `{ ...STATIC_FALLBACK_FX_RATES, ...liveRates, EUR: 1 }` so all preset currencies are always present even if Frankfurter omits one (e.g. `UAH`).
+  - On any network/timeout/parse failure: returns last known live snapshot if available, otherwise returns static fallback (`source: 'fallback'`) and caches the fallback for a short retry cooldown (`5 * 60 * 1000` ms) so offline deployments don't stall every request.
+
+### `server/auth.ts`
+- Add `default_reminder_days: number;` to `UserRow`.
+- In `mapUserRow(row)`: add `defaultReminderDays: typeof row.default_reminder_days === 'number' ? row.default_reminder_days : DEFAULT_REMINDER_DAYS`.
+
+### `server/app.ts`
+- Extend `CreateAppOptions`: add `fxFetch?: typeof fetch;` and instantiate `const fxService = createFxService({ fetchImpl: options.fxFetch ?? globalThis.fetch });`.
+- **Important build rule**: Because `tsconfig.server.json` only includes `server/**/*.ts` and `src/types/finance.ts`, `server/app.ts` MUST NOT import from `src/utils/subscriptions.ts`. Include a self-contained ~35-line UTC calendar helper in `server/app.ts` implementing identical `isValidCalendarDate`, `addDaysIso`, `addMonthsClamped`, and `computeServerSplitBoundaries` logic for `editScope === 'this_and_future'`.
+
+#### Validation Rules (Server-Enforced)
+- `name`: trimmed, 1..80 chars.
+- `scope`: `'personal' | 'family'`. If `'family'`, caller MUST have a verified `activeFamilyId` from `family_members` (`getVerifiedActiveFamilyId`), else `400`.
+- `kind`: `'recurring' | 'one_off'`.
+- `amount`: positive finite number `<= VALIDATION_LIMITS.MAX_AMOUNT`, converted to `amount_cents` (`> 0`).
+- `currencyCode`: uppercase 3-letter ISO (`^[A-Z]{3}$`), default `'EUR'`.
+- `customFxRate`: optional `null | number`; if provided, must be finite, `> 0`, `<= 1_000_000`.
+- `startDate` & `endDate`: valid calendar `YYYY-MM-DD` (rejects `2026-02-30`), `endDate >= startDate`, and span `<= 25` years (`endDate <= addMonthsClamped(startDate, 25 * 12)`). For `one_off`, `endDate` is forced/validated equal to `startDate`.
+- `frequency`: required for `'recurring'` (`weekly | biweekly | monthly | quarterly | yearly | custom`); must be omitted/null for `'one_off'`.
+- `customInterval` (integer `1..365`) & `customUnit` (`days | weeks | months`): required iff `frequency === 'custom'`, otherwise null.
+- `websiteDomain`: optional string, sanitized (strip protocol/`www.`/path, lowercase); if non-empty must match `SUBSCRIPTION_DOMAIN_PATTERN` and `<= 120` chars, else `400`.
+- `reminderDaysBefore`: optional `null | integer 0..60`.
+- `note`: trimmed, `<= 280` chars.
+
+#### Endpoints
+
+1. **`GET /api/fx-rates`** (Public — no auth required so Guest Mode can fetch live cached FX rates)
+   - Response `200`: `FxRatesSnapshot`
+
+2. **`GET /api/state`** (`withAuth(..., { approved: true })`)
+   - Extend response JSON with:
+     - `personalSubscriptions: SubscriptionItem[]` (where `scope = 'personal' AND owner_id = user.uid`, ordered by `created_at ASC`)
+     - `familySubscriptions: SubscriptionItem[]` (where `scope = 'family' AND family_id = activeFamilyId`, ordered by `created_at ASC`; `[]` if no verified family)
+   - Join/attach `overrides: SubscriptionOverride[]` (ordered by `original_date ASC`) to each subscription.
+
+3. **`PATCH /api/user/preferences`** (`withAuth(...)`, CSRF required)
+   - Request body: `{ currencySymbol?: string; defaultReminderDays?: number }` (at least one must be provided; if both omitted → `400`).
+   - Validates `currencySymbol` (if present) via `validateCurrencySymbol`, and `defaultReminderDays` (if present) as integer `0..60`.
+   - Updates `users` scoped to `WHERE uid = $lastParam` (`req.authUser.uid`).
+   - Response `200`: `{ user: UserProfile }`.
+
+4. **`POST /api/subscriptions`** (`withAuth(..., { approved: true })`, CSRF required)
+   - Request body: `{ name, scope, kind, amount, currencyCode, customFxRate?, frequency?, customInterval?, customUnit?, startDate, endDate, websiteDomain?, reminderDaysBefore?, note? }`
+   - Server sets `id = generateServerId('sub')`, `owner_id = user.uid`, `family_id = scope === 'family' ? activeFamilyId : null`, `status = 'active'`, `status_changed_at = null`.
+   - Response `201`: `{ subscription: SubscriptionItem }`.
+
+5. **`PATCH /api/subscriptions/:id`** (`withAuth(..., { approved: true })`, CSRF required)
+   - Authorization: Inside `withTransaction`, lock target row `SELECT * FROM subscriptions WHERE id = $1 FOR UPDATE`. If missing → `404`. Verify `canMutateSubscriptionRow(row, user.uid, activeFamilyId)` (personal → `owner_id === user.uid`; family → `activeFamilyId && row.family_id === activeFamilyId`), else `403`.
+   - Request body includes `editScope?: SubscriptionEditScope` (defaults to `'all'` for `one_off` or when omitted) plus updated fields and optional `occurrenceDate?: string` and `clearOverrides?: boolean`.
+   - Behavior by `editScope`:
+     - **`'this'`**:
+       - Only valid when `occurrenceDate` is provided and valid `YYYY-MM-DD`.
+       - Upserts `subscription_overrides` (`ON CONFLICT (subscription_id, original_date) DO UPDATE`) with `action = 'modify'`, `override_date` (from `startDate` or `overrideDate` if changed from `occurrenceDate`, else `NULL`), `override_amount_cents` (if `amount` changed from series `amount_cents`, else `NULL`), `override_note` (if `note` changed from series `note`, else `NULL`).
+       - Response `200`: `{ subscription: SubscriptionItem }`.
+     - **`'this_and_future'`**:
+       - Requires `row.kind === 'recurring'` and valid `occurrenceDate` that belongs to the existing series (`computeServerSplitBoundaries`). If invalid target → `400`.
+       - If `isFirstOccurrence`: updates the existing subscription row in place (same as `'all'` without clearing overrides unless `clearOverrides: true`), returns `{ subscription }`.
+       - Otherwise:
+         1. Updates existing subscription: `end_date = previousOccurrenceDate`, `updated_at = NOW()`.
+         2. Inserts new subscription (`id = generateServerId('sub')`, `owner_id = user.uid`, preserving `scope` and `family_id`, `status = row.status`, `status_changed_at = row.status_changed_at`, `start_date = newStartDate` (defaults to `occurrenceDate` if not explicitly changed), `end_date = newEndDate >= newStartDate`, plus updated fields).
+         3. Re-parents existing overrides with `original_date >= occurrenceDate` to the new subscription (`UPDATE subscription_overrides SET subscription_id = $newId, updated_at = NOW() WHERE subscription_id = $oldId AND original_date >= $occurrenceDate`) — unless `clearOverrides === true`, in which case deletes them.
+         4. Response `200`: `{ subscription: priorSubscription, splitSubscription: newSubscription }`.
+     - **`'all'`**:
+       - Updates the subscription row with all validated fields.
+       - If `clearOverrides === true`, executes `DELETE FROM subscription_overrides WHERE subscription_id = $1`.
+       - Also deletes any overrides whose `original_date < newStartDate OR original_date > newEndDate` to keep override data consistent with new series bounds.
+       - Response `200`: `{ subscription: SubscriptionItem }`.
+
+6. **`PATCH /api/subscriptions/:id/status`** (`withAuth(..., { approved: true })`, CSRF required)
+   - Request body: `{ status: SubscriptionStatus; effectiveDate?: string; endDate?: string }`
+   - Locks row `FOR UPDATE`, checks ownership/family membership (`404`/`403`).
+   - If `status === 'active'`: sets `status = 'active', status_changed_at = NULL`.
+   - If `status === 'paused' || status === 'cancelled'`: sets `status = $status, status_changed_at = effectiveDate ?? todayDateString()`. If `endDate` is provided (valid `YYYY-MM-DD`, `>= row.start_date`), also updates `end_date = endDate`.
+   - Response `200`: `{ subscription: SubscriptionItem }`.
+
+7. **`POST /api/subscriptions/:id/overrides`** (`withAuth(..., { approved: true })`, CSRF required)
+   - Request body: `{ originalDate: string; action: 'skip' | 'modify'; overrideDate?: string; overrideAmount?: number; overrideNote?: string }`
+   - Locks parent subscription `FOR UPDATE`, checks ownership/family membership (`404`/`403`).
+   - Validates `originalDate` (`YYYY-MM-DD`). If `action === 'skip'`, nulls out `override_date`, `override_amount_cents`, `override_note`. If `action === 'modify'`, validates any provided `overrideDate`, `overrideAmount`, `overrideNote`.
+   - Upserts into `subscription_overrides` (`ON CONFLICT (subscription_id, original_date) DO UPDATE`).
+   - Response `200`: `{ subscription: SubscriptionItem }`.
+
+8. **`DELETE /api/subscriptions/:id/overrides/:originalDate`** (`withAuth(..., { approved: true })`, CSRF required)
+   - Locks parent subscription `FOR UPDATE`, checks ownership/family membership (`404`/`403`).
+   - Deletes `WHERE subscription_id = $1 AND original_date = $2`.
+   - Response `200`: `{ subscription: SubscriptionItem }`.
+
+9. **`DELETE /api/subscriptions/:id`** (`withAuth(..., { approved: true })`, CSRF required)
+   - Locks row `FOR UPDATE`, checks ownership/family membership (`404`/`403`).
+   - Deletes subscription (cascades `subscription_overrides`).
+   - Response `200`: `{ ok: true }`.
+
+10. **`POST /api/sync/guest-data`** (Extend existing atomic idempotent endpoint)
+    - Accepts optional `subscriptions?: GuestSubscriptionSyncInput[]` (defaults to `[]`).
+    - Caps `subscriptions.length <= VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS` (`500`) and per-item `overrides.length <= VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM` (`200`).
+    - Empty payload no-op checks `rawAccounts.length === 0 && rawEntries.length === 0 && rawSubscriptions.length === 0`.
+    - Guard existing `INSERT INTO accounts` with `if (validatedAccounts.length > 0)` so guests with only subscriptions sync cleanly.
+    - Server unconditionally forces `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL` on all imported subscriptions.
+    - Inserts validated subscriptions & overrides inside the same `withTransaction`, records `subscriptions_imported` in `guest_sync_batches`, and returns `subscriptionsImported` in `GuestSyncResponse` (both fresh sync and idempotent replay).
+
+11. **`DELETE /api/user`** (Account deletion family handover)
+    - Include `SELECT family_id AS fid FROM subscriptions WHERE scope = 'family' AND owner_id = $1 AND family_id IS NOT NULL` in Step 2 `affectedFamilyIds`.
+    - Step 6: `DELETE FROM subscriptions WHERE owner_id = $1 AND scope = 'personal'`.
+    - Step 7 Branch B (preserve family workspace): `UPDATE subscriptions SET owner_id = $1, updated_at = NOW() WHERE scope = 'family' AND family_id = $2 AND owner_id = $3`.
+
+### `security_spec.md`
+Add section 8 documenting Subscription Calendar security invariants:
+- Auth/approval gate (`withAuth(..., { approved: true })`), CSRF `X-Requested-With: fetch`, verified `family_members` membership for `scope = 'family'`, personal subscription strict owner isolation.
+- No server-side favicon fetching (SSRF prevention); only static allowlisted upstream (`https://api.frankfurter.app/latest?from=EUR`) for `GET /api/fx-rates`.
+- Exact integer-cent `BIGINT` (`amount_cents`, `override_amount_cents`) and relational `CHECK` constraints in `005_subscriptions.sql`.
+- Guest sync unconditionally forces `scope = 'personal'`, `owner_id = user.uid`, `family_id = NULL` on imported subscriptions.
+
+---
+
+## 7. Frontend API Client & Repository Parity
+
+### `src/api.ts`
+- Extend `WorkspaceStateResponse` with `personalSubscriptions: SubscriptionItem[]; familySubscriptions: SubscriptionItem[];`.
+- Extend `api.updatePreferences` parameter to `{ currencySymbol?: string; defaultReminderDays?: number }`.
+- Add methods:
+  - `getFxRates: () => request<FxRatesSnapshot>('/api/fx-rates')`
+  - `createSubscription: (data: CreateSubscriptionInput) => request<{ subscription: SubscriptionItem }>('/api/subscriptions', { method: 'POST', body: JSON.stringify(data) })`
+  - `updateSubscription: (subscriptionId: string, data: UpdateSubscriptionInput) => request<{ subscription: SubscriptionItem; splitSubscription?: SubscriptionItem }>(\`/api/subscriptions/${encodeURIComponent(subscriptionId)}\`, { method: 'PATCH', body: JSON.stringify(data) })`
+  - `updateSubscriptionStatus: (subscriptionId: string, data: UpdateSubscriptionStatusInput) => request<{ subscription: SubscriptionItem }>(\`/api/subscriptions/${encodeURIComponent(subscriptionId)}/status\`, { method: 'PATCH', body: JSON.stringify(data) })`
+  - `upsertSubscriptionOverride: (subscriptionId: string, data: UpsertSubscriptionOverrideInput) => request<{ subscription: SubscriptionItem }>(\`/api/subscriptions/${encodeURIComponent(subscriptionId)}/overrides\`, { method: 'POST', body: JSON.stringify(data) })`
+  - `deleteSubscriptionOverride: (subscriptionId: string, originalDate: string) => request<{ subscription: SubscriptionItem }>(\`/api/subscriptions/${encodeURIComponent(subscriptionId)}/overrides/${encodeURIComponent(originalDate)}\`, { method: 'DELETE' })`
+  - `deleteSubscription: (subscriptionId: string) => request<{ ok: boolean }>(\`/api/subscriptions/${encodeURIComponent(subscriptionId)}\`, { method: 'DELETE' })`
+
+### `src/repositories/financeRepository.ts`
+- Add `export const GUEST_REMINDER_DAYS_STORAGE_KEY = 'fintrack_reminder_days_v1';`
+- Add `export const GUEST_NOTIFIED_OCCURRENCES_KEY = 'fintrack_notified_subs_v1';`
+- Extend `WorkspaceFinanceSnapshot` with `personalSubscriptions: SubscriptionItem[]; familySubscriptions: SubscriptionItem[];`.
+- Define input interfaces:
+  - `CreateSubscriptionInput`: `{ name: string; scope: WorkspaceScope; kind: SubscriptionKind; amount: number; currencyCode: string; customFxRate?: number; frequency?: RecurrenceFrequency; customInterval?: number; customUnit?: CustomRecurrenceUnit; startDate: string; endDate: string; websiteDomain?: string; reminderDaysBefore?: number; note?: string }`
+  - `UpdateSubscriptionInput`: `Partial<Omit<CreateSubscriptionInput, 'scope'>> & { editScope?: SubscriptionEditScope; occurrenceDate?: string; clearOverrides?: boolean }`
+  - `UpdateSubscriptionStatusInput`: `{ status: SubscriptionStatus; effectiveDate?: string; endDate?: string }`
+  - `UpsertSubscriptionOverrideInput`: `{ originalDate: string; action: SubscriptionOverrideAction; overrideDate?: string; overrideAmount?: number; overrideNote?: string }`
+- Extend `FinanceRepository`:
+  - `createSubscription(input: CreateSubscriptionInput): Promise<{ subscription: SubscriptionItem }>;`
+  - `updateSubscription(subscriptionId: string, input: UpdateSubscriptionInput): Promise<{ subscription: SubscriptionItem; splitSubscription?: SubscriptionItem }>;`
+  - `updateSubscriptionStatus(subscriptionId: string, input: UpdateSubscriptionStatusInput): Promise<{ subscription: SubscriptionItem }>;`
+  - `upsertSubscriptionOverride(subscriptionId: string, input: UpsertSubscriptionOverrideInput): Promise<{ subscription: SubscriptionItem }>;`
+  - `deleteSubscriptionOverride(subscriptionId: string, originalDate: string): Promise<{ subscription: SubscriptionItem }>;`
+  - `deleteSubscription(subscriptionId: string): Promise<{ ok: boolean }>;`
+
+### `src/repositories/apiRepository.ts`
+- Thin delegation to `api.*` for all 6 new `FinanceRepository` methods.
+
+### `src/repositories/localStorageRepository.ts`
+- Backward-compatible `GuestStorageEnvelope` (`subscriptions` defaults to `[]` if absent in stored v1 JSON).
+- Stores `defaultReminderDays` in `GUEST_REMINDER_DAYS_STORAGE_KEY` (`getDefaultReminderDays()`, `setDefaultReminderDays(days: number)` validating integer `0..60`).
+- Rejects `scope === 'family'` in Guest Mode with `'Sign in or create an account to use Family workspaces.'`.
+- Enforces `SYNC_MAX_SUBSCRIPTIONS` (`500`) and `SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM` (`200`).
+- Implements all 6 subscription methods identically to the backend (including `editScope: 'this' | 'this_and_future' | 'all'` using `computeSplitBoundaries` from `src/utils/subscriptions.ts`).
+- `hasGuestData()` returns `true` if `accounts.length > 0 || entries.length > 0 || (subscriptions?.length ?? 0) > 0`.
+- `getGuestSummary()` populates `subscriptionCount: (this.envelope.subscriptions ?? []).length`.
+- `getSyncPayload()` exports `subscriptions` mapped to `GuestSubscriptionSyncInput[]`.
+
+---
+
+## 8. Frontend UI Components & Navigation
+
+### Palette & Typography Invariants
+- Warm editorial palette: `#FAF8F5` canvas, `#FFFFFF` cards, `#E5E0D8` borders, `#0F5338` forest primary accent, `#18181B` ink, `#57534E` secondary text, `#15803D` positive, `#B91C1C` destructive/warning.
+- Typography: `Fraunces` for prominent headings & monthly total, `Plus Jakarta Sans` for UI labels, `JetBrains Mono` / `tabular-nums` for all monetary amounts.
+
+### `src/components/SubscriptionsView.tsx`
+Props include: `subscriptions: SubscriptionItem[]`, `fxRates: FxRatesSnapshot`, `currencySymbol: string`, `defaultReminderDays: number`, `effectiveWorkspaceView: WorkspaceView`, `hasFamily: boolean`, `isGuestMode: boolean`, `onAddSubscription`, `onEditOccurrence`, `onStatusChange`, `onSkipOccurrence`, `onRestoreOverride`, `onSnoozeOccurrence`, `onDeleteSubscription`, `onUpdateDefaultReminderDays`.
+
+1. **Top Summary Header**:
+   - Prominent primary-currency monthly total (`formatCurrency(summary.totalPrimary, currencySymbol)`) in `Fraunces` + `tabular-nums`, with subtitle `Due in <Month Year>` (e.g., `Due in January 2027`).
+   - Info popover/toggle (`ⓘ`) explaining that non-primary currencies are converted via cached ECB FX rates (`live` vs `fallback`, last updated timestamp) and displaying the per-currency breakdown (`summary.byCurrency`).
+   - Action buttons: `+ Add Subscription` (`bg-[#0F5338] text-white`) and `Reminders` button (opens Global Reminder Settings modal).
+2. **In-App Reminder Banner & Browser Notifications**:
+   - Evaluates `getDueSoonReminders(...)`.
+   - Renders a warm amber/forest due-soon banner listing active, non-skipped occurrences within their advance lead time (`Due today` / `Due in N days`), with quick `Snooze` and `Skip` actions.
+   - When Browser Notifications opt-in is enabled (`Notification.permission === 'granted'`), fires a deduplicated `new Notification(...)` once per `occ.key` (persisted in `localStorage` under `GUEST_NOTIFIED_OCCURRENCES_KEY`, pruned to latest 200 keys).
+3. **Monthly Calendar Grid Card**:
+   - Crisp card (`bg-white border border-[#E5E0D8]`) with subtle top binding notch accents.
+   - Header: `<Month Year>` with `<` (prev month), `>` (next month), and `Today` button.
+   - `Mon`–`Sun` 7-column grid (ISO week starting Monday).
+   - Each day cell renders:
+     - **0 items**: clean cell with day number.
+     - **1 item**: centered rounded-square favicon (`<img>` with `onError` falling back to `getBrandMonogram`) + small day-number pill at bottom-right.
+     - **2 items**: 2 compact favicons side-by-side/overlapping + day-number pill.
+     - **3+ items**: 2 favicons + `+N` overflow badge (e.g., `+1`, `+2`) + day-number pill.
+     - Today / selected day highlighted with `#0F5338` ring.
+   - Clicking/tapping any day with items (or any day) opens the **Day Detail Panel** (inline below/beside calendar on desktop, slide-over/modal on mobile) showing all occurrences on that date in deterministic order (`normalizedAmount` desc, then `createdAt` asc), each displaying favicon/monogram, name, frequency/status pill, original amount + subtle primary-currency equivalent (when non-primary), and quick actions (`Edit`, `Snooze`, `Skip` / `Restore`, `Pause/Resume`, `Cancel`, `Delete`).
+4. **Chronological Upcoming List**:
+   - Header `Upcoming` with sort select (`By date`, `Amount (High–Low)`, `Amount (Low–High)`, `Name`) and compact filter chips:
+     - Kind: `All | Recurring | One-off`
+     - Status: `Active | Paused | Cancelled | All` (default `Active`)
+     - Currency: `All` + currencies present in user's subscriptions
+   - Also displays a separate compact collapsible section or filter view for `Paused / Cancelled` subscriptions when filtered, so users can resume or delete them even when they have no future occurrences.
+   - Each row displays favicon/monogram, title, frequency/kind/status pill, formatted date (e.g., `Monday, Jan 18`), quick action buttons (`Pause/Resume`, `Skip`, `Snooze`, `Edit`, `Cancel/Delete`), and right-aligned original amount + subtle converted primary-currency equivalent if non-primary.
+
+### `src/components/SubscriptionModals.tsx`
+All modals enforce `role="dialog"`, `aria-modal="true"`, `Escape` and backdrop dismissal when idle, inline error display, and **do NOT wipe user inputs on background state refreshes** (initialize state only when modal opens or target ID changes).
+
+1. **`SubscriptionFormModal`** (Create / Edit):
+   - Fields: Name, Website Domain (auto-suggested via `inferDomainFromName` while user hasn't manually edited domain, with live favicon/monogram preview), Type (`Recurring` | `One-off`), Amount, Currency (`CURRENCY_PRESETS`), optional Custom FX Rate (shown when `currencyCode !== primaryCurrencyCode`), Frequency (`weekly`, `biweekly`, `monthly`, `quarterly`, `yearly`, `custom` + interval `1..365` + unit `days | weeks | months`), Start Date, Explicit End Date (hidden/locked to Start Date for `one_off`; for `recurring` includes quick buttons `+6m`, `+1y`, `+2y`, `+5y`), Workspace Scope (`Personal` | `Family`, disabled/hidden in Guest Mode or solo user; immutable on edit), Advance Reminder (`Use default (X days)` checkbox or custom `0..60` days), Note.
+   - When submitting edits to an existing `recurring` subscription opened from a specific occurrence, transitions to **`EditScopeModal`** instead of immediately mutating.
+2. **`EditScopeModal`**:
+   - Radio/card choices:
+     - `This occurrence` (`'this'`) — Overrides only this occurrence's date/amount/note.
+     - `This and future` (`'this_and_future'`) — Splits series at this date (prior series ends at previous occurrence; new series starts here).
+     - `All occurrences` (`'all'`) — Updates the entire series. If `subscription.overrides.length > 0`, displays an amber warning callout noting existing overrides (`N` custom/skipped occurrences) and a checkbox `Reset existing overrides` (`clearOverrides`).
+3. **`SnoozeOccurrenceModal`**:
+   - Quick buttons (`+1 day`, `+3 days`, `+1 week`) + date picker (`YYYY-MM-DD`) + optional note; submits `upsertSubscriptionOverride({ originalDate, action: 'modify', overrideDate, overrideNote })`.
+4. **`ReminderSettingsModal`**:
+   - Default advance reminder lead time (`0..60` days) persisted via `api.updatePreferences({ defaultReminderDays })` (or `localStorageRepository.setDefaultReminderDays` in Guest Mode).
+   - Browser Notification opt-in toggle (`Notification.requestPermission()` with graceful fallback message when unsupported or denied).
+
+### `src/App.tsx`
+- Extend `ActiveSection` to `'overview' | 'ledger' | 'subscriptions' | 'family' | 'profile' | 'admin'`.
+- Add `Subscriptions` navigation button to both desktop top nav and mobile nav bar (with a compact numeric badge when `dueSoonCount > 0`).
+- Hold state for `personalSubscriptions`, `familySubscriptions`, `fxRates` (fetched once on mount via `api.getFxRates()` with `DEFAULT_FX_RATES_SNAPSHOT` fallback), and `guestDefaultReminderDays`.
+- Filter `visibleSubscriptions` by `effectiveWorkspaceView` (`personal` → `personalSubscriptions`; `family` → `familySubscriptions`; `combined` → `[...personalSubscriptions, ...familySubscriptions]`).
+- Update `hasGuestData` to include `(guestSummary.subscriptionCount ?? 0) > 0`.
+- Wire `SubscriptionsView` and modals into `<main>` when `activeSection === 'subscriptions'`.
+
+---
+
+## 9. Testing & Acceptance Criteria
+
+### Automated Test Requirements
+1. **Unit Tests (`src/utils/subscriptions.test.ts`, added to `npm run test:unit`)**:
+   - All recurrence frequencies (`weekly`, `biweekly`, `monthly`, `quarterly`, `yearly`, `custom` days/weeks/months) and `one_off`.
+   - Explicit `endDate` inclusion/exclusion boundaries.
+   - Month-end clamping across standard & leap years (`2026-01-31 → 2026-02-28 → 2026-03-31`, `2028-01-31 → 2028-02-29`).
+   - Occasion overrides: `skip` excludes from totals/reminders; `modify` applies date/amount/note and handles cross-month moves.
+   - `paused` and `cancelled` halt occurrences after `statusChangedAt` while preserving prior dates.
+   - `computeSplitBoundaries` for first occurrence, middle occurrence, and invalid date.
+   - Multi-currency normalization (`EUR`, `USD`, `GBP`, custom FX rate override) and `summarizeMonthOccurrences` cent precision.
+   - Domain inference, sanitization (rejects invalid URLs/protocols), and `getDueSoonReminders` lead-time filtering.
+2. **Guest Repository Tests (`src/repositories/localStorageRepository.test.ts`)**:
+   - Subscription CRUD, `this` / `this_and_future` / `all` scoped edits, status changes, skip/restore overrides, `defaultReminderDays` persistence, backward-compatible loading of legacy v1 envelopes without `subscriptions`, and `getSyncPayload()` export.
+3. **PostgreSQL API Integration Tests (`server/app.test.ts`, run via `npm run test:api`)**:
+   - `GET /api/fx-rates` live fetch caching & offline static fallback.
+   - `PATCH /api/user/preferences` updating `defaultReminderDays` and validating bounds (`0..60`).
+   - Full subscription lifecycle (`POST`, `GET /api/state`, `PATCH` with `all`, `this`, `this_and_future` split + override re-parenting, `PATCH /status`, `POST/DELETE /overrides`, `DELETE`).
+   - Authorization invariants: pending users `403`, personal subscriptions isolated to owner `403`, family subscriptions require verified `family_members` membership `403`.
+   - `DELETE /api/user` reassigns family subscriptions to successor member (does not cascade-delete shared family subscriptions).
+   - `POST /api/sync/guest-data` atomically & idempotently imports guest subscriptions (including subscriptions-only payload with 0 accounts) and forces `scope = 'personal'`.
+
+### Acceptance Criteria Checklist
+- [ ] `npm run lint` passes with zero TypeScript errors across client and server (`strict: true`).
+- [ ] `npm run test:unit` passes all unit tests including `src/utils/subscriptions.test.ts` and `src/repositories/localStorageRepository.test.ts`.
+- [ ] `npm run test:api` passes all PostgreSQL integration tests in `server/app.test.ts`.
+- [ ] `npm run build` succeeds cleanly (`dist/` and `dist-server/`).
+- [ ] Calendar renders 1 favicon, 2 favicons, and 2 favicons + `+N` overflow cells cleanly, with monogram fallback on broken/missing favicons.
+- [ ] Monthly total accurately sums all active, non-skipped occurrences in the viewed month in the user's primary currency while displaying each item's original currency on rows.
+- [ ] Scoped edit prompt offers `This occurrence`, `This and future`, and `All` (with historical override warning).
+- [ ] Pausing/cancelling halts future occurrences and advance reminders immediately.
+- [ ] Works seamlessly across Personal, Family (authenticated), and Guest Mode (`localStorage` + post-login sync).
