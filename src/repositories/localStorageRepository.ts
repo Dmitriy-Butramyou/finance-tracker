@@ -1,15 +1,23 @@
 import {
   DEFAULT_CURRENCY_SYMBOL,
+  DEFAULT_REMINDER_DAYS,
   VALIDATION_LIMITS,
   type AccountCategory,
+  type CustomRecurrenceUnit,
   type EntryType,
   type FinanceAccount,
   type GuestAccountSyncInput,
   type GuestDataSummary,
   type GuestEntrySyncInput,
   type GuestStorageEnvelope,
+  type GuestSubscriptionSyncInput,
   type GuestSyncRequest,
   type LedgerEntry,
+  type RecurrenceFrequency,
+  type SubscriptionItem,
+  type SubscriptionKind,
+  type SubscriptionOverride,
+  type SubscriptionStatus,
 } from '../types/finance.ts';
 import {
   getTodayDateString,
@@ -18,18 +26,29 @@ import {
   roundAmount,
 } from '../utils/formatters.ts';
 import {
+  addMonthsClamped,
+  computeSplitBoundaries,
+  isValidCalendarDate,
+  sanitizeDomain,
+} from '../utils/subscriptions.ts';
+import {
   GUEST_CURRENCY_STORAGE_KEY,
   GUEST_DISPLAY_NAME,
   GUEST_OWNER_ID,
+  GUEST_REMINDER_DAYS_STORAGE_KEY,
   GUEST_STORAGE_KEY,
   type CreateAccountInput,
   type CreateEntryInput,
   type CreateEntryResult,
+  type CreateSubscriptionInput,
   type CreateTransferInput,
   type CreateTransferResult,
   type FinanceRepository,
   type UpdateAccountInput,
   type UpdateEntryInput,
+  type UpdateSubscriptionInput,
+  type UpdateSubscriptionStatusInput,
+  type UpsertSubscriptionOverrideInput,
   type WorkspaceFinanceSnapshot,
 } from './financeRepository.ts';
 
@@ -162,6 +181,214 @@ function isValidEntryRecord(value: unknown): value is LedgerEntry {
   );
 }
 
+const VALID_FREQUENCIES = new Set<RecurrenceFrequency>([
+  'weekly',
+  'biweekly',
+  'monthly',
+  'quarterly',
+  'yearly',
+  'custom',
+]);
+const VALID_CUSTOM_UNITS = new Set<CustomRecurrenceUnit>(['days', 'weeks', 'months']);
+
+function validateSubscriptionName(value: unknown): string {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || name.length > VALIDATION_LIMITS.SUBSCRIPTION_NAME_MAX_LENGTH) {
+    throw new Error(
+      `Subscription name is required (max ${VALIDATION_LIMITS.SUBSCRIPTION_NAME_MAX_LENGTH} chars).`
+    );
+  }
+  return name;
+}
+
+function validateCalendarDate(value: unknown, label = 'Date'): string {
+  if (typeof value !== 'string' || !isValidCalendarDate(value)) {
+    throw new Error(`${label} must be a valid YYYY-MM-DD calendar date.`);
+  }
+  return value;
+}
+
+function validateCurrencyCode(value: unknown): string {
+  const code = typeof value === 'string' ? value.trim().toUpperCase() : 'EUR';
+  if (!VALIDATION_LIMITS.SUBSCRIPTION_CURRENCY_CODE_PATTERN.test(code)) {
+    throw new Error('Currency code must be a 3-letter ISO code (e.g. EUR, USD).');
+  }
+  return code;
+}
+
+function validateCustomFxRate(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') {
+    return undefined;
+  }
+  const num = typeof value === 'number' ? value : Number(value);
+  if (
+    !Number.isFinite(num) ||
+    num <= 0 ||
+    num > VALIDATION_LIMITS.SUBSCRIPTION_MAX_CUSTOM_FX_RATE
+  ) {
+    throw new Error(
+      `Custom FX rate must be greater than 0 and at most ${VALIDATION_LIMITS.SUBSCRIPTION_MAX_CUSTOM_FX_RATE}.`
+    );
+  }
+  return num;
+}
+
+function validateReminderDays(value: unknown): number | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  const num = typeof value === 'number' ? value : Number(value);
+  if (
+    !Number.isInteger(num) ||
+    num < 0 ||
+    num > VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX
+  ) {
+    throw new Error(
+      `Reminder lead time must be a whole number between 0 and ${VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX} days.`
+    );
+  }
+  return num;
+}
+
+function validateWebsiteDomain(value: unknown): string {
+  if (value === undefined || value === null) {
+    return '';
+  }
+  if (typeof value !== 'string') {
+    throw new Error('Invalid website domain.');
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const clean = sanitizeDomain(trimmed);
+  if (!clean) {
+    throw new Error('Website domain must be a valid hostname (e.g. spotify.com).');
+  }
+  return clean;
+}
+
+function validateSubscriptionSpan(startDate: string, endDate: string): void {
+  if (endDate < startDate) {
+    throw new Error('End date must be on or after start date.');
+  }
+  const maxEndDate = addMonthsClamped(
+    startDate,
+    VALIDATION_LIMITS.SUBSCRIPTION_MAX_SPAN_YEARS * 12
+  );
+  if (endDate > maxEndDate) {
+    throw new Error(
+      `Subscription span cannot exceed ${VALIDATION_LIMITS.SUBSCRIPTION_MAX_SPAN_YEARS} years.`
+    );
+  }
+}
+
+function validateRecurrenceFields(
+  kind: SubscriptionKind,
+  frequency: unknown,
+  customInterval: unknown,
+  customUnit: unknown
+): {
+  frequency?: RecurrenceFrequency;
+  customInterval?: number;
+  customUnit?: CustomRecurrenceUnit;
+} {
+  if (kind === 'one_off') {
+    return {
+      frequency: undefined,
+      customInterval: undefined,
+      customUnit: undefined,
+    };
+  }
+  if (typeof frequency !== 'string' || !VALID_FREQUENCIES.has(frequency as RecurrenceFrequency)) {
+    throw new Error('Valid recurrence frequency is required for recurring subscriptions.');
+  }
+  const freq = frequency as RecurrenceFrequency;
+  if (freq !== 'custom') {
+    return {
+      frequency: freq,
+      customInterval: undefined,
+      customUnit: undefined,
+    };
+  }
+  const interval = typeof customInterval === 'number' ? customInterval : Number(customInterval);
+  if (
+    !Number.isInteger(interval) ||
+    interval < VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MIN ||
+    interval > VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MAX
+  ) {
+    throw new Error(
+      `Custom interval must be a whole number between ${VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MIN} and ${VALIDATION_LIMITS.SUBSCRIPTION_CUSTOM_INTERVAL_MAX}.`
+    );
+  }
+  if (
+    typeof customUnit !== 'string' ||
+    !VALID_CUSTOM_UNITS.has(customUnit as CustomRecurrenceUnit)
+  ) {
+    throw new Error('Custom recurrence unit must be days, weeks, or months.');
+  }
+  return {
+    frequency: freq,
+    customInterval: interval,
+    customUnit: customUnit as CustomRecurrenceUnit,
+  };
+}
+
+function isValidSubscriptionOverrideRecord(value: unknown): value is SubscriptionOverride {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.id === 'string' &&
+    rec.id.length > 0 &&
+    typeof rec.subscriptionId === 'string' &&
+    rec.subscriptionId.length > 0 &&
+    typeof rec.originalDate === 'string' &&
+    isValidCalendarDate(rec.originalDate) &&
+    (rec.action === 'skip' || rec.action === 'modify') &&
+    (rec.overrideDate === undefined ||
+      (typeof rec.overrideDate === 'string' && isValidCalendarDate(rec.overrideDate))) &&
+    (rec.overrideAmount === undefined ||
+      (typeof rec.overrideAmount === 'number' &&
+        Number.isFinite(rec.overrideAmount) &&
+        rec.overrideAmount > 0)) &&
+    (rec.overrideNote === undefined || typeof rec.overrideNote === 'string') &&
+    typeof rec.createdAt === 'string' &&
+    typeof rec.updatedAt === 'string'
+  );
+}
+
+function isValidSubscriptionRecord(value: unknown): value is SubscriptionItem {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.id === 'string' &&
+    rec.id.length > 0 &&
+    rec.id.length <= VALIDATION_LIMITS.ID_MAX_LENGTH &&
+    typeof rec.name === 'string' &&
+    rec.name.trim().length > 0 &&
+    rec.name.length <= VALIDATION_LIMITS.SUBSCRIPTION_NAME_MAX_LENGTH &&
+    rec.scope === 'personal' &&
+    (rec.kind === 'recurring' || rec.kind === 'one_off') &&
+    (rec.status === 'active' || rec.status === 'paused' || rec.status === 'cancelled') &&
+    typeof rec.amount === 'number' &&
+    Number.isFinite(rec.amount) &&
+    rec.amount > 0 &&
+    typeof rec.currencyCode === 'string' &&
+    VALIDATION_LIMITS.SUBSCRIPTION_CURRENCY_CODE_PATTERN.test(rec.currencyCode) &&
+    typeof rec.startDate === 'string' &&
+    isValidCalendarDate(rec.startDate) &&
+    typeof rec.endDate === 'string' &&
+    isValidCalendarDate(rec.endDate) &&
+    rec.endDate >= rec.startDate &&
+    typeof rec.websiteDomain === 'string' &&
+    typeof rec.note === 'string' &&
+    Array.isArray(rec.overrides) &&
+    rec.overrides.every(isValidSubscriptionOverrideRecord) &&
+    typeof rec.createdAt === 'string' &&
+    typeof rec.updatedAt === 'string'
+  );
+}
+
 function isValidEnvelope(value: unknown): value is GuestStorageEnvelope {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const rec = value as Record<string, unknown>;
@@ -178,6 +405,10 @@ function isValidEnvelope(value: unknown): value is GuestStorageEnvelope {
   if (!Array.isArray(rec.accounts) || !Array.isArray(rec.entries)) return false;
   if (!rec.accounts.every(isValidAccountRecord)) return false;
   if (!rec.entries.every(isValidEntryRecord)) return false;
+  if (rec.subscriptions !== undefined) {
+    if (!Array.isArray(rec.subscriptions)) return false;
+    if (!rec.subscriptions.every(isValidSubscriptionRecord)) return false;
+  }
   return true;
 }
 
@@ -188,6 +419,7 @@ function createEmptyEnvelope(): GuestStorageEnvelope {
     updatedAt: new Date().toISOString(),
     accounts: [],
     entries: [],
+    subscriptions: [],
   };
 }
 
@@ -233,11 +465,93 @@ function normalizeEntry(entry: LedgerEntry): LedgerEntry {
   };
 }
 
+function normalizeSubscriptionOverride(ov: SubscriptionOverride): SubscriptionOverride {
+  const isSkip = ov.action === 'skip';
+  return {
+    id: ov.id,
+    subscriptionId: ov.subscriptionId,
+    originalDate: ov.originalDate,
+    action: ov.action,
+    ...(isSkip
+      ? {}
+      : {
+          ...(ov.overrideDate !== undefined ? { overrideDate: ov.overrideDate } : {}),
+          ...(ov.overrideAmount !== undefined
+            ? { overrideAmount: roundAmount(ov.overrideAmount) }
+            : {}),
+          ...(ov.overrideNote !== undefined ? { overrideNote: ov.overrideNote } : {}),
+        }),
+    createdAt: ov.createdAt,
+    updatedAt: ov.updatedAt,
+  };
+}
+
+function normalizeSubscription(sub: SubscriptionItem): SubscriptionItem {
+  return {
+    id: sub.id,
+    name: sub.name,
+    scope: 'personal',
+    ownerId: GUEST_OWNER_ID,
+    ownerName: GUEST_DISPLAY_NAME,
+    familyId: '',
+    kind: sub.kind,
+    status: sub.status,
+    amount: roundAmount(sub.amount),
+    currencyCode: sub.currencyCode.toUpperCase(),
+    ...(sub.customFxRate !== undefined ? { customFxRate: sub.customFxRate } : {}),
+    ...(sub.kind === 'recurring' && sub.frequency ? { frequency: sub.frequency } : {}),
+    ...(sub.kind === 'recurring' && sub.frequency === 'custom' && sub.customInterval !== undefined
+      ? { customInterval: sub.customInterval }
+      : {}),
+    ...(sub.kind === 'recurring' && sub.frequency === 'custom' && sub.customUnit
+      ? { customUnit: sub.customUnit }
+      : {}),
+    startDate: sub.startDate,
+    endDate: sub.kind === 'one_off' ? sub.startDate : sub.endDate,
+    websiteDomain: sanitizeDomain(sub.websiteDomain),
+    ...(sub.reminderDaysBefore !== undefined
+      ? { reminderDaysBefore: sub.reminderDaysBefore }
+      : {}),
+    note: sub.note,
+    ...(sub.status !== 'active' && sub.statusChangedAt
+      ? { statusChangedAt: sub.statusChangedAt }
+      : {}),
+    overrides: (sub.overrides ?? [])
+      .map(normalizeSubscriptionOverride)
+      .sort((a, b) => a.originalDate.localeCompare(b.originalDate)),
+    createdAt: sub.createdAt,
+    updatedAt: sub.updatedAt,
+  };
+}
+
+function cloneSubscription(sub: SubscriptionItem): SubscriptionItem {
+  return {
+    ...sub,
+    overrides: sub.overrides.map((ov) => ({ ...ov })),
+  };
+}
+
+function parseStoredReminderDays(raw: string | null): number {
+  if (raw === null) {
+    return DEFAULT_REMINDER_DAYS;
+  }
+  const num = Number(raw);
+  if (
+    Number.isInteger(num) &&
+    num >= 0 &&
+    num <= VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX
+  ) {
+    return num;
+  }
+  return DEFAULT_REMINDER_DAYS;
+}
+
 export class LocalStorageRepository implements FinanceRepository {
   readonly mode = 'guest' as const;
   private storage: Storage | null = null;
   private envelope: GuestStorageEnvelope;
   private currencySymbol: string = DEFAULT_CURRENCY_SYMBOL;
+  private defaultReminderDays: number = DEFAULT_REMINDER_DAYS;
   private _isStorageDegraded = false;
   private _hadCorruptedData = false;
 
@@ -306,6 +620,33 @@ export class LocalStorageRepository implements FinanceRepository {
     return trimmed;
   }
 
+  getDefaultReminderDays(): number {
+    return this.defaultReminderDays;
+  }
+
+  setDefaultReminderDays(days: number): number {
+    const validated = validateReminderDays(days);
+    if (validated === undefined) {
+      throw new Error(
+        `Reminder lead time must be a whole number between 0 and ${VALIDATION_LIMITS.SUBSCRIPTION_REMINDER_DAYS_MAX} days.`
+      );
+    }
+
+    if (this.storage) {
+      try {
+        this.storage.setItem(GUEST_REMINDER_DAYS_STORAGE_KEY, String(validated));
+      } catch (error) {
+        if (isSecurityError(error)) {
+          this.storage = null;
+          this._isStorageDegraded = true;
+        }
+      }
+    }
+
+    this.defaultReminderDays = validated;
+    return validated;
+  }
+
   reloadFromStorage(): void {
     if (!this.storage) {
       return;
@@ -313,9 +654,11 @@ export class LocalStorageRepository implements FinanceRepository {
 
     let raw: string | null = null;
     let rawCurrency: string | null = null;
+    let rawReminderDays: string | null = null;
     try {
       raw = this.storage.getItem(GUEST_STORAGE_KEY);
       rawCurrency = this.storage.getItem(GUEST_CURRENCY_STORAGE_KEY);
+      rawReminderDays = this.storage.getItem(GUEST_REMINDER_DAYS_STORAGE_KEY);
     } catch (error) {
       if (isSecurityError(error)) {
         this.storage = null;
@@ -328,6 +671,7 @@ export class LocalStorageRepository implements FinanceRepository {
     }
 
     this.currencySymbol = normalizeCurrencySymbol(rawCurrency);
+    this.defaultReminderDays = parseStoredReminderDays(rawReminderDays);
 
     if (raw === null) {
       this.envelope = createEmptyEnvelope();
@@ -345,6 +689,7 @@ export class LocalStorageRepository implements FinanceRepository {
         updatedAt: parsed.updatedAt,
         accounts: parsed.accounts.map(normalizeAccount),
         entries: parsed.entries.map(normalizeEntry),
+        subscriptions: (parsed.subscriptions ?? []).map(normalizeSubscription),
       };
     } catch {
       this._hadCorruptedData = true;
@@ -364,12 +709,14 @@ export class LocalStorageRepository implements FinanceRepository {
       updatedAt: this.envelope.updatedAt,
       accounts: this.envelope.accounts.map((a) => ({ ...a })),
       entries: this.envelope.entries.map((e) => ({ ...e })),
+      subscriptions: (this.envelope.subscriptions ?? []).map(cloneSubscription),
     };
   }
 
   private commitEnvelope(next: GuestStorageEnvelope): void {
     const stamped: GuestStorageEnvelope = {
       ...next,
+      subscriptions: next.subscriptions ?? [],
       schemaVersion: 1,
       updatedAt: new Date().toISOString(),
     };
@@ -386,7 +733,11 @@ export class LocalStorageRepository implements FinanceRepository {
   }
 
   hasGuestData(): boolean {
-    return this.envelope.accounts.length > 0 || this.envelope.entries.length > 0;
+    return (
+      this.envelope.accounts.length > 0 ||
+      this.envelope.entries.length > 0 ||
+      (this.envelope.subscriptions?.length ?? 0) > 0
+    );
   }
 
   getGuestSummary(): GuestDataSummary {
@@ -397,6 +748,7 @@ export class LocalStorageRepository implements FinanceRepository {
     return {
       accountCount: this.envelope.accounts.length,
       entryCount: this.envelope.entries.length,
+      subscriptionCount: (this.envelope.subscriptions ?? []).length,
       totalBalance: centsToAmount(totalCents),
       isStorageDegraded: this._isStorageDegraded,
     };
@@ -431,10 +783,47 @@ export class LocalStorageRepository implements FinanceRepository {
       updatedAt: entry.updatedAt,
     }));
 
+    const subscriptions: GuestSubscriptionSyncInput[] = (this.envelope.subscriptions ?? []).map(
+      (sub) => ({
+        clientId: sub.id,
+        name: sub.name,
+        kind: sub.kind,
+        status: sub.status,
+        amount: roundAmount(sub.amount),
+        currencyCode: sub.currencyCode,
+        ...(sub.customFxRate !== undefined ? { customFxRate: sub.customFxRate } : {}),
+        ...(sub.frequency !== undefined ? { frequency: sub.frequency } : {}),
+        ...(sub.customInterval !== undefined ? { customInterval: sub.customInterval } : {}),
+        ...(sub.customUnit !== undefined ? { customUnit: sub.customUnit } : {}),
+        startDate: sub.startDate,
+        endDate: sub.endDate,
+        websiteDomain: sub.websiteDomain,
+        ...(sub.reminderDaysBefore !== undefined
+          ? { reminderDaysBefore: sub.reminderDaysBefore }
+          : {}),
+        note: sub.note,
+        ...(sub.statusChangedAt !== undefined ? { statusChangedAt: sub.statusChangedAt } : {}),
+        overrides: sub.overrides.map((ov) => ({
+          originalDate: ov.originalDate,
+          action: ov.action,
+          ...(ov.overrideDate !== undefined ? { overrideDate: ov.overrideDate } : {}),
+          ...(ov.overrideAmount !== undefined
+            ? { overrideAmount: roundAmount(ov.overrideAmount) }
+            : {}),
+          ...(ov.overrideNote !== undefined ? { overrideNote: ov.overrideNote } : {}),
+          createdAt: ov.createdAt,
+          updatedAt: ov.updatedAt,
+        })),
+        createdAt: sub.createdAt,
+        updatedAt: sub.updatedAt,
+      })
+    );
+
     return {
       syncId: this.envelope.syncId,
       accounts,
       entries,
+      subscriptions,
     };
   }
 
@@ -461,6 +850,10 @@ export class LocalStorageRepository implements FinanceRepository {
           b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt)
       );
 
+    const personalSubscriptions = (this.envelope.subscriptions ?? [])
+      .map(cloneSubscription)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
     return {
       profile: null,
       family: null,
@@ -470,6 +863,8 @@ export class LocalStorageRepository implements FinanceRepository {
       personalEntries,
       familyEntries: [],
       sharedPersonalEntries: [],
+      personalSubscriptions,
+      familySubscriptions: [],
       allUsers: [],
     };
   }
@@ -960,5 +1355,517 @@ export class LocalStorageRepository implements FinanceRepository {
       toName: toAcc.name,
       amount: amountValue,
     };
+  }
+
+  async createSubscription(
+    input: CreateSubscriptionInput
+  ): Promise<{ subscription: SubscriptionItem }> {
+    if (input.scope === 'family') {
+      throw new Error('Sign in or create an account to use Family workspaces.');
+    }
+    if (input.scope !== 'personal') {
+      throw new Error('Invalid workspace scope.');
+    }
+
+    const name = validateSubscriptionName(input.name);
+    if (input.kind !== 'recurring' && input.kind !== 'one_off') {
+      throw new Error('Subscription kind must be recurring or one_off.');
+    }
+    const amountCents = amountToCents(input.amount, false, false);
+    const currencyCode = validateCurrencyCode(input.currencyCode);
+    const customFxRate = validateCustomFxRate(input.customFxRate);
+    const recurrence = validateRecurrenceFields(
+      input.kind,
+      input.frequency,
+      input.customInterval,
+      input.customUnit
+    );
+    const startDate = validateCalendarDate(input.startDate, 'Start date');
+    const endDate =
+      input.kind === 'one_off'
+        ? startDate
+        : validateCalendarDate(input.endDate, 'End date');
+    validateSubscriptionSpan(startDate, endDate);
+    const websiteDomain = validateWebsiteDomain(input.websiteDomain);
+    const reminderDaysBefore = validateReminderDays(input.reminderDaysBefore);
+    const note = validateNote(input.note ?? '');
+
+    const next = this.cloneEnvelope();
+    const subscriptions = next.subscriptions ?? [];
+    if (subscriptions.length >= VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS) {
+      throw new Error(
+        `Guest Mode supports up to ${VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS} local subscriptions. Sign in to add more.`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const subscription: SubscriptionItem = {
+      id: crypto.randomUUID(),
+      name,
+      scope: 'personal',
+      ownerId: GUEST_OWNER_ID,
+      ownerName: GUEST_DISPLAY_NAME,
+      familyId: '',
+      kind: input.kind,
+      status: 'active',
+      amount: centsToAmount(amountCents),
+      currencyCode,
+      ...(customFxRate !== undefined ? { customFxRate } : {}),
+      ...(recurrence.frequency !== undefined ? { frequency: recurrence.frequency } : {}),
+      ...(recurrence.customInterval !== undefined
+        ? { customInterval: recurrence.customInterval }
+        : {}),
+      ...(recurrence.customUnit !== undefined ? { customUnit: recurrence.customUnit } : {}),
+      startDate,
+      endDate,
+      websiteDomain,
+      ...(reminderDaysBefore !== undefined ? { reminderDaysBefore } : {}),
+      note,
+      overrides: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    subscriptions.push(subscription);
+    next.subscriptions = subscriptions;
+    this.commitEnvelope(next);
+
+    return { subscription: cloneSubscription(subscription) };
+  }
+
+  async updateSubscription(
+    subscriptionId: string,
+    input: UpdateSubscriptionInput
+  ): Promise<{ subscription: SubscriptionItem; splitSubscription?: SubscriptionItem }> {
+    const next = this.cloneEnvelope();
+    const subscriptions = next.subscriptions ?? [];
+    const existing = subscriptions.find((s) => s.id === subscriptionId);
+    if (!existing) {
+      throw new Error('Subscription not found.');
+    }
+
+    const editScope = existing.kind === 'one_off' ? 'all' : input.editScope ?? 'all';
+    const now = new Date().toISOString();
+
+    if (editScope === 'this') {
+      const occurrenceDate = validateCalendarDate(input.occurrenceDate, 'Occurrence date');
+      const overrideDate =
+        input.startDate !== undefined
+          ? (() => {
+              const d = validateCalendarDate(input.startDate, 'Date');
+              return d !== occurrenceDate ? d : undefined;
+            })()
+          : undefined;
+      const overrideAmount =
+        input.amount !== undefined
+          ? (() => {
+              const cents = amountToCents(input.amount, false, false);
+              return cents !== Math.round(existing.amount * 100) ? centsToAmount(cents) : undefined;
+            })()
+          : undefined;
+      const overrideNote =
+        input.note !== undefined
+          ? (() => {
+              const n = validateNote(input.note);
+              return n !== existing.note ? n : undefined;
+            })()
+          : undefined;
+
+      const idx = existing.overrides.findIndex((o) => o.originalDate === occurrenceDate);
+      if (idx === -1) {
+        if (existing.overrides.length >= VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM) {
+          throw new Error(
+            `Maximum ${VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM} overrides per subscription reached.`
+          );
+        }
+        existing.overrides.push({
+          id: crypto.randomUUID(),
+          subscriptionId: existing.id,
+          originalDate: occurrenceDate,
+          action: 'modify',
+          ...(overrideDate !== undefined ? { overrideDate } : {}),
+          ...(overrideAmount !== undefined ? { overrideAmount } : {}),
+          ...(overrideNote !== undefined ? { overrideNote } : {}),
+          createdAt: now,
+          updatedAt: now,
+        });
+      } else {
+        const prev = existing.overrides[idx];
+        existing.overrides[idx] = {
+          id: prev.id,
+          subscriptionId: existing.id,
+          originalDate: occurrenceDate,
+          action: 'modify',
+          ...(overrideDate !== undefined ? { overrideDate } : {}),
+          ...(overrideAmount !== undefined ? { overrideAmount } : {}),
+          ...(overrideNote !== undefined ? { overrideNote } : {}),
+          createdAt: prev.createdAt,
+          updatedAt: now,
+        };
+      }
+      existing.overrides.sort((a, b) => a.originalDate.localeCompare(b.originalDate));
+      existing.updatedAt = now;
+      next.subscriptions = subscriptions;
+      this.commitEnvelope(next);
+      return { subscription: cloneSubscription(existing) };
+    }
+
+    // Build merged fields for 'all' or 'this_and_future'
+    const nextKind: SubscriptionKind = input.kind ?? existing.kind;
+    if (nextKind !== 'recurring' && nextKind !== 'one_off') {
+      throw new Error('Subscription kind must be recurring or one_off.');
+    }
+    const nextName =
+      input.name !== undefined ? validateSubscriptionName(input.name) : existing.name;
+    const nextAmount =
+      input.amount !== undefined
+        ? centsToAmount(amountToCents(input.amount, false, false))
+        : existing.amount;
+    const nextCurrencyCode =
+      input.currencyCode !== undefined
+        ? validateCurrencyCode(input.currencyCode)
+        : existing.currencyCode;
+    const nextCustomFxRate =
+      input.customFxRate !== undefined
+        ? validateCustomFxRate(input.customFxRate)
+        : existing.customFxRate;
+    const nextRecurrence = validateRecurrenceFields(
+      nextKind,
+      input.frequency !== undefined ? input.frequency : existing.frequency,
+      input.customInterval !== undefined ? input.customInterval : existing.customInterval,
+      input.customUnit !== undefined ? input.customUnit : existing.customUnit
+    );
+    const nextWebsiteDomain =
+      input.websiteDomain !== undefined
+        ? validateWebsiteDomain(input.websiteDomain)
+        : existing.websiteDomain;
+    const nextReminderDaysBefore =
+      input.reminderDaysBefore !== undefined
+        ? validateReminderDays(input.reminderDaysBefore)
+        : existing.reminderDaysBefore;
+    const nextNote = input.note !== undefined ? validateNote(input.note) : existing.note;
+
+    if (editScope === 'this_and_future') {
+      if (existing.kind !== 'recurring') {
+        throw new Error('Split edits are only supported for recurring subscriptions.');
+      }
+      const occurrenceDate = validateCalendarDate(input.occurrenceDate, 'Occurrence date');
+      const boundaries = computeSplitBoundaries(existing, occurrenceDate);
+      if (!boundaries.isValidTarget) {
+        throw new Error('Occurrence date does not belong to this recurring series.');
+      }
+
+      const newStartDate =
+        input.startDate !== undefined
+          ? validateCalendarDate(input.startDate, 'Start date')
+          : occurrenceDate;
+      const newEndDate =
+        nextKind === 'one_off'
+          ? newStartDate
+          : validateCalendarDate(input.endDate ?? existing.endDate, 'End date');
+      validateSubscriptionSpan(newStartDate, newEndDate);
+
+      if (boundaries.isFirstOccurrence) {
+        existing.name = nextName;
+        existing.kind = nextKind;
+        existing.amount = nextAmount;
+        existing.currencyCode = nextCurrencyCode;
+        if (nextCustomFxRate !== undefined) {
+          existing.customFxRate = nextCustomFxRate;
+        } else {
+          delete existing.customFxRate;
+        }
+        existing.frequency = nextRecurrence.frequency;
+        existing.customInterval = nextRecurrence.customInterval;
+        existing.customUnit = nextRecurrence.customUnit;
+        existing.startDate = newStartDate;
+        existing.endDate = newEndDate;
+        existing.websiteDomain = nextWebsiteDomain;
+        if (nextReminderDaysBefore !== undefined) {
+          existing.reminderDaysBefore = nextReminderDaysBefore;
+        } else {
+          delete existing.reminderDaysBefore;
+        }
+        existing.note = nextNote;
+        if (input.clearOverrides === true) {
+          existing.overrides = [];
+        } else {
+          existing.overrides = existing.overrides.filter(
+            (ov) => ov.originalDate >= newStartDate && ov.originalDate <= newEndDate
+          );
+        }
+        existing.updatedAt = now;
+        next.subscriptions = subscriptions;
+        this.commitEnvelope(next);
+        return { subscription: cloneSubscription(existing) };
+      }
+
+      if (subscriptions.length >= VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS) {
+        throw new Error(
+          `Guest Mode supports up to ${VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTIONS} local subscriptions. Sign in to add more.`
+        );
+      }
+
+      const newId = crypto.randomUUID();
+      const priorOverrides: SubscriptionOverride[] = [];
+      const movedOverrides: SubscriptionOverride[] = [];
+
+      for (const ov of existing.overrides) {
+        if (ov.originalDate < occurrenceDate) {
+          priorOverrides.push(ov);
+        } else if (input.clearOverrides !== true) {
+          if (ov.originalDate >= newStartDate && ov.originalDate <= newEndDate) {
+            movedOverrides.push({
+              ...ov,
+              subscriptionId: newId,
+              updatedAt: now,
+            });
+          }
+        }
+      }
+
+      existing.endDate = boundaries.previousOccurrenceDate!;
+      existing.overrides = priorOverrides;
+      existing.updatedAt = now;
+
+      const splitSubscription: SubscriptionItem = {
+        id: newId,
+        name: nextName,
+        scope: 'personal',
+        ownerId: GUEST_OWNER_ID,
+        ownerName: GUEST_DISPLAY_NAME,
+        familyId: '',
+        kind: nextKind,
+        status: existing.status,
+        amount: nextAmount,
+        currencyCode: nextCurrencyCode,
+        ...(nextCustomFxRate !== undefined ? { customFxRate: nextCustomFxRate } : {}),
+        ...(nextRecurrence.frequency !== undefined ? { frequency: nextRecurrence.frequency } : {}),
+        ...(nextRecurrence.customInterval !== undefined
+          ? { customInterval: nextRecurrence.customInterval }
+          : {}),
+        ...(nextRecurrence.customUnit !== undefined
+          ? { customUnit: nextRecurrence.customUnit }
+          : {}),
+        startDate: newStartDate,
+        endDate: newEndDate,
+        websiteDomain: nextWebsiteDomain,
+        ...(nextReminderDaysBefore !== undefined
+          ? { reminderDaysBefore: nextReminderDaysBefore }
+          : {}),
+        note: nextNote,
+        ...(existing.statusChangedAt !== undefined
+          ? { statusChangedAt: existing.statusChangedAt }
+          : {}),
+        overrides: movedOverrides.sort((a, b) => a.originalDate.localeCompare(b.originalDate)),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      subscriptions.push(splitSubscription);
+      next.subscriptions = subscriptions;
+      this.commitEnvelope(next);
+
+      return {
+        subscription: cloneSubscription(existing),
+        splitSubscription: cloneSubscription(splitSubscription),
+      };
+    }
+
+    // editScope === 'all'
+    const newStartDate =
+      input.startDate !== undefined
+        ? validateCalendarDate(input.startDate, 'Start date')
+        : existing.startDate;
+    const newEndDate =
+      nextKind === 'one_off'
+        ? newStartDate
+        : validateCalendarDate(input.endDate ?? existing.endDate, 'End date');
+    validateSubscriptionSpan(newStartDate, newEndDate);
+
+    existing.name = nextName;
+    existing.kind = nextKind;
+    existing.amount = nextAmount;
+    existing.currencyCode = nextCurrencyCode;
+    if (nextCustomFxRate !== undefined) {
+      existing.customFxRate = nextCustomFxRate;
+    } else {
+      delete existing.customFxRate;
+    }
+    existing.frequency = nextRecurrence.frequency;
+    existing.customInterval = nextRecurrence.customInterval;
+    existing.customUnit = nextRecurrence.customUnit;
+    existing.startDate = newStartDate;
+    existing.endDate = newEndDate;
+    existing.websiteDomain = nextWebsiteDomain;
+    if (nextReminderDaysBefore !== undefined) {
+      existing.reminderDaysBefore = nextReminderDaysBefore;
+    } else {
+      delete existing.reminderDaysBefore;
+    }
+    existing.note = nextNote;
+    if (input.clearOverrides === true) {
+      existing.overrides = [];
+    } else {
+      existing.overrides = existing.overrides.filter(
+        (ov) => ov.originalDate >= newStartDate && ov.originalDate <= newEndDate
+      );
+    }
+    existing.updatedAt = now;
+
+    next.subscriptions = subscriptions;
+    this.commitEnvelope(next);
+    return { subscription: cloneSubscription(existing) };
+  }
+
+  async updateSubscriptionStatus(
+    subscriptionId: string,
+    input: UpdateSubscriptionStatusInput
+  ): Promise<{ subscription: SubscriptionItem }> {
+    if (
+      input.status !== 'active' &&
+      input.status !== 'paused' &&
+      input.status !== 'cancelled'
+    ) {
+      throw new Error('Invalid subscription status.');
+    }
+
+    const next = this.cloneEnvelope();
+    const subscriptions = next.subscriptions ?? [];
+    const existing = subscriptions.find((s) => s.id === subscriptionId);
+    if (!existing) {
+      throw new Error('Subscription not found.');
+    }
+
+    const now = new Date().toISOString();
+    existing.status = input.status as SubscriptionStatus;
+
+    if (input.status === 'active') {
+      existing.statusChangedAt = undefined;
+    } else {
+      existing.statusChangedAt = input.effectiveDate
+        ? validateCalendarDate(input.effectiveDate, 'Effective date')
+        : getTodayDateString();
+      if (input.endDate !== undefined) {
+        const endDate = validateCalendarDate(input.endDate, 'End date');
+        if (endDate < existing.startDate) {
+          throw new Error('End date must be on or after start date.');
+        }
+        existing.endDate = endDate;
+      }
+    }
+
+    existing.updatedAt = now;
+    next.subscriptions = subscriptions;
+    this.commitEnvelope(next);
+    return { subscription: cloneSubscription(existing) };
+  }
+
+  async upsertSubscriptionOverride(
+    subscriptionId: string,
+    input: UpsertSubscriptionOverrideInput
+  ): Promise<{ subscription: SubscriptionItem }> {
+    const originalDate = validateCalendarDate(input.originalDate, 'Original date');
+    if (input.action !== 'skip' && input.action !== 'modify') {
+      throw new Error('Override action must be skip or modify.');
+    }
+
+    const next = this.cloneEnvelope();
+    const subscriptions = next.subscriptions ?? [];
+    const existing = subscriptions.find((s) => s.id === subscriptionId);
+    if (!existing) {
+      throw new Error('Subscription not found.');
+    }
+
+    let overrideDate: string | undefined;
+    let overrideAmount: number | undefined;
+    let overrideNote: string | undefined;
+
+    if (input.action === 'modify') {
+      if (input.overrideDate !== undefined) {
+        overrideDate = validateCalendarDate(input.overrideDate, 'Override date');
+      }
+      if (input.overrideAmount !== undefined) {
+        overrideAmount = centsToAmount(amountToCents(input.overrideAmount, false, false));
+      }
+      if (input.overrideNote !== undefined) {
+        overrideNote = validateNote(input.overrideNote);
+      }
+    }
+
+    const now = new Date().toISOString();
+    const idx = existing.overrides.findIndex((o) => o.originalDate === originalDate);
+    if (idx === -1) {
+      if (
+        existing.overrides.length >= VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM
+      ) {
+        throw new Error(
+          `Maximum ${VALIDATION_LIMITS.SYNC_MAX_SUBSCRIPTION_OVERRIDES_PER_ITEM} overrides per subscription reached.`
+        );
+      }
+      existing.overrides.push({
+        id: crypto.randomUUID(),
+        subscriptionId: existing.id,
+        originalDate,
+        action: input.action,
+        ...(overrideDate !== undefined ? { overrideDate } : {}),
+        ...(overrideAmount !== undefined ? { overrideAmount } : {}),
+        ...(overrideNote !== undefined ? { overrideNote } : {}),
+        createdAt: now,
+        updatedAt: now,
+      });
+    } else {
+      const prev = existing.overrides[idx];
+      existing.overrides[idx] = {
+        id: prev.id,
+        subscriptionId: existing.id,
+        originalDate,
+        action: input.action,
+        ...(overrideDate !== undefined ? { overrideDate } : {}),
+        ...(overrideAmount !== undefined ? { overrideAmount } : {}),
+        ...(overrideNote !== undefined ? { overrideNote } : {}),
+        createdAt: prev.createdAt,
+        updatedAt: now,
+      };
+    }
+
+    existing.overrides.sort((a, b) => a.originalDate.localeCompare(b.originalDate));
+    existing.updatedAt = now;
+    next.subscriptions = subscriptions;
+    this.commitEnvelope(next);
+    return { subscription: cloneSubscription(existing) };
+  }
+
+  async deleteSubscriptionOverride(
+    subscriptionId: string,
+    originalDate: string
+  ): Promise<{ subscription: SubscriptionItem }> {
+    const validDate = validateCalendarDate(originalDate, 'Original date');
+    const next = this.cloneEnvelope();
+    const subscriptions = next.subscriptions ?? [];
+    const existing = subscriptions.find((s) => s.id === subscriptionId);
+    if (!existing) {
+      throw new Error('Subscription not found.');
+    }
+
+    existing.overrides = existing.overrides.filter((o) => o.originalDate !== validDate);
+    existing.updatedAt = new Date().toISOString();
+    next.subscriptions = subscriptions;
+    this.commitEnvelope(next);
+    return { subscription: cloneSubscription(existing) };
+  }
+
+  async deleteSubscription(subscriptionId: string): Promise<{ ok: boolean }> {
+    const next = this.cloneEnvelope();
+    const subscriptions = next.subscriptions ?? [];
+    const idx = subscriptions.findIndex((s) => s.id === subscriptionId);
+    if (idx === -1) {
+      throw new Error('Subscription not found.');
+    }
+
+    subscriptions.splice(idx, 1);
+    next.subscriptions = subscriptions;
+    this.commitEnvelope(next);
+    return { ok: true };
   }
 }

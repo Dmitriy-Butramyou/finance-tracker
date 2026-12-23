@@ -4,13 +4,21 @@ import type {
   AuthProvidersResponse,
   FamilyWorkspace,
   FinanceAccount,
+  FxRatesSnapshot,
   GuestSyncRequest,
   GuestSyncResponse,
   LedgerEntry,
+  SubscriptionItem,
   UserProfile,
   UserRole,
   WorkspaceScope,
 } from './types/finance';
+import type {
+  CreateSubscriptionInput,
+  UpdateSubscriptionInput,
+  UpdateSubscriptionStatusInput,
+  UpsertSubscriptionOverrideInput,
+} from './repositories/financeRepository';
 
 export interface WorkspaceStateResponse {
   profile: UserProfile;
@@ -21,6 +29,8 @@ export interface WorkspaceStateResponse {
   personalEntries: LedgerEntry[];
   familyEntries: LedgerEntry[];
   sharedPersonalEntries: LedgerEntry[];
+  personalSubscriptions: SubscriptionItem[];
+  familySubscriptions: SubscriptionItem[];
   allUsers: UserProfile[];
 }
 
@@ -208,7 +218,7 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
-  updatePreferences: (data: { currencySymbol: string }) =>
+  updatePreferences: (data: { currencySymbol?: string; defaultReminderDays?: number }) =>
     request<{ user: UserProfile }>('/api/user/preferences', {
       method: 'PATCH',
       body: JSON.stringify(data),
@@ -235,5 +245,53 @@ export const api = {
     request<GuestSyncResponse>('/api/sync/guest-data', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getFxRates: () => request<FxRatesSnapshot>('/api/fx-rates'),
+
+  createSubscription: (data: CreateSubscriptionInput) =>
+    request<{ subscription: SubscriptionItem }>('/api/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateSubscription: (subscriptionId: string, data: UpdateSubscriptionInput) =>
+    request<{ subscription: SubscriptionItem; splitSubscription?: SubscriptionItem }>(
+      `/api/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  updateSubscriptionStatus: (subscriptionId: string, data: UpdateSubscriptionStatusInput) =>
+    request<{ subscription: SubscriptionItem }>(
+      `/api/subscriptions/${encodeURIComponent(subscriptionId)}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  upsertSubscriptionOverride: (subscriptionId: string, data: UpsertSubscriptionOverrideInput) =>
+    request<{ subscription: SubscriptionItem }>(
+      `/api/subscriptions/${encodeURIComponent(subscriptionId)}/overrides`,
+      {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  deleteSubscriptionOverride: (subscriptionId: string, originalDate: string) =>
+    request<{ subscription: SubscriptionItem }>(
+      `/api/subscriptions/${encodeURIComponent(subscriptionId)}/overrides/${encodeURIComponent(originalDate)}`,
+      {
+        method: 'DELETE',
+      }
+    ),
+
+  deleteSubscription: (subscriptionId: string) =>
+    request<{ ok: boolean }>(`/api/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+      method: 'DELETE',
     }),
 };
