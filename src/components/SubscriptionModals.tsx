@@ -96,6 +96,7 @@ interface SubscriptionFormModalProps {
   onClose: () => void;
   editingSubscription: SubscriptionItem | null;
   editingOccurrence?: SubscriptionOccurrence | null;
+  defaultStartDate?: string;
   defaultScope: WorkspaceScope;
   hasFamily: boolean;
   isGuestMode: boolean;
@@ -116,6 +117,7 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
   onClose,
   editingSubscription,
   editingOccurrence,
+  defaultStartDate,
   defaultScope,
   hasFamily,
   isGuestMode,
@@ -194,7 +196,10 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
       );
       setNote(editingOccurrence ? editingOccurrence.note : editingSubscription.note || '');
     } else {
-      const today = getTodayDateString();
+      const initialStartDate =
+        defaultStartDate && isValidCalendarDate(defaultStartDate)
+          ? defaultStartDate
+          : getTodayDateString();
       setName('');
       setWebsiteDomain('');
       setDomainManuallyEdited(false);
@@ -205,8 +210,8 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
       setFrequency('monthly');
       setCustomInterval('1');
       setCustomUnit('months');
-      setStartDate(today);
-      setEndDate(addMonthsClamped(today, 12));
+      setStartDate(initialStartDate);
+      setEndDate(addMonthsClamped(initialStartDate, 12));
       setScope(!isGuestMode && hasFamily ? defaultScope : 'personal');
       setUseDefaultReminder(true);
       setReminderDaysBefore(String(defaultReminderDays));
@@ -216,6 +221,7 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
     isOpen,
     editingSubscription,
     editingOccurrence,
+    defaultStartDate,
     defaultScope,
     hasFamily,
     isGuestMode,

@@ -48,7 +48,7 @@ interface SubscriptionsViewProps {
   effectiveWorkspaceView: WorkspaceView;
   hasFamily: boolean;
   isGuestMode: boolean;
-  onAddSubscription: () => void;
+  onAddSubscription: (defaultStartDate?: string) => void;
   onEditSubscription: (subscription: SubscriptionItem, occurrence?: SubscriptionOccurrence) => void;
   onStatusChange: (subscription: SubscriptionItem, status: SubscriptionStatus) => Promise<void>;
   onSkipOccurrence: (occurrence: SubscriptionOccurrence) => Promise<void>;
@@ -514,7 +514,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={onAddSubscription}
+            onClick={() => onAddSubscription(selectedDate ?? undefined)}
             className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -810,7 +810,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
               <p className="text-xs text-[#57534E]">No bills scheduled for this day.</p>
               <button
                 type="button"
-                onClick={onAddSubscription}
+                onClick={() => onAddSubscription(selectedDate)}
                 className="px-3 py-1.5 text-xs font-medium bg-[#FAF8F5] hover:bg-[#F3F0EA] border border-[#E5E0D8] text-[#18181B] cursor-pointer"
               >
                 + Schedule a payment
@@ -1114,7 +1114,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
             {subscriptions.length === 0 && (
               <button
                 type="button"
-                onClick={onAddSubscription}
+                onClick={() => onAddSubscription(selectedDate ?? undefined)}
                 className="px-4 py-2 bg-[#0F5338] hover:bg-[#0A3D28] text-white text-xs font-medium cursor-pointer"
               >
                 + Add Subscription

@@ -205,6 +205,9 @@ function MainFinanceTracker() {
 
   // Subscription modals state
   const [subModalOpen, setSubModalOpen] = useState(false);
+  const [subModalDefaultStartDate, setSubModalDefaultStartDate] = useState<string | undefined>(
+    undefined
+  );
   const [editingSubscription, setEditingSubscription] = useState<SubscriptionItem | null>(null);
   const [editingSubOccurrence, setEditingSubOccurrence] = useState<SubscriptionOccurrence | null>(
     null
@@ -304,6 +307,7 @@ function MainFinanceTracker() {
     setTransferDefaultFromId(undefined);
     setCurrencyModalOpen(false);
     setSubModalOpen(false);
+    setSubModalDefaultStartDate(undefined);
     setEditingSubscription(null);
     setEditingSubOccurrence(null);
     setEditScopePending(null);
@@ -2641,14 +2645,16 @@ function MainFinanceTracker() {
             effectiveWorkspaceView={effectiveWorkspaceView}
             hasFamily={hasFamily}
             isGuestMode={isGuestMode}
-            onAddSubscription={() => {
+            onAddSubscription={(defaultStartDate) => {
               setEditingSubscription(null);
               setEditingSubOccurrence(null);
+              setSubModalDefaultStartDate(defaultStartDate);
               setSubModalOpen(true);
             }}
             onEditSubscription={(subscription, occurrence) => {
               setEditingSubscription(subscription);
               setEditingSubOccurrence(occurrence ?? null);
+              setSubModalDefaultStartDate(undefined);
               setSubModalOpen(true);
             }}
             onStatusChange={handleSubscriptionStatusChange}
@@ -2793,11 +2799,13 @@ function MainFinanceTracker() {
         isOpen={subModalOpen}
         onClose={() => {
           setSubModalOpen(false);
+          setSubModalDefaultStartDate(undefined);
           setEditingSubscription(null);
           setEditingSubOccurrence(null);
         }}
         editingSubscription={editingSubscription}
         editingOccurrence={editingSubOccurrence}
+        defaultStartDate={subModalDefaultStartDate}
         defaultScope={effectiveWorkspaceView === 'family' && hasFamily ? 'family' : 'personal'}
         hasFamily={hasFamily}
         isGuestMode={isGuestMode}
