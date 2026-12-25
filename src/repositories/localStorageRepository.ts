@@ -1443,6 +1443,9 @@ export class LocalStorageRepository implements FinanceRepository {
     if (!existing) {
       throw new Error('Subscription not found.');
     }
+    if (input.scope !== undefined && input.scope !== 'personal') {
+      throw new Error('Sign in or create an account to use Family workspaces.');
+    }
 
     const editScope = existing.kind === 'one_off' ? 'all' : input.editScope ?? 'all';
     const now = new Date().toISOString();

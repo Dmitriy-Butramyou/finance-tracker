@@ -106,7 +106,7 @@ export interface CreateSubscriptionInput {
 }
 
 export type UpdateSubscriptionInput = Partial<
-  Omit<CreateSubscriptionInput, 'scope' | 'customFxRate' | 'reminderDaysBefore'>
+  Omit<CreateSubscriptionInput, 'customFxRate' | 'reminderDaysBefore'>
 > & {
   customFxRate?: number | null;
   reminderDaysBefore?: number | null;
