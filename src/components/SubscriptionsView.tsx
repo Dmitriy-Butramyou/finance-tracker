@@ -678,7 +678,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
                   type="button"
                   onClick={() => setSelectedDate(cell.isoDate)}
                   aria-label={`${cell.isoDate}, ${count} subscription${count === 1 ? '' : 's'}`}
-                  className={`relative bg-white hover:bg-[#FAF8F5] min-h-[76px] sm:min-h-[88px] p-1.5 sm:p-2 flex flex-col items-center justify-center transition-colors cursor-pointer focus:outline-none ${
+                  className={`relative min-w-0 overflow-hidden bg-white hover:bg-[#FAF8F5] min-h-[76px] sm:min-h-[88px] p-1 sm:p-2 flex flex-col items-center justify-center transition-colors cursor-pointer focus:outline-none ${
                     isSelected
                       ? 'ring-2 ring-inset ring-[#0F5338] bg-[#FAF8F5]'
                       : isToday
@@ -706,6 +706,7 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
                         name={dayItems[0].subscription.name}
                         domain={dayItems[0].subscription.websiteDomain}
                         size="md"
+                        className="mb-2 sm:mb-0 !w-8 !h-8 sm:!w-9 sm:!h-9"
                       />
                       <span
                         className={`absolute bottom-1 right-1 px-1.5 py-0.5 text-[10px] leading-none font-mono tabular-nums rounded ${
@@ -722,18 +723,18 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
                   {/* 2 items: 2 compact favicons side-by-side + day pill */}
                   {count === 2 && (
                     <>
-                      <div className="flex items-center -space-x-1.5">
+                      <div className="flex items-center justify-center -space-x-1.5 mb-2 sm:mb-0 max-w-full">
                         <BrandFaviconBadge
                           name={dayItems[0].subscription.name}
                           domain={dayItems[0].subscription.websiteDomain}
-                          size="sm"
-                          className="ring-2 ring-white"
+                          size="xs"
+                          className="ring-2 ring-white sm:!w-7 sm:!h-7 sm:!text-[10px] sm:!rounded-md"
                         />
                         <BrandFaviconBadge
                           name={dayItems[1].subscription.name}
                           domain={dayItems[1].subscription.websiteDomain}
-                          size="sm"
-                          className="ring-2 ring-white"
+                          size="xs"
+                          className="ring-2 ring-white sm:!w-7 sm:!h-7 sm:!text-[10px] sm:!rounded-md"
                         />
                       </div>
                       <span
@@ -748,23 +749,25 @@ export const SubscriptionsView: React.FC<SubscriptionsViewProps> = ({
                     </>
                   )}
 
-                  {/* 3+ items: 2 compact favicons + +N overflow badge + day pill */}
+                  {/* 3+ items: 2 compact favicons + +N overflow badge (stacked on mobile, inline on sm+) + day pill */}
                   {count >= 3 && (
                     <>
-                      <div className="flex items-center -space-x-1.5">
-                        <BrandFaviconBadge
-                          name={dayItems[0].subscription.name}
-                          domain={dayItems[0].subscription.websiteDomain}
-                          size="sm"
-                          className="ring-2 ring-white"
-                        />
-                        <BrandFaviconBadge
-                          name={dayItems[1].subscription.name}
-                          domain={dayItems[1].subscription.websiteDomain}
-                          size="sm"
-                          className="ring-2 ring-white"
-                        />
-                        <span className="inline-flex items-center justify-center w-6 h-6 text-[10px] font-mono font-semibold bg-[#18181B] text-white rounded-md ring-2 ring-white">
+                      <div className="flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-0 sm:-space-x-1.5 mb-3 sm:mb-0 max-w-full">
+                        <div className="flex items-center -space-x-1.5">
+                          <BrandFaviconBadge
+                            name={dayItems[0].subscription.name}
+                            domain={dayItems[0].subscription.websiteDomain}
+                            size="xs"
+                            className="ring-2 ring-white sm:!w-7 sm:!h-7 sm:!text-[10px] sm:!rounded-md"
+                          />
+                          <BrandFaviconBadge
+                            name={dayItems[1].subscription.name}
+                            domain={dayItems[1].subscription.websiteDomain}
+                            size="xs"
+                            className="ring-2 ring-white sm:!w-7 sm:!h-7 sm:!text-[10px] sm:!rounded-md"
+                          />
+                        </div>
+                        <span className="inline-flex items-center justify-center px-1.5 py-0.5 sm:px-0 sm:py-0 sm:w-6 sm:h-6 text-[9px] sm:text-[10px] leading-none font-mono font-semibold bg-[#18181B] text-white rounded sm:rounded-md ring-1 sm:ring-2 ring-white">
                           +{count - 2}
                         </span>
                       </div>
