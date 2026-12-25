@@ -3220,6 +3220,18 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
           const nextNote =
             req.body?.note !== undefined ? validateNote(req.body.note) : row.note;
 
+          const nextScope: WorkspaceScope =
+            req.body?.scope !== undefined ? validateScope(req.body.scope) : row.scope;
+          if (nextScope === 'family' && !activeFamilyId) {
+            throw new HttpError(
+              400,
+              'Join or create a family workspace before moving a subscription to Family.'
+            );
+          }
+          const nextFamilyId = nextScope === 'family' ? activeFamilyId : null;
+          const nextOwnerId =
+            nextScope === 'personal' && row.scope === 'family' ? user.uid : row.owner_id;
+
           if (editScope === 'this_and_future') {
             if (row.kind !== 'recurring') {
               throw new HttpError(400, 'Series split is only supported for recurring subscriptions.');
@@ -3258,8 +3270,11 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
                         website_domain = $11,
                         reminder_days_before = $12,
                         note = $13,
+                        scope = $14,
+                        owner_id = $15,
+                        family_id = $16,
                         updated_at = NOW()
-                  WHERE id = $14`,
+                  WHERE id = $17`,
                 [
                   nextName,
                   nextKind,
@@ -3274,6 +3289,9 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
                   nextWebsiteDomain,
                   nextReminderDaysBefore,
                   nextNote,
+                  nextScope,
+                  nextOwnerId,
+                  nextFamilyId,
                   row.id,
                 ]
               );
@@ -3331,9 +3349,9 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
               [
                 newSubId,
                 nextName,
-                row.scope,
+                nextScope,
                 user.uid,
-                row.family_id,
+                nextFamilyId,
                 nextKind,
                 row.status,
                 nextAmountCents,
@@ -3404,8 +3422,11 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
                     website_domain = $11,
                     reminder_days_before = $12,
                     note = $13,
+                    scope = $14,
+                    owner_id = $15,
+                    family_id = $16,
                     updated_at = NOW()
-              WHERE id = $14`,
+              WHERE id = $17`,
             [
               nextName,
               nextKind,
@@ -3420,6 +3441,9 @@ export function createApp(pool: DbPool, options: CreateAppOptions = {}) {
               nextWebsiteDomain,
               nextReminderDaysBefore,
               nextNote,
+              nextScope,
+              nextOwnerId,
+              nextFamilyId,
               row.id,
             ]
           );

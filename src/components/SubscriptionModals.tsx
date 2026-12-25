@@ -367,6 +367,7 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
     if (editingSubscription && editingSubscription.kind === 'recurring' && editingOccurrence) {
       const draft: UpdateSubscriptionInput = {
         name: trimmedName,
+        scope: !isGuestMode && hasFamily ? scope : editingSubscription.scope,
         kind,
         amount: parsedAmount,
         currencyCode,
@@ -394,6 +395,7 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
       if (editingSubscription) {
         await onUpdateDirect(editingSubscription.id, {
           name: trimmedName,
+          scope: !isGuestMode && hasFamily ? scope : editingSubscription.scope,
           kind,
           amount: parsedAmount,
           currencyCode,
@@ -733,8 +735,8 @@ export const SubscriptionFormModal: React.FC<SubscriptionFormModalProps> = ({
             )}
           </div>
 
-          {/* Workspace Scope (only shown when authenticated with Family on create) */}
-          {!isGuestMode && hasFamily && !editingSubscription && (
+          {/* Workspace Scope (shown whenever authenticated with a Family workspace) */}
+          {!isGuestMode && hasFamily && (
             <div>
               <label className="block text-xs font-medium text-[#18181B] mb-1">
                 Workspace Scope
@@ -844,6 +846,7 @@ interface EditScopeModalProps {
   isOpen: boolean;
   subscription: SubscriptionItem | null;
   occurrenceDate: string;
+  workspaceScopeChanged?: boolean;
   onClose: () => void;
   onConfirm: (scope: SubscriptionEditScope, clearOverrides: boolean) => Promise<void>;
 }
@@ -852,6 +855,7 @@ export const EditScopeModal: React.FC<EditScopeModalProps> = ({
   isOpen,
   subscription,
   occurrenceDate,
+  workspaceScopeChanged = false,
   onClose,
   onConfirm,
 }) => {
@@ -867,14 +871,14 @@ export const EditScopeModal: React.FC<EditScopeModalProps> = ({
       prevKeyRef.current = null;
       return;
     }
-    const key = `${subscription?.id ?? ''}:${occurrenceDate}`;
+    const key = `${subscription?.id ?? ''}:${occurrenceDate}:${workspaceScopeChanged ? 'scope' : 'same'}`;
     if (prevKeyRef.current === key) return;
     prevKeyRef.current = key;
-    setSelectedScope('this');
+    setSelectedScope(workspaceScopeChanged ? 'all' : 'this');
     setClearOverrides(false);
     setError(null);
     setSubmitting(false);
-  }, [isOpen, subscription?.id, occurrenceDate]);
+  }, [isOpen, subscription?.id, occurrenceDate, workspaceScopeChanged]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -956,7 +960,9 @@ export const EditScopeModal: React.FC<EditScopeModalProps> = ({
                 {
                   id: 'this',
                   title: 'This occurrence only',
-                  desc: 'Overrides date, amount, or note for this single billing date without altering the rest of the series.',
+                  desc: workspaceScopeChanged
+                    ? 'Overrides date, amount, or note for this single billing date. Workspace scope changes only apply to This and future or All occurrences.'
+                    : 'Overrides date, amount, or note for this single billing date without altering the rest of the series.',
                 },
                 {
                   id: 'this_and_future',

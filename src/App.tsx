@@ -2825,6 +2825,10 @@ function MainFinanceTracker() {
         isOpen={Boolean(editScopePending)}
         subscription={editScopePending?.subscription ?? null}
         occurrenceDate={editScopePending?.occurrenceDate ?? ''}
+        workspaceScopeChanged={Boolean(
+          editScopePending?.draft.scope &&
+            editScopePending.draft.scope !== editScopePending.subscription.scope
+        )}
         onClose={() => setEditScopePending(null)}
         onConfirm={handleConfirmEditScope}
       />

@@ -2989,6 +2989,108 @@ test(
       });
       assert.equal(charlieEditFam.status, 403);
 
+      // Workspace scope change: Alice creates a personal sub, moves it to Family, then Bob moves it to Personal
+      const scopeTestCreate = await apiCall(baseUrl, '/api/subscriptions', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: {
+          name: 'Scope Move Test',
+          scope: 'personal',
+          kind: 'recurring',
+          amount: 19.99,
+          currencyCode: 'EUR',
+          frequency: 'monthly',
+          startDate: '2026-01-15',
+          endDate: '2026-12-15',
+        },
+      });
+      assert.equal(scopeTestCreate.status, 201);
+      const scopeTestSubId = scopeTestCreate.body.subscription.id as string;
+
+      const moveToFam = await apiCall(baseUrl, `/api/subscriptions/${scopeTestSubId}`, {
+        method: 'PATCH',
+        cookie: aliceCookie,
+        body: { editScope: 'all', scope: 'family' },
+      });
+      assert.equal(moveToFam.status, 200);
+      assert.equal(moveToFam.body.subscription.scope, 'family');
+      assert.equal(moveToFam.body.subscription.familyId, inviteCode);
+
+      // Bob now sees both family subscriptions
+      const bobStateAfterMove = await apiCall(baseUrl, '/api/state', { cookie: bobCookie });
+      assert.equal(bobStateAfterMove.status, 200);
+      assert.equal(bobStateAfterMove.body.familySubscriptions.length, 2);
+
+      // Bob moves scopeTestSubId to Personal -> becomes Bob's personal subscription and leaves Family
+      const bobMoveToPersonal = await apiCall(baseUrl, `/api/subscriptions/${scopeTestSubId}`, {
+        method: 'PATCH',
+        cookie: bobCookie,
+        body: { editScope: 'all', scope: 'personal' },
+      });
+      assert.equal(bobMoveToPersonal.status, 200);
+      assert.equal(bobMoveToPersonal.body.subscription.scope, 'personal');
+      assert.equal(bobMoveToPersonal.body.subscription.familyId, '');
+      assert.equal(bobMoveToPersonal.body.subscription.ownerId, bobUid);
+
+      // Alice can no longer mutate scopeTestSubId now that it is Bob's personal subscription
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/subscriptions/${scopeTestSubId}`, {
+            method: 'PATCH',
+            cookie: aliceCookie,
+            body: { note: 'Should fail' },
+          })
+        ).status,
+        403
+      );
+
+      // Clean up Bob's moved subscription
+      assert.equal(
+        (
+          await apiCall(baseUrl, `/api/subscriptions/${scopeTestSubId}`, {
+            method: 'DELETE',
+            cookie: bobCookie,
+          })
+        ).status,
+        200
+      );
+
+      // Charlie (not in a family) cannot move a personal subscription to Family -> 400
+      const charlieSubCreate = await apiCall(baseUrl, '/api/subscriptions', {
+        method: 'POST',
+        cookie: charlieCookie,
+        body: {
+          name: 'Charlie Solo Sub',
+          scope: 'personal',
+          kind: 'one_off',
+          amount: 10,
+          currencyCode: 'EUR',
+          startDate: '2026-06-01',
+          endDate: '2026-06-01',
+        },
+      });
+      assert.equal(charlieSubCreate.status, 201);
+      const charlieMoveToFam = await apiCall(
+        baseUrl,
+        `/api/subscriptions/${charlieSubCreate.body.subscription.id}`,
+        {
+          method: 'PATCH',
+          cookie: charlieCookie,
+          body: { editScope: 'all', scope: 'family' },
+        }
+      );
+      assert.equal(charlieMoveToFam.status, 400);
+      assert.equal(
+        (
+          await apiCall(
+            baseUrl,
+            `/api/subscriptions/${charlieSubCreate.body.subscription.id}`,
+            { method: 'DELETE', cookie: charlieCookie }
+          )
+        ).status,
+        200
+      );
+
       // 7. POST /api/sync/guest-data with subscriptions-only payload (0 accounts) & forged scope
       const syncId = 'sync_subs_only_001';
       const syncPayload = {
